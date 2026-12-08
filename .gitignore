@@ -3,6 +3,9 @@ node_modules/
 .pkgs/
 package-lock.json
 
+# SwiftPM build output (local branch)
+.build/
+
 # local scratch / test artifacts
 .tmp/
 *.log
