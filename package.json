@@ -18,6 +18,25 @@
     "node": ">=20"
   },
   "devDependencies": {
-    "electron": "^33.2.0"
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "app.xynxpix.go",
+    "productName": "XynxPixGo",
+    "files": [
+      "electron/**",
+      "web/**",
+      "package.json"
+    ],
+    "directories": {
+      "output": "dist-electron"
+    },
+    "mac": {
+      "category": "public.app-category.graphics-design",
+      "target": [
+        "dir"
+      ]
+    }
   }
 }
