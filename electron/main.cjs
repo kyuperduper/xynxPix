@@ -1,0 +1,114 @@
+// XynxPixGo (hybrid) main process.
+// Serves the web UI from the local ../web tree over a custom
+// protocol and exposes a small native bridge for local model lookup.
+const { app, BrowserWindow, ipcMain, dialog, protocol } = require('electron');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const WEB_ROOT = path.join(__dirname, '..', 'web');
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.svg': 'image/svg+xml',
+  '.wasm': 'application/wasm',
+  '.task': 'application/octet-stream',
+  '.tflite': 'application/octet-stream',
+};
+
+function registerProtocol() {
+  protocol.handle('xynxpix', async (request) => {
+    const url = new URL(request.url);
+    const rel = decodeURIComponent(url.pathname).replace(/^\/+/, '') || 'index.html';
+    const filePath = path.join(WEB_ROOT, rel);
+    if (!filePath.startsWith(WEB_ROOT)) {
+      return new Response('forbidden', { status: 403 });
+    }
+    try {
+      const data = await fs.promises.readFile(filePath);
+      const type = MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
+      return new Response(data, { headers: { 'content-type': type } });
+    } catch {
+      return new Response('not found', { status: 404 });
+    }
+  });
+}
+
+let manifestCache = { dir: null, rows: null };
+
+function modelsDir() {
+  return process.env.XYNXPIX_MODELS_DIR || manifestCache.dir || null;
+}
+
+async function loadManifest(dir) {
+  if (manifestCache.dir === dir && manifestCache.rows) return manifestCache.rows;
+  const text = await fs.promises.readFile(path.join(dir, 'manifest.tsv'), 'utf8');
+  const lines = text.split(/\r?\n/);
+  const header = lines[0].split('\t');
+  const nameIdx = header.indexOf('name');
+  const rows = new Map();
+  for (const line of lines.slice(1)) {
+    if (!line) continue;
+    const cols = line.split('\t');
+    if (nameIdx >= 0 && cols[nameIdx]) rows.set(cols[nameIdx], cols);
+  }
+  manifestCache = { dir, rows };
+  return rows;
+}
+
+function registerIpc() {
+  ipcMain.handle('model:lookup', async (_event, hashId) => {
+    const dir = modelsDir();
+    if (!dir) return { ok: false, error: 'models dir not set (pick one first)' };
+    try {
+      const rows = await loadManifest(dir);
+      const row = rows.get(String(hashId));
+      if (!row) return { ok: false, error: `hashId ${hashId} not in manifest` };
+      const idx = Number(row[0]);
+      const rel = path.join('extracted', 'raw_binary', `${String(idx).padStart(4, '0')}_${row[1]}`);
+      return { ok: true, path: path.join(dir, rel), member: `${String(idx).padStart(4, '0')}_${row[1]}` };
+    } catch (err) {
+      return { ok: false, error: String(err && err.message || err) };
+    }
+  });
+
+  ipcMain.handle('dialog:pick-models-dir', async () => {
+    const result = await dialog.showOpenDialog({ properties: ['openDirectory'] });
+    if (result.canceled || !result.filePaths.length) return { ok: false };
+    manifestCache = { dir: result.filePaths[0], rows: null };
+    return { ok: true, dir: result.filePaths[0] };
+  });
+}
+
+function createWindow() {
+  const win = new BrowserWindow({
+    width: 1440,
+    height: 900,
+    title: 'XynxPixGo',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  win.loadURL('xynxpix://app/index.html');
+  return win;
+}
+
+app.whenReady().then(() => {
+  registerProtocol();
+  registerIpc();
+  createWindow();
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  });
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') app.quit();
+});

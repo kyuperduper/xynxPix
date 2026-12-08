@@ -3,16 +3,21 @@
   "version": "1.2.0",
   "private": true,
   "type": "module",
-  "description": "XynxPix — Evoto-style AI portrait photo retouching studio for the web (PWA, offline)",
-  "main": "server.js",
+  "description": "XynxPixGo — XynxPix web UI in an Electron shell with local model lookup",
+  "main": "electron/main.cjs",
   "scripts": {
-    "start": "node server.js",
-    "dev": "node server.js",
+    "start": "electron electron/main.cjs",
+    "start:go": "electron electron/main.cjs",
+    "start:web": "node server.js",
+    "dev": "electron electron/main.cjs",
     "test": "node --test --test-concurrency=1 tests/unit/*.test.js",
     "test:unit": "node --test --test-concurrency=1 tests/unit/*.test.js",
     "test:e2e": "python3 tests/e2e_retouch.py"
   },
   "engines": {
     "node": ">=20"
+  },
+  "devDependencies": {
+    "electron": "^33.2.0"
   }
 }
