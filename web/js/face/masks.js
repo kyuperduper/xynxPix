@@ -121,13 +121,18 @@ function refineSkinWithHsv(maskCanvas, sourceCanvas, size) {
   if (count >= 100) {
     const meanH = (Math.atan2(sumH[1], sumH[0]) / (Math.PI * 2) + 1) % 1;
     const meanS = sumS / count, meanV = sumV / count;
+    // Circular hue std from the mean resultant length.
+    const rBar = Math.min(1, Math.hypot(sumH[0], sumH[1]) / count);
+    const stdH = rBar > 0.01
+      ? Math.sqrt(Math.max(0, -2 * Math.log(rBar))) / (Math.PI * 2)
+      : 0.05;
     meanHsv = [meanH, meanS, meanV];
     stdHsv = [
-      0.03,
+      stdH,
       Math.sqrt(Math.max(0, sumS2 / count - meanS * meanS)),
       Math.sqrt(Math.max(0, sumV2 / count - meanV * meanV)),
     ];
-    adaptiveWeight = 0.5;
+    adaptiveWeight = 0.4;
   }
 
   for (let i = 0; i < data.length; i += 4) {
@@ -136,7 +141,11 @@ function refineSkinWithHsv(maskCanvas, sourceCanvas, size) {
       srcData[i] / 255, srcData[i + 1] / 255, srcData[i + 2] / 255,
       { meanHsv, stdHsv, adaptiveWeight },
     );
-    data[i] = Math.round(data[i] * score);
+    // Never let the HSV score erase the polygon mask outright:
+    // keep a 35% floor so shadowed skin (value <= 0.2 in the fixed
+    // score) still receives a softened correction instead of a
+    // hard-edged patch boundary.
+    data[i] = Math.round(data[i] * (0.35 + 0.65 * score));
   }
   mctx.putImageData(img, 0, 0);
 }
