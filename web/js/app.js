@@ -401,7 +401,9 @@ async function queueDetection(photo) {
   }
 
   // --- 4) masks ---
-  photo.maskCanvas = photo.faces.length ? renderMaskCanvas(photo.faces) : blankMaskCanvas();
+  photo.maskCanvas = photo.faces.length
+    ? renderMaskCanvas(photo.faces, undefined, photo.bitmap)
+    : blankMaskCanvas();
   if (photo.sceneCanvas) photo.maskCanvas.__scene = photo.sceneCanvas;
   photo.warpEpoch++;
   photo.detecting = false;
