@@ -5,6 +5,18 @@ const { app, BrowserWindow, ipcMain, dialog, protocol } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 
+// The page-origin fetch() API does not support arbitrary custom
+// schemes; without supportFetchAPI, MediaPipe's WASM loader fails
+// with "URL scheme \"xynxpix\" is not supported" and face detection
+// never initializes. Register the scheme as privileged (standard,
+// secure, fetch-capable) before app-ready.
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'xynxpix',
+    privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true },
+  },
+]);
+
 const WEB_ROOT = path.join(__dirname, '..', 'web');
 const MIME = {
   '.html': 'text/html; charset=utf-8',
