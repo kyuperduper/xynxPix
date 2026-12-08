@@ -94,10 +94,10 @@ export function buildWarpSplats(faces, params = {}) {
   // A flat parameter object retouches every face alike; an array holds one
   // parameter set per person (largest face first) for per-person editing.
   const perFace = Array.isArray(params) ? params : null;
-  const push = (x, y, rx, ry, dx, dy) => {
+  const push = (x, y, rx, ry, dx, dy, scale = 0) => {
     if (!Number.isFinite(x) || !Number.isFinite(y)) return;
-    if (Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6) return;
-    splats.push({ x, y, rx: Math.max(0.004, rx), ry: Math.max(0.004, ry), dx, dy });
+    if (Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6 && Math.abs(scale) < 1e-6) return;
+    splats.push({ x, y, rx: Math.max(0.004, rx), ry: Math.max(0.004, ry), dx, dy, scale });
   };
 
   for (let faceIdx = 0; faceIdx < (faces || []).length; faceIdx++) {
@@ -136,22 +136,16 @@ export function buildWarpSplats(faces, params = {}) {
       }
     }
 
-    // 3) eye size — radial expansion of the eye ring (+ iris so it stays inside)
+    // 3) eye size — one radial scale splat per eye. (Per-landmark
+    // translation splats sum over the dense eye ring and overshoot
+    // into a clamped, alien-eye expansion; a single scale splat
+    // expands ring+iris together by a bounded factor.)
     const eyeAmt = p('eyeSize');
     if (eyeAmt > 0.005) {
-      const sets = [
-        { ring: LM.LEFT_EYE, iris: LM.LEFT_IRIS, center: m.eyeL },
-        { ring: LM.RIGHT_EYE, iris: LM.RIGHT_IRIS, center: m.eyeR },
-      ];
-      for (const { ring, iris, center } of sets) {
-        const radius = m.w * 0.10;
-        const k = 0.32 * eyeAmt;
-        for (const i of [...ring, ...iris]) {
-          const pt = lm[i];
-          if (!pt) continue;
-          push(pt.x, pt.y, radius, radius * 0.85,
-            (pt.x - center.x) * k, (pt.y - center.y) * k);
-        }
+      for (const center of [m.eyeL, m.eyeR]) {
+        const radius = m.w * 0.16;
+        push(center.x, center.y, radius, radius * 0.85,
+          0, 0, 0.55 * eyeAmt);
       }
     }
 
