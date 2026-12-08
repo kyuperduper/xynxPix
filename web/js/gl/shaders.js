@@ -171,10 +171,8 @@ const float HL_SPOT_HF_FACTOR = ${f(K.hlSpotHighFreqFactor)};
 const float HL_SPOT_LF_ALPHA = ${f(K.hlSpotLowFreqAlpha)};
 const float HL_DIFF_MIN = ${f(K.hlDiffMin)};
 const float HL_DIFF_MAX = ${f(K.hlDiffMax)};
-const float HL_TEXTURE_KEEP = ${f(K.hlTextureKeep)};
 const float GRAIN_THRESHOLD = ${f(K.grainThreshold)};
 const vec3 GRAIN_STRENGTH = vec3(${f(K.grainStrengthY)}, ${f(K.grainStrengthC)}, ${f(K.grainStrengthC)});
-const float GRAIN_SCALE = ${f(K.grainScale)};
 
 /** RealGrain: Catmull-Rom sampling with 9 bilinear taps. */
 vec4 sampleCatmullRom(sampler2D tex, vec2 uv, vec2 texSize){
@@ -286,7 +284,7 @@ void main(){
       float meanVar = (v.r + v.g + v.b) / 3.0;
       float wf = mix(1.0, 1.0 - meanVar / (meanVar + 0.1), 0.9);
       float w = wf * p * retDeg;
-      ref = mix(ref, newBase, w) + resHigh * (clamp(A.y, 0.0, 1.0) * HL_TEXTURE_KEEP * w);
+      ref = mix(ref, newBase, w) + resHigh * clamp(A.y, 0.0, 1.0);
     }
     vec3 diff = clamp(ref - src, HL_DIFF_MIN, HL_DIFF_MAX);
     res = mix(src, src + diff, skin);
@@ -475,12 +473,15 @@ void main(){
     float Y = 0.257 * col.r + 0.504 * col.g + 0.098 * col.b;
     float V = 0.439 * col.r - 0.368 * col.g - 0.071 * col.b;
     float U = -0.148 * col.r - 0.291 * col.g + 0.439 * col.b;
-    vec2 nIdx = mod(uv * uSize / GRAIN_SCALE + vec2(uSeed * 37.0, uSeed * 91.0), 1024.0) / 1024.0;
+    // noise_index = mod(uv * width_height.rg + width_height.ba, 1024)/1024
+    // width_height.rg = pixel grid scale, .ba = offset (exact values not in
+    // the reference; uSize for the scale, uSeed for a fixed offset)
+    vec2 nIdx = mod(uv * uSize + vec2(uSeed), 1024.0) / 1024.0;
     vec3 noise = (sampleCatmullRom(uNoise, nIdx, vec2(1024.0)).rgb - 0.5) * 2.0 * (uGrain * GRAIN_THRESHOLD);
-    // stand-in for s_hsm_weight_tex: mid-tones carry the most grain
-    float yN = clamp(Y / (219.0 / 255.0), 0.0, 1.0);
-    float hsm = 0.35 + 0.65 * max(1.0 - abs(yN - 0.5) * 1.6, 0.0);
-    noise *= GRAIN_STRENGTH * hsm;
+    // noise.rgb *= strength.rgb * hsm_weight.rgb — the s_hsm_weight_tex
+    // contents are not in the reference, so its neutral (all-white) value
+    // is used: grain is applied uniformly, weighted only by strength.
+    noise *= GRAIN_STRENGTH;
     Y = clamp(Y + noise.r, 0.0, 219.06 / 255.0);
     V = clamp(V + noise.g, -111.96 / 255.0, 111.96 / 255.0);
     U = clamp(U + noise.b, -111.92 / 255.0, 111.92 / 255.0);

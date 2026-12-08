@@ -137,10 +137,13 @@ Evoto 파이프라인 클래스 68종의 기능 목록과 대조한 미구현/�
 (1570/1679 SkinMask, 1606 RetouchHLFreq, 1729 Spotless,
 1576 RealGrain, 1668 MedianBlur3x3)을 따르고, 원본 uniform 값은 복원되지 않아
 `retouch.js`의 `EVOTO_CONSTS`에 XynxPix가 정한 값을 둔다
-(셰이더는 이 값을 그대로 삽입). 아직 남은 근사:
-median은 1/4 해상도에서 1텍셀 간격으로 한 번 실행
-(원본의 입력 해상도·간격 값은 미확인),
-adjust LUT은 항등, `s_hsm_weight_tex`는 중간톤 가중으로 대체.
+(셰이더는 이 값을 그대로 삽입). 셰이더 수식은 원문 그대로이며,
+변형은 넣지 않았다. 레퍼런스에 값이 없어 부득이하게 중립값을
+쓰는 입력만 남는다: adjust LUT은 항등(이 경우 ref_weight는
+원문과 동일), `s_hsm_weight_tex`는 중립인 전백(1,1,1),
+`u_retouch_high_freq_factor`는 텍스처 유지 슬라이더(A.y) 그대로,
+median은 1/4 해상도 1텍셀 간격(원본 해상도·간격 값 미확인),
+노이즈 텍스처는 시드 고정 균일 노이즈.
 
 1. 스킨 스코어 순수 함수 (이번 변경에 포함) → 마스크 보정에 연결
 2. 분산 가중 + diff 클램프를 composite에 반영, retouch.js 미러 동기화

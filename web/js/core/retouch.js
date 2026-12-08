@@ -162,15 +162,12 @@ export const EVOTO_CONSTS = Object.freeze({
   hlSpotLowFreqAlpha: 0.5,
   hlDiffMin: -0.15,
   hlDiffMax: 0.15,
-  // slider "texture keep" → u_retouch_high_freq_factor scale
-  hlTextureKeep: 0.82,
   // MedianBlur3x3 tap spacing (u_hor/ver_interval) in quarter-res texels
   medianInterval: 1.0,
-  // RealGrain (threshold per slider unit, per-axis strength, noise scale)
+  // RealGrain (u_threshold per slider unit, per-axis strength.rgb)
   grainThreshold: 0.045,
   grainStrengthY: 1.0,
   grainStrengthC: 0.35,
-  grainScale: 1.5,
 });
 
 const add3 = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
@@ -211,7 +208,7 @@ export function spotlessDirectional(src, blur, { faceMask = 1, skinMask = 1, deg
  * base = median low frequency, newBase = gauss low frequency.
  */
 export function hlFreqRetouch(src, base, newBase, {
-  skinMask = 0, spotlessDegree = 0, retouchDegree = 0, textureKeep = 0, k = EVOTO_CONSTS,
+  skinMask = 0, spotlessDegree = 0, retouchDegree = 0, highFreqFactor = 0, k = EVOTO_CONSTS,
 } = {}) {
   if (!(skinMask > 0.001)) return src.slice();
   const high = sub3(src, base);
@@ -233,8 +230,8 @@ export function hlFreqRetouch(src, base, newBase, {
     const theta = 0.1;
     const wf = 1 + ((1 - meanVar / (meanVar + theta)) - 1) * 0.9;
     const weight = wf * p * retouchDegree;
-    const hfFactor = clamp01(textureKeep) * k.hlTextureKeep * weight;
-    ref = add3(mix3(ref, newBase, weight), scale3(resHigh, hfFactor));
+    // + res_high_color * u_retouch_high_freq_factor (flat, as in the original)
+    ref = add3(mix3(ref, newBase, weight), scale3(resHigh, clamp01(highFreqFactor)));
   }
   const diff = clamp3(sub3(ref, src), k.hlDiffMin, k.hlDiffMax);
   return mix3(src, add3(src, diff), skinMask);
@@ -260,8 +257,9 @@ export function yvu601ToRgb(y, v, u) {
 
 /**
  * RealGrain noise blend for one pixel. `noise` is the sampled noise
- * texture value (rgb 0..1), `weight` the luma-dependent weight that
- * stands in for the unknown s_hsm_weight_tex lookup.
+ * texture value (rgb 0..1). `weight` is the per-channel s_hsm_weight_tex
+ * value; its contents are not in the reference, so it defaults to the
+ * neutral all-white (1,1,1): noise.rgb *= strength.rgb * hsm_weight.rgb.
  */
 export function grainBlend(rgb, noise, { amount = 0, weight = [1, 1, 1], k = EVOTO_CONSTS } = {}) {
   const [y, v, u] = rgbToYvu601(rgb[0], rgb[1], rgb[2]);
@@ -273,12 +271,6 @@ export function grainBlend(rgb, noise, { amount = 0, weight = [1, 1, 1], k = EVO
     Math.min(111.96 / 255, Math.max(-111.96 / 255, v + n[1])),
     Math.min(111.92 / 255, Math.max(-111.92 / 255, u + n[2])),
   );
-}
-
-/** Stand-in for s_hsm_weight_tex: mid-tones carry the most grain. */
-export function grainLumaWeight(yNorm) {
-  const mid = Math.max(1 - Math.abs(clamp01(yNorm) - 0.5) * 1.6, 0);
-  return 0.35 + 0.65 * mid;
 }
 
 /**
