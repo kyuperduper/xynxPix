@@ -10,6 +10,7 @@ swift build
 .build/debug/XynxPixPro list
 .build/debug/XynxPixPro verify /Applications/Evoto.app/Contents/Resources/pixcook
 .build/debug/XynxPixPro decrypt <archive> <hashId> <output>
+bash scripts/package-app.sh   # release build + dist/XynxPixPro.app (ad-hoc signed)
 ```
 
 - `list`: 즉시값 hashId→멤버 매핑 센서스 32개 출력
