@@ -39,6 +39,11 @@
 - 적응 버전: 얼굴 영역 통계(std_hsv, 최소 0.02)로
   Mahalanobis 거리 `Δ`를 만들고
   `1 - smoothstep(0.5, 6.5, Δ)`를 고정 점수와 혼합.
+  이때 섞는 고정 점수는 위의 `SkinMask_HSV` 점수가 아니라
+  같은 셰이더 안의 별도 함수 `fixedThresholdSkin`이다
+  (H·S·V 각각 smoothstep 후 곱, 채도 사용). 원문
+  `1679_glsl_SkinMask_HSV_Adaptive.frag`로 확인했다.
+  `retouch.js`의 `skinScoreThreshold`가 이 함수다.
 - 적용 위치: `web/js/face/masks.js`의 폴리곤 마스크를 보정하는
   픽셀 단위 스코어 텍스처로 추가하거나, composite에서
   skin 가중을 이 점수로 곱한다. 순수 함수로는
@@ -127,6 +132,15 @@ Evoto 파이프라인 클래스 68종의 기능 목록과 대조한 미구현/�
   우선순위가 낮고 배포 라이선스 문제도 있음
 
 ## 실행 순서 제안
+
+진행 상황 (web): 1~4 적용, 5의 median 패스 적용. 수식은 원본 셰이더 원문
+(1570/1679 SkinMask, 1606 RetouchHLFreq, 1729 Spotless,
+1576 RealGrain, 1668 MedianBlur3x3)을 따르고, 원본 uniform 값은 복원되지 않아
+`retouch.js`의 `EVOTO_CONSTS`에 XynxPix가 정한 값을 둔다
+(셰이더는 이 값을 그대로 삽입). 아직 남은 근사:
+median은 1/4 해상도에서 1텍셀 간격으로 한 번 실행
+(원본의 입력 해상도·간격 값은 미확인),
+adjust LUT은 항등, `s_hsm_weight_tex`는 중간톤 가중으로 대체.
 
 1. 스킨 스코어 순수 함수 (이번 변경에 포함) → 마스크 보정에 연결
 2. 분산 가중 + diff 클램프를 composite에 반영, retouch.js 미러 동기화

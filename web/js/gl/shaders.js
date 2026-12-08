@@ -2,11 +2,20 @@
  * GLSL ES 3.0 shader sources for the XynxPix WebGL2 pipeline.
  *
  * Pass 1  mesh.vert/frag   — GPU grid mesh warp of the source image (landmark driven)
- * Pass 2  blur.frag        — separable gaussian at 1/4 resolution (skin low-frequency)
+ * Pass 2  median.frag      — 3x3 median at 1/4 resolution (HL-freq retouch base)
+ *         blur.frag        — separable gaussian at 1/4 resolution (skin low-frequency)
  * Pass 3  composite.frag   — masks, makeup, hair/glare, clothes, skin frequency
  *                            separation, eyes/teeth, grade, background + studio
  *                            light, vignette/grain, before/after split
  */
+
+import { EVOTO_CONSTS as K } from '../core/retouch.js';
+
+/** Format a JS number as a GLSL float literal. */
+const f = (v) => {
+  const t = String(Number(v));
+  return /[.e]/.test(t) ? t : `${t}.0`;
+};
 
 export const FULLSCREEN_VERT = `#version 300 es
 in vec2 aPos;
@@ -51,6 +60,51 @@ void main(){
   fragColor = vec4(c, 1.0);
 }`;
 
+/**
+ * Evoto MedianBlur3x3: 3x3 per-channel median by forgetful selection
+ * (start with 6 samples, drop min and max, feed the next sample).
+ * uStep = tap spacing in uv (u_hor_interval, u_ver_interval).
+ */
+export const MEDIAN_FRAG = `#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uTex;
+uniform vec2 uStep;
+out vec4 fragColor;
+
+void s2(inout vec3 a, inout vec3 b){ vec3 t = a; a = min(a, b); b = max(t, b); }
+void mn3(inout vec3 a, inout vec3 b, inout vec3 c){ s2(a, b); s2(a, c); }
+void mx3(inout vec3 a, inout vec3 b, inout vec3 c){ s2(b, c); s2(a, c); }
+void mnmx3(inout vec3 a, inout vec3 b, inout vec3 c){ mx3(a, b, c); s2(a, b); }
+void mnmx4(inout vec3 a, inout vec3 b, inout vec3 c, inout vec3 d){
+  s2(a, b); s2(c, d); s2(a, c); s2(b, d);
+}
+void mnmx5(inout vec3 a, inout vec3 b, inout vec3 c, inout vec3 d, inout vec3 e){
+  s2(a, b); s2(c, d); mn3(a, c, e); mx3(b, d, e);
+}
+void mnmx6(inout vec3 a, inout vec3 b, inout vec3 c, inout vec3 d, inout vec3 e, inout vec3 f){
+  s2(a, d); s2(b, e); s2(c, f); mn3(a, b, c); mx3(d, e, f);
+}
+
+void main(){
+  float hor = uStep.x;
+  float ver = uStep.y;
+  vec3 v0 = texture(uTex, vUv + vec2(-hor, -ver)).rgb;
+  vec3 v1 = texture(uTex, vUv + vec2( 0.0, -ver)).rgb;
+  vec3 v2 = texture(uTex, vUv + vec2( hor, -ver)).rgb;
+  vec3 v3 = texture(uTex, vUv + vec2(-hor,  0.0)).rgb;
+  vec3 v4 = texture(uTex, vUv).rgb;
+  vec3 v5 = texture(uTex, vUv + vec2( hor,  0.0)).rgb;
+  mnmx6(v0, v1, v2, v3, v4, v5);
+  v5 = texture(uTex, vUv + vec2(-hor, ver)).rgb;
+  mnmx5(v1, v2, v3, v4, v5);
+  v5 = texture(uTex, vUv + vec2( 0.0, ver)).rgb;
+  mnmx4(v2, v3, v4, v5);
+  v5 = texture(uTex, vUv + vec2( hor, ver)).rgb;
+  mnmx3(v3, v4, v5);
+  fragColor = vec4(v4, 1.0);
+}`;
+
 export const COMPOSITE_FRAG = `#version 300 es
 precision highp float;
 in vec2 vUv;
@@ -58,6 +112,7 @@ out vec4 fragColor;
 
 uniform sampler2D uWarp;    // warped image (full res)
 uniform sampler2D uBlur;    // low frequency of warped image
+uniform sampler2D uMedian;  // 3x3 median of the warped image (quarter res)
 uniform sampler2D uBlurWide; // much wider low frequency (broad fold shadows / bokeh)
 uniform sampler2D uMask;    // R skin, G eyes, B teeth
 uniform sampler2D uUnder;   // R under-eye, G under-chin shadow
@@ -67,6 +122,7 @@ uniform sampler2D uDetail;  // R stray-hair ring, G glasses lens, B lash line
 uniform sampler2D uScene;   // R person matte, G hair, B clothes
 uniform sampler2D uFaceIdx; // R per-person index code ((i+1)/16)
 uniform sampler2D uSrc;     // original, untouched (for before/after)
+uniform sampler2D uNoise;   // 1024x1024 RGB noise (RealGrain)
 
 uniform vec2  uTexel;      // 1 / target size
 uniform vec2  uSize;       // target size in px
@@ -101,13 +157,51 @@ uniform vec3 uBlushPalette[4];
 
 const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
 
-float hash21(vec2 p){
-  p = fract(p * vec2(123.34, 345.45));
-  p += dot(p, p + 34.345);
-  return fract(p.x * p.y);
-}
-
 float lumaOf(vec3 c){ return dot(c, LUMA); }
+
+// Evoto-derived constants (formulas from the original shaders; values are
+// XynxPix choices, see EVOTO_CONSTS in core/retouch.js).
+const float SPOT_DIST_FACTOR = ${f(K.spotDistFactor)};
+const float SPOT_DIST_THRESHOLD = ${f(K.spotDistThreshold)};
+const float SPOT_DARK_DIFF_MIN = ${f(K.spotDarkDiffMin)};
+const float SPOT_DARK_DIFF_MAX = ${f(K.spotDarkDiffMax)};
+const float SPOT_WHITE_DIFF_FACTOR = ${f(K.spotWhiteDiffFactor)};
+const float HL_ACNE_THRESHOLD = ${f(K.hlAcneThreshold)};
+const float HL_SPOT_HF_FACTOR = ${f(K.hlSpotHighFreqFactor)};
+const float HL_SPOT_LF_ALPHA = ${f(K.hlSpotLowFreqAlpha)};
+const float HL_DIFF_MIN = ${f(K.hlDiffMin)};
+const float HL_DIFF_MAX = ${f(K.hlDiffMax)};
+const float HL_TEXTURE_KEEP = ${f(K.hlTextureKeep)};
+const float GRAIN_THRESHOLD = ${f(K.grainThreshold)};
+const vec3 GRAIN_STRENGTH = vec3(${f(K.grainStrengthY)}, ${f(K.grainStrengthC)}, ${f(K.grainStrengthC)});
+const float GRAIN_SCALE = ${f(K.grainScale)};
+
+/** RealGrain: Catmull-Rom sampling with 9 bilinear taps. */
+vec4 sampleCatmullRom(sampler2D tex, vec2 uv, vec2 texSize){
+  vec2 samplePos = uv * texSize;
+  vec2 texPos1 = floor(samplePos - 0.5) + 0.5;
+  vec2 fr = samplePos - texPos1;
+  vec2 w0 = fr * (-0.5 + fr * (1.0 - 0.5 * fr));
+  vec2 w1 = 1.0 + fr * fr * (-2.5 + 1.5 * fr);
+  vec2 w2 = fr * (0.5 + fr * (2.0 - 1.5 * fr));
+  vec2 w3 = fr * fr * (-0.5 + 0.5 * fr);
+  vec2 w12 = w1 + w2;
+  vec2 offset12 = w2 / w12;
+  vec2 p0 = (texPos1 - 1.0) / texSize;
+  vec2 p3 = (texPos1 + 2.0) / texSize;
+  vec2 p12 = (texPos1 + offset12) / texSize;
+  vec4 r = vec4(0.0);
+  r += texture(tex, vec2(p0.x,  p0.y))  * w0.x  * w0.y;
+  r += texture(tex, vec2(p12.x, p0.y))  * w12.x * w0.y;
+  r += texture(tex, vec2(p3.x,  p0.y))  * w3.x  * w0.y;
+  r += texture(tex, vec2(p0.x,  p12.y)) * w0.x  * w12.y;
+  r += texture(tex, vec2(p12.x, p12.y)) * w12.x * w12.y;
+  r += texture(tex, vec2(p3.x,  p12.y)) * w3.x  * w12.y;
+  r += texture(tex, vec2(p0.x,  p3.y))  * w0.x  * w3.y;
+  r += texture(tex, vec2(p12.x, p3.y))  * w12.x * w3.y;
+  r += texture(tex, vec2(p3.x,  p3.y))  * w3.x  * w3.y;
+  return r;
+}
 
 /** Match a tint's luminance to the pixel luma so texture survives the blend. */
 vec3 tinted(vec3 tint, float l){
@@ -147,19 +241,56 @@ void main(){
   A *= hasFace; Bp *= hasFace; Cp *= hasFace; Dp *= hasFace;
   Ep *= hasFace; Fp *= hasFace;
 
-  // ---- blemish / spot removal: keep the grain, drop the dark/red spot ----
-  vec3 d0 = c - lo;
-  float hfL = dot(d0, LUMA);
-  float redX = max(0.0, c.r - 0.5 * (c.g + c.b));
-  float darkSpot = smoothstep(0.0, 0.055, -hfL);
-  float redSpot = smoothstep(0.02, 0.12, redX);
-  float spotW = clamp(darkSpot + 0.7 * redSpot, 0.0, 1.0) * clamp(Cp.x, 0.0, 1.0);
-  vec3 res = c - d0 * spotW * 0.9 * skin;
-  res = mix(res, lo, spotW * 0.35 * skin);
+  // ---- spot removal (Evoto SpotlessProcessWithSkinMask) ----
+  // dark spots are lifted toward the low frequency, bright spots pulled
+  // down; factor = face mask * skin mask * degree
+  vec3 res = c;
+  float spotF = clamp(hasFace * skin * Cp.x, 0.0, 1.0);
+  if (spotF > 0.0) {
+    float dPos = length(max(lo - c, 0.0)) * SPOT_DIST_FACTOR;
+    if (dPos > SPOT_DIST_THRESHOLD) {
+      vec3 dd = clamp(lo - c, SPOT_DARK_DIFF_MIN, SPOT_DARK_DIFF_MAX);
+      res = mix(c, min(c + dd, 1.0), spotF);
+    } else {
+      float dNeg = length(max(c - lo, 0.0)) * SPOT_DIST_FACTOR;
+      if (dNeg > SPOT_DIST_THRESHOLD) {
+        res = mix(c, lo + (c - lo) * SPOT_WHITE_DIFF_FACTOR, spotF);
+      }
+    }
+  }
 
-  // ---- skin: frequency separation (low freq stays, high freq attenuated) ----
-  vec3 hf  = res - lo;
-  res = res - hf * (A.x * (1.0 - A.y * 0.82) * skin);
+  // ---- skin: high/low frequency retouch (Evoto RetouchHLFreqProcessSimple) ----
+  // base = median, new base = gauss low frequency; the adjust LUT is identity.
+  if (skin > 0.001) {
+    vec3 src = res;
+    vec3 base = texture(uMedian, uv).rgb;
+    vec3 newBase = lo;
+    vec3 high = src - base;
+    vec3 resHigh = high;
+    vec3 ref = src;
+    float spotDeg = Cp.x;
+    if (spotDeg > 0.0) {
+      float refW = length(high) * 0.577350259;
+      float darkest = min(src.r, min(src.g, src.b));
+      if (refW > HL_ACNE_THRESHOLD || darkest < 0.01) {
+        resHigh = mix(high, high * HL_SPOT_HF_FACTOR, spotDeg * skin);
+        float ma = min(HL_SPOT_LF_ALPHA + 0.2, 1.0);
+        ref = mix(base, newBase, ma * spotDeg * skin) + resHigh;
+      }
+    }
+    float retDeg = A.x;
+    if (retDeg > 0.0) {
+      vec3 v = resHigh * 7.07;
+      v = min(v * v, vec3(1.0));
+      float p = clamp((min(src.r, newBase.r - 0.1) - 0.2) * 4.0, 0.0, 1.0);
+      float meanVar = (v.r + v.g + v.b) / 3.0;
+      float wf = mix(1.0, 1.0 - meanVar / (meanVar + 0.1), 0.9);
+      float w = wf * p * retDeg;
+      ref = mix(ref, newBase, w) + resHigh * (clamp(A.y, 0.0, 1.0) * HL_TEXTURE_KEEP * w);
+    }
+    vec3 diff = clamp(ref - src, HL_DIFF_MIN, HL_DIFF_MAX);
+    res = mix(src, src + diff, skin);
+  }
   res = mix(res, lo, A.z * 0.22 * skin);
 
   // ---- redness / blotch reduction inside skin ----
@@ -338,10 +469,23 @@ void main(){
   float vig = smoothstep(0.35, 1.05, length(d) * 1.55);
   col *= 1.0 - uVignette * vig * 0.85;
 
-  // ---- film grain ----
-  float g2 = hash21(uv * uSize + uSeed) - 0.5;
-  float mid = 1.0 - abs(clamp(lg2, 0.0, 1.0) - 0.5) * 1.6;
-  col += g2 * uGrain * 0.10 * (0.35 + 0.65 * max(mid, 0.0));
+  // ---- film grain (Evoto RealGrain: YUV noise, Catmull-Rom sampled) ----
+  if (uGrain > 0.001) {
+    col = clamp(col, 0.0, 1.0);
+    float Y = 0.257 * col.r + 0.504 * col.g + 0.098 * col.b;
+    float V = 0.439 * col.r - 0.368 * col.g - 0.071 * col.b;
+    float U = -0.148 * col.r - 0.291 * col.g + 0.439 * col.b;
+    vec2 nIdx = mod(uv * uSize / GRAIN_SCALE + vec2(uSeed * 37.0, uSeed * 91.0), 1024.0) / 1024.0;
+    vec3 noise = (sampleCatmullRom(uNoise, nIdx, vec2(1024.0)).rgb - 0.5) * 2.0 * (uGrain * GRAIN_THRESHOLD);
+    // stand-in for s_hsm_weight_tex: mid-tones carry the most grain
+    float yN = clamp(Y / (219.0 / 255.0), 0.0, 1.0);
+    float hsm = 0.35 + 0.65 * max(1.0 - abs(yN - 0.5) * 1.6, 0.0);
+    noise *= GRAIN_STRENGTH * hsm;
+    Y = clamp(Y + noise.r, 0.0, 219.06 / 255.0);
+    V = clamp(V + noise.g, -111.96 / 255.0, 111.96 / 255.0);
+    U = clamp(U + noise.b, -111.92 / 255.0, 111.92 / 255.0);
+    col = vec3(1.164 * Y + 1.596 * V, 1.164 * Y - 0.813 * V - 0.391 * U, 1.164 * Y + 2.018 * U);
+  }
 
   fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }`;
