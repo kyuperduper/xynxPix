@@ -102,12 +102,30 @@ export function skinScoreAdaptive(r, g, b, meanHsv, stdHsv) {
 }
 
 /**
- * Blended skin score: mix of the fixed HSV score and the adaptive
- * score by `adaptiveWeight` (0 = fixed only, 1 = adaptive only).
+ * Soft fixed-threshold score used inside Evoto's SkinMask_HSV_Adaptive
+ * (`fixedThresholdSkin`). Unlike skinScoreFixed it uses saturation and
+ * smoothstep ramps on all three HSV components:
+ *   hue   skin near red: smoothstep(0.12, 0.06, h) + smoothstep(0.88, 0.94, h)
+ *   sat   smoothstep(0.03, 0.10, s) * smoothstep(0.80, 0.60, s)
+ *   value smoothstep(0.05, 0.12, v) * smoothstep(1.0, 0.90, v)
+ */
+export function skinScoreThreshold(r, g, b) {
+  const [h, s, v] = rgbToHsv(r, g, b);
+  const hScore = clamp01(smoothstep(0.12, 0.06, h) + smoothstep(0.88, 0.94, h));
+  const sScore = smoothstep(0.03, 0.10, s) * smoothstep(0.80, 0.60, s);
+  const vScore = smoothstep(0.05, 0.12, v) * smoothstep(1.0, 0.90, v);
+  return hScore * sScore * vScore;
+}
+
+/**
+ * Blended skin score, following SkinMask_HSV_Adaptive:
+ * mix(skinScoreThreshold, skinScoreAdaptive, adaptiveWeight).
+ * Without face statistics the standalone SkinMask_HSV score
+ * (skinScoreFixed) is used instead.
  */
 export function skinScore(r, g, b, { meanHsv = null, stdHsv = null, adaptiveWeight = 0 } = {}) {
-  const fixed = skinScoreFixed(r, g, b);
-  if (!(adaptiveWeight > 0) || !meanHsv || !stdHsv) return fixed;
+  if (!meanHsv || !stdHsv) return skinScoreFixed(r, g, b);
+  const fixed = skinScoreThreshold(r, g, b);
   const adaptive = skinScoreAdaptive(r, g, b, meanHsv, stdHsv);
   return fixed + (adaptive - fixed) * clamp01(adaptiveWeight);
 }
@@ -116,4 +134,155 @@ export function skinScore(r, g, b, { meanHsv = null, stdHsv = null, adaptiveWeig
 export function chinShadowLift({ luma: pixelLuma = 0.5, mask = 0, amount = 0 } = {}) {
   const shadow = 1 - smoothstep(0.0, 0.55, pixelLuma);
   return clamp01(mask) * clamp01(amount) * shadow * 0.20;
+}
+
+/*
+ * ---------------------------------------------------------------------------
+ * Evoto shader formulas (pix-fixer extracted GLSL), mirrored for the
+ * composite shader. The formulas follow the original sources:
+ *   Spotless_SpotlessProcessWithSkinMask.frag
+ *   FaceRetouch_RetouchHLFreq_RetouchHLFreqProcessSimple.frag
+ *   RealGrain_NoiseBlend.frag
+ * The original uniform VALUES were not recovered (the effect JSON is not
+ * mapped to u_* uniforms), so every number in EVOTO_CONSTS is a XynxPix
+ * choice. gl/shaders.js interpolates these constants into GLSL so the
+ * shader and this mirror never drift apart.
+ * ---------------------------------------------------------------------------
+ */
+export const EVOTO_CONSTS = Object.freeze({
+  // Spotless (u_dist_factor, u_dist_threshold, u_dark_diff_*, u_white_diff_factor)
+  spotDistFactor: 1.0,
+  spotDistThreshold: 0.035,
+  spotDarkDiffMin: 0.0,
+  spotDarkDiffMax: 0.25,
+  spotWhiteDiffFactor: 0.35,
+  // RetouchHLFreq (u_spotless_*, u_diff_min/max_range)
+  hlAcneThreshold: 0.03,
+  hlSpotHighFreqFactor: 0.15,
+  hlSpotLowFreqAlpha: 0.5,
+  hlDiffMin: -0.15,
+  hlDiffMax: 0.15,
+  // MedianBlur3x3 tap spacing (u_hor/ver_interval) in quarter-res texels
+  medianInterval: 1.0,
+  // RealGrain (u_threshold per slider unit, per-axis strength.rgb)
+  grainThreshold: 0.045,
+  grainStrengthY: 1.0,
+  grainStrengthC: 0.35,
+});
+
+const add3 = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const sub3 = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const scale3 = (a, k) => [a[0] * k, a[1] * k, a[2] * k];
+const mix3 = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+const len3 = (a) => Math.hypot(a[0], a[1], a[2]);
+const max30 = (a) => [Math.max(a[0], 0), Math.max(a[1], 0), Math.max(a[2], 0)];
+const clamp3 = (a, lo, hi) => a.map((v) => Math.min(hi, Math.max(lo, v)));
+
+/**
+ * SpotlessProcessWithSkinMask: dark spots are lifted toward the blur
+ * (clamped difference), bright spots are pulled toward it by
+ * `whiteDiffFactor`. factor = clamp(faceMask * skinMask * degree).
+ * @param {number[]} src rgb 0..1
+ * @param {number[]} blur rgb 0..1 (low frequency)
+ */
+export function spotlessDirectional(src, blur, { faceMask = 1, skinMask = 1, degree = 0, k = EVOTO_CONSTS } = {}) {
+  const factor = clamp01(faceMask * skinMask * degree);
+  if (!(factor > 0)) return src.slice();
+  const dPos = len3(max30(sub3(blur, src))) * k.spotDistFactor;
+  if (dPos > k.spotDistThreshold) {
+    const diff = clamp3(sub3(blur, src), k.spotDarkDiffMin, k.spotDarkDiffMax);
+    const lifted = add3(src, diff).map((v) => Math.min(v, 1));
+    return mix3(src, lifted, factor);
+  }
+  const dNeg = len3(max30(sub3(src, blur))) * k.spotDistFactor;
+  if (dNeg > k.spotDistThreshold) {
+    const ref = add3(blur, scale3(sub3(src, blur), k.spotWhiteDiffFactor));
+    return mix3(src, ref, factor);
+  }
+  return src.slice();
+}
+
+/**
+ * RetouchHLFreqProcessSimple with an identity adjust LUT (the original
+ * remaps the high frequency through a LUT whose contents are unknown).
+ * base = median low frequency, newBase = gauss low frequency.
+ */
+export function hlFreqRetouch(src, base, newBase, {
+  skinMask = 0, spotlessDegree = 0, retouchDegree = 0, highFreqFactor = 0, k = EVOTO_CONSTS,
+} = {}) {
+  if (!(skinMask > 0.001)) return src.slice();
+  const high = sub3(src, base);
+  let resHigh = high;
+  let ref = src;
+  if (spotlessDegree > 0) {
+    const refWeight = len3(high) * 0.577350259;
+    const darkest = Math.min(src[0], src[1], src[2]);
+    if (refWeight > k.hlAcneThreshold || darkest < 0.01) {
+      resHigh = mix3(high, scale3(high, k.hlSpotHighFreqFactor), spotlessDegree * skinMask);
+      const mixAlpha = Math.min(k.hlSpotLowFreqAlpha + 0.2, 1);
+      ref = add3(mix3(base, newBase, mixAlpha * spotlessDegree * skinMask), resHigh);
+    }
+  }
+  if (retouchDegree > 0) {
+    const v = scale3(resHigh, 7.07).map((x) => Math.min(x * x, 1));
+    const p = clamp01((Math.min(src[0], newBase[0] - 0.1) - 0.2) * 4);
+    const meanVar = (v[0] + v[1] + v[2]) / 3;
+    const theta = 0.1;
+    const wf = 1 + ((1 - meanVar / (meanVar + theta)) - 1) * 0.9;
+    const weight = wf * p * retouchDegree;
+    // + res_high_color * u_retouch_high_freq_factor (flat, as in the original)
+    ref = add3(mix3(ref, newBase, weight), scale3(resHigh, clamp01(highFreqFactor)));
+  }
+  const diff = clamp3(sub3(ref, src), k.hlDiffMin, k.hlDiffMax);
+  return mix3(src, add3(src, diff), skinMask);
+}
+
+/** RealGrain RGB → (Y, V, U), BT.601 studio-range coefficients. */
+export function rgbToYvu601(r, g, b) {
+  return [
+    0.257 * r + 0.504 * g + 0.098 * b,
+    0.439 * r - 0.368 * g - 0.071 * b,
+    -0.148 * r - 0.291 * g + 0.439 * b,
+  ];
+}
+
+/** RealGrain (Y, V, U) → RGB, clamped to 0..1. */
+export function yvu601ToRgb(y, v, u) {
+  return clamp3([
+    1.164 * y + 1.596 * v,
+    1.164 * y - 0.813 * v - 0.391 * u,
+    1.164 * y + 2.018 * u,
+  ], 0, 1);
+}
+
+/**
+ * RealGrain noise blend for one pixel. `noise` is the sampled noise
+ * texture value (rgb 0..1). `weight` is the per-channel s_hsm_weight_tex
+ * value; its contents are not in the reference, so it defaults to the
+ * neutral all-white (1,1,1): noise.rgb *= strength.rgb * hsm_weight.rgb.
+ */
+export function grainBlend(rgb, noise, { amount = 0, weight = [1, 1, 1], k = EVOTO_CONSTS } = {}) {
+  const [y, v, u] = rgbToYvu601(rgb[0], rgb[1], rgb[2]);
+  const thr = amount * k.grainThreshold;
+  const strength = [k.grainStrengthY, k.grainStrengthC, k.grainStrengthC];
+  const n = noise.map((x, i) => (x - 0.5) * 2 * thr * strength[i] * weight[i]);
+  return yvu601ToRgb(
+    Math.min(219.06 / 255, Math.max(0, y + n[0])),
+    Math.min(111.96 / 255, Math.max(-111.96 / 255, v + n[1])),
+    Math.min(111.92 / 255, Math.max(-111.92 / 255, u + n[2])),
+  );
+}
+
+/**
+ * MedianBlur3x3: per-channel median of the 3x3 neighbourhood (the
+ * original uses a forgetful-selection network; the result is the same
+ * median). `taps` is 9 rgb triples in any order.
+ */
+export function median3x3(taps) {
+  const out = [0, 0, 0];
+  for (let c = 0; c < 3; c++) {
+    const vals = taps.map((t) => t[c]).sort((a, b) => a - b);
+    out[c] = vals[4];
+  }
+  return out;
 }
