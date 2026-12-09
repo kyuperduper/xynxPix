@@ -14,6 +14,7 @@
 import {
   buildMaskShapes, buildMaskShapesForFaces, expandPolygon,
 } from '../core/mask_shapes.js';
+import { skinScore, rgbToHsv } from '../core/retouch.js';
 
 export const MASK_SIZE = 512;
 export const FACE_INDEX_STEPS = 16;
@@ -87,7 +88,69 @@ function packChannels(size, channels) {
  * @param {Array<Array<{x:number,y:number}>>} faces landmark sets (normalized)
  * @returns {HTMLCanvasElement} RGBA mask canvas (or a blank one when no face)
  */
-export function renderMaskCanvas(faces, size = MASK_SIZE) {
+/**
+ * Refine the packed skin channel (R) with the HSV skin score sampled
+ * from the source image: the polygon mask stays the support, and the
+ * per-pixel score (fixed thresholds blended with an adaptive score
+ * whose mean/std come from the masked region) suppresses non-skin
+ * colours inside it.
+ */
+function refineSkinWithHsv(maskCanvas, sourceCanvas, size) {
+  const src = canvas(size);
+  const sctx = src.getContext('2d', { willReadFrequently: true });
+  sctx.drawImage(sourceCanvas, 0, 0, size, size);
+  const srcData = sctx.getImageData(0, 0, size, size).data;
+
+  const mctx = maskCanvas.getContext('2d', { willReadFrequently: true });
+  const img = mctx.getImageData(0, 0, size, size);
+  const data = img.data;
+
+  // Face-region HSV statistics over strongly masked pixels.
+  let count = 0;
+  let sumH = [0, 0];
+  let sumS = 0, sumV = 0, sumS2 = 0, sumV2 = 0;
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i] < 128) continue;
+    const [h, s, v] = rgbToHsv(srcData[i] / 255, srcData[i + 1] / 255, srcData[i + 2] / 255);
+    const ang = h * Math.PI * 2;
+    sumH[0] += Math.cos(ang); sumH[1] += Math.sin(ang);
+    sumS += s; sumV += v; sumS2 += s * s; sumV2 += v * v;
+    count++;
+  }
+  let meanHsv = null, stdHsv = null, adaptiveWeight = 0;
+  if (count >= 100) {
+    const meanH = (Math.atan2(sumH[1], sumH[0]) / (Math.PI * 2) + 1) % 1;
+    const meanS = sumS / count, meanV = sumV / count;
+    // Circular hue std from the mean resultant length.
+    const rBar = Math.min(1, Math.hypot(sumH[0], sumH[1]) / count);
+    const stdH = rBar > 0.01
+      ? Math.sqrt(Math.max(0, -2 * Math.log(rBar))) / (Math.PI * 2)
+      : 0.05;
+    meanHsv = [meanH, meanS, meanV];
+    stdHsv = [
+      stdH,
+      Math.sqrt(Math.max(0, sumS2 / count - meanS * meanS)),
+      Math.sqrt(Math.max(0, sumV2 / count - meanV * meanV)),
+    ];
+    adaptiveWeight = 0.4;
+  }
+
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i] === 0) continue;
+    const score = skinScore(
+      srcData[i] / 255, srcData[i + 1] / 255, srcData[i + 2] / 255,
+      { meanHsv, stdHsv, adaptiveWeight },
+    );
+    // Never let the HSV score erase the polygon mask outright:
+    // keep a 35% floor so shadowed skin (value <= 0.2 in the fixed
+    // score) still receives a softened correction instead of a
+    // hard-edged patch boundary.
+    data[i] = Math.round(data[i] * (0.35 + 0.65 * score));
+  }
+  mctx.putImageData(img, 0, 0);
+}
+
+export function renderMaskCanvas(faces, size = MASK_SIZE, sourceCanvas = null) {
   const list = (faces || []).filter((f) => Array.isArray(f) && f.length >= 400);
   const shapesList = list.map((lm) => buildMaskShapes(lm));
   const shapes = buildMaskShapesForFaces(list);
@@ -134,6 +197,7 @@ export function renderMaskCanvas(faces, size = MASK_SIZE) {
   }, size * 0.010);
 
   const out = packChannels(size, [skinC, eyeC, teethC]);
+  if (sourceCanvas) refineSkinWithHsv(out, sourceCanvas, size);
   out.__shapes = shapes;
 
   // under-eye (R) + under-chin shadow (G)

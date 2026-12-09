@@ -3,14 +3,16 @@
  *
  * Pipeline per frame:
  *   1. grid mesh warp  → warp texture (RGBA8, target size)
- *   2. quarter-res separable gaussian → blur texture
+ *   2. quarter-res 3x3 median → median texture (HL-freq base)
+ *      quarter-res separable gaussian → blur texture
  *   3. composite (masks + skin + eyes + grade + grain + compare split) → canvas / FBO
  *
  * All geometry math lives in ../core/warp.js so it can be unit tested in node.
  */
 import {
-  FULLSCREEN_VERT, MESH_VERT, MESH_FRAG, BLUR_FRAG, COMPOSITE_FRAG,
+  FULLSCREEN_VERT, MESH_VERT, MESH_FRAG, BLUR_FRAG, MEDIAN_FRAG, COMPOSITE_FRAG,
 } from './shaders.js';
+import { EVOTO_CONSTS } from '../core/retouch.js';
 import { LIP_COLORS, BLUSH_TONES, paletteFloat32 } from '../core/palette.js';
 
 function compile(gl, type, source) {
@@ -76,9 +78,44 @@ function makeTarget(gl, w, h) {
   return { tex, fbo, w, h, ok };
 }
 
+export const NOISE_SIZE = 1024;
+
+/**
+ * Deterministic 1024x1024 RGB uniform noise for RealGrain (the original
+ * samples a 1024² noise texture; its contents are not recovered).
+ */
+export function buildNoisePixels(size = NOISE_SIZE, seed = 0x9e3779b9) {
+  const px = new Uint8Array(size * size * 4);
+  let a = seed >>> 0;
+  for (let i = 0; i < px.length; i += 4) {
+    for (let c = 0; c < 3; c++) {
+      // mulberry32
+      a = (a + 0x6d2b79f5) >>> 0;
+      let t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      px[i + c] = ((t ^ (t >>> 14)) >>> 0) & 255;
+    }
+    px[i + 3] = 255;
+  }
+  return px;
+}
+
+function makeNoiseTexture(gl) {
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, NOISE_SIZE, NOISE_SIZE, 0, gl.RGBA, gl.UNSIGNED_BYTE, buildNoisePixels());
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+  gl.bindTexture(gl.TEXTURE_2D, null);
+  return t;
+}
+
 const UNIFORM_NAMES = [
-  'uWarp', 'uBlur', 'uBlurWide', 'uMask', 'uUnder', 'uWrinkle', 'uFaceIdx', 'uSrc',
-  'uMakeup', 'uDetail', 'uScene',
+  'uWarp', 'uBlur', 'uBlurWide', 'uMedian', 'uMask', 'uUnder', 'uWrinkle', 'uFaceIdx', 'uSrc',
+  'uMakeup', 'uDetail', 'uScene', 'uNoise',
   'uTexel', 'uSize', 'uSplit', 'uShowOrig', 'uSeed',
   'uExposure', 'uContrast', 'uHighlights', 'uShadows', 'uTemp', 'uTint', 'uSat',
   'uClarity', 'uVignette', 'uGrain',
@@ -163,6 +200,7 @@ export class XynxPixRenderer {
     this.detailTex = makeTexture(gl);
     this.sceneTex = makeTexture(gl);
     this.faceIdxTex = makeTexture(gl);
+    this.noiseTex = makeNoiseTexture(gl);
     this.faceUniforms = emptyFaceUniforms();
     this.lipPalette = paletteFloat32(LIP_COLORS);
     this.blushPalette = paletteFloat32(BLUSH_TONES);
@@ -171,9 +209,11 @@ export class XynxPixRenderer {
     this.blurWideTarget = null;
     this.tmpTarget = null;
     this.wideTmpTarget = null;
+    this.medianTarget = null;
 
     this.mesh = program(gl, MESH_VERT, MESH_FRAG, ['aPos', 'aUv'], ['uTex']);
     this.blur = program(gl, FULLSCREEN_VERT, BLUR_FRAG, ['aPos'], ['uTex', 'uStep']);
+    this.median = program(gl, FULLSCREEN_VERT, MEDIAN_FRAG, ['aPos'], ['uTex', 'uStep']);
     this.comp = program(gl, FULLSCREEN_VERT, COMPOSITE_FRAG, ['aPos'], UNIFORM_NAMES);
 
     // fullscreen triangle strip quad (-1..1)
@@ -188,6 +228,12 @@ export class XynxPixRenderer {
     this.meshIndexCount = 0;
     this.maskCanvas = null;
     this.hasSource = false;
+    // Warped copies of the mask textures (rendered through the same
+    // mesh as the image so corrections follow the warp instead of
+    // being sampled in unwarped coordinates).
+    this.warpedMasks = null;
+    this._maskSize = 512;
+    this._maskWarpDirty = true;
   }
 
   get ready() {
@@ -225,6 +271,8 @@ export class XynxPixRenderer {
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
     };
+    this._maskSize = source.width || 512;
+    this._maskWarpDirty = true;
     upload(this.maskTex, source);
     upload(this.underTex, under || source);
     upload(this.wrinkleTex, wrinkle || source);
@@ -251,6 +299,43 @@ export class XynxPixRenderer {
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.idxBuf);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
     this.meshIndexCount = indices.length;
+    this._maskWarpDirty = true;
+  }
+
+  _ensureWarpedMasks() {
+    const gl = this.gl;
+    if (this.warpedMasks && this.warpedMasks[0].w === this._maskSize) return;
+    if (this.warpedMasks) {
+      for (const t of this.warpedMasks) {
+        gl.deleteTexture(t.tex);
+        gl.deleteFramebuffer(t.fbo);
+      }
+    }
+    this.warpedMasks = [];
+    for (let i = 0; i < 7; i++) {
+      this.warpedMasks.push(makeTarget(gl, this._maskSize, this._maskSize));
+    }
+  }
+
+  _drawMeshInto(tex, target) {
+    const gl = this.gl;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo);
+    gl.viewport(0, 0, target.w, target.h);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.useProgram(this.mesh.program);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.uniform1i(this.mesh.uniforms.uTex, 0);
+    const m = this.mesh.attributes;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.meshBuf);
+    gl.enableVertexAttribArray(m.aPos);
+    gl.vertexAttribPointer(m.aPos, 2, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.uvBuf);
+    gl.enableVertexAttribArray(m.aUv);
+    gl.vertexAttribPointer(m.aUv, 2, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.idxBuf);
+    gl.drawElements(gl.TRIANGLES, this.meshIndexCount, gl.UNSIGNED_SHORT, 0);
   }
 
   _ensureSize(w, h) {
@@ -266,6 +351,7 @@ export class XynxPixRenderer {
     drop(this.blurWideTarget);
     drop(this.tmpTarget);
     drop(this.wideTmpTarget);
+    drop(this.medianTarget);
     this.warpTarget = makeTarget(gl, w, h);
     const bw = Math.max(2, Math.round(w / 4));
     const bh = Math.max(2, Math.round(h / 4));
@@ -273,6 +359,7 @@ export class XynxPixRenderer {
     this.blurTarget = makeTarget(gl, bw, bh);
     this.wideTmpTarget = makeTarget(gl, bw, bh);
     this.blurWideTarget = makeTarget(gl, bw, bh);
+    this.medianTarget = makeTarget(gl, bw, bh);
   }
 
   _drawQuad() {
@@ -303,25 +390,37 @@ export class XynxPixRenderer {
     gl.disable(gl.SCISSOR_TEST);
 
     // --- pass 1: mesh warp ---
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.warpTarget.fbo);
-    gl.viewport(0, 0, this.width, this.height);
-    gl.clearColor(0, 0, 0, 0);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-    gl.useProgram(this.mesh.program);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.sourceTex);
-    gl.uniform1i(this.mesh.uniforms.uTex, 0);
-    const m = this.mesh.attributes;
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.meshBuf);
-    gl.enableVertexAttribArray(m.aPos);
-    gl.vertexAttribPointer(m.aPos, 2, gl.FLOAT, false, 0, 0);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.uvBuf);
-    gl.enableVertexAttribArray(m.aUv);
-    gl.vertexAttribPointer(m.aUv, 2, gl.FLOAT, false, 0, 0);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.idxBuf);
-    gl.drawElements(gl.TRIANGLES, this.meshIndexCount, gl.UNSIGNED_SHORT, 0);
+    this._drawMeshInto(this.sourceTex, this.warpTarget);
 
-    // --- pass 2: quarter-res separable blur ---
+    // --- pass 1b: warp the mask textures with the same mesh so the
+    // composite samples corrections at the warped positions ---
+    if (this._maskWarpDirty && this.meshIndexCount > 0) {
+      this._ensureWarpedMasks();
+      const srcs = [
+        this.maskTex, this.underTex, this.wrinkleTex, this.faceIdxTex,
+        this.makeupTex, this.detailTex, this.sceneTex,
+      ];
+      for (let i = 0; i < 7; i++) this._drawMeshInto(srcs[i], this.warpedMasks[i]);
+      this._maskWarpDirty = false;
+    }
+    const wm = this.warpedMasks && !this._maskWarpDirty ? this.warpedMasks : null;
+
+    // --- pass 2a: quarter-res 3x3 median (Evoto MedianBlur3x3), the
+    // base layer of the high/low frequency retouch ---
+    gl.useProgram(this.median.program);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.medianTarget.fbo);
+    gl.viewport(0, 0, this.medianTarget.w, this.medianTarget.h);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.warpTarget.tex);
+    gl.uniform1i(this.median.uniforms.uTex, 0);
+    gl.uniform2f(
+      this.median.uniforms.uStep,
+      EVOTO_CONSTS.medianInterval / this.medianTarget.w,
+      EVOTO_CONSTS.medianInterval / this.medianTarget.h,
+    );
+    this._drawQuad();
+
+    // --- pass 2b: quarter-res separable blur ---
     gl.useProgram(this.blur.program);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.tmpTarget.fbo);
     gl.viewport(0, 0, this.tmpTarget.w, this.tmpTarget.h);
@@ -363,32 +462,38 @@ export class XynxPixRenderer {
     gl.bindTexture(gl.TEXTURE_2D, this.blurTarget.tex);
     gl.uniform1i(u.uBlur, 1);
     gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, this.maskTex);
+    gl.bindTexture(gl.TEXTURE_2D, wm ? wm[0].tex : this.maskTex);
     gl.uniform1i(u.uMask, 2);
     gl.activeTexture(gl.TEXTURE3);
     gl.bindTexture(gl.TEXTURE_2D, this.sourceTex);
     gl.uniform1i(u.uSrc, 3);
     gl.activeTexture(gl.TEXTURE4);
-    gl.bindTexture(gl.TEXTURE_2D, this.underTex);
+    gl.bindTexture(gl.TEXTURE_2D, wm ? wm[1].tex : this.underTex);
     gl.uniform1i(u.uUnder, 4);
     gl.activeTexture(gl.TEXTURE5);
-    gl.bindTexture(gl.TEXTURE_2D, this.wrinkleTex);
+    gl.bindTexture(gl.TEXTURE_2D, wm ? wm[2].tex : this.wrinkleTex);
     gl.uniform1i(u.uWrinkle, 5);
     gl.activeTexture(gl.TEXTURE6);
-    gl.bindTexture(gl.TEXTURE_2D, this.faceIdxTex);
+    gl.bindTexture(gl.TEXTURE_2D, wm ? wm[3].tex : this.faceIdxTex);
     gl.uniform1i(u.uFaceIdx, 6);
     gl.activeTexture(gl.TEXTURE7);
     gl.bindTexture(gl.TEXTURE_2D, this.blurWideTarget.tex);
     gl.uniform1i(u.uBlurWide, 7);
     gl.activeTexture(gl.TEXTURE8);
-    gl.bindTexture(gl.TEXTURE_2D, this.makeupTex);
+    gl.bindTexture(gl.TEXTURE_2D, wm ? wm[4].tex : this.makeupTex);
     gl.uniform1i(u.uMakeup, 8);
     gl.activeTexture(gl.TEXTURE9);
-    gl.bindTexture(gl.TEXTURE_2D, this.detailTex);
+    gl.bindTexture(gl.TEXTURE_2D, wm ? wm[5].tex : this.detailTex);
     gl.uniform1i(u.uDetail, 9);
     gl.activeTexture(gl.TEXTURE10);
-    gl.bindTexture(gl.TEXTURE_2D, this.sceneTex);
+    gl.bindTexture(gl.TEXTURE_2D, wm ? wm[6].tex : this.sceneTex);
     gl.uniform1i(u.uScene, 10);
+    gl.activeTexture(gl.TEXTURE11);
+    gl.bindTexture(gl.TEXTURE_2D, this.noiseTex);
+    gl.uniform1i(u.uNoise, 11);
+    gl.activeTexture(gl.TEXTURE12);
+    gl.bindTexture(gl.TEXTURE_2D, this.medianTarget.tex);
+    gl.uniform1i(u.uMedian, 12);
     if (u.uFaceA) gl.uniform4fv(u.uFaceA, this.faceUniforms.a);
     if (u.uFaceB) gl.uniform4fv(u.uFaceB, this.faceUniforms.b);
     if (u.uFaceC) gl.uniform4fv(u.uFaceC, this.faceUniforms.c);
@@ -435,8 +540,11 @@ export class XynxPixRenderer {
   dispose() {
     const gl = this.gl;
     if (!gl) return;
-    for (const t of [this.warpTarget, this.blurTarget, this.blurWideTarget, this.tmpTarget, this.wideTmpTarget]) {
+    for (const t of [this.warpTarget, this.blurTarget, this.blurWideTarget, this.tmpTarget, this.wideTmpTarget, this.medianTarget]) {
       if (t) { gl.deleteTexture(t.tex); gl.deleteFramebuffer(t.fbo); }
+    }
+    if (this.warpedMasks) {
+      for (const t of this.warpedMasks) { gl.deleteTexture(t.tex); gl.deleteFramebuffer(t.fbo); }
     }
     gl.deleteTexture(this.sourceTex);
     gl.deleteTexture(this.maskTex);
@@ -446,12 +554,14 @@ export class XynxPixRenderer {
     gl.deleteTexture(this.detailTex);
     gl.deleteTexture(this.sceneTex);
     gl.deleteTexture(this.faceIdxTex);
+    gl.deleteTexture(this.noiseTex);
     gl.deleteBuffer(this.quadBuf);
     gl.deleteBuffer(this.meshBuf);
     gl.deleteBuffer(this.uvBuf);
     gl.deleteBuffer(this.idxBuf);
     gl.deleteProgram(this.mesh.program);
     gl.deleteProgram(this.blur.program);
+    gl.deleteProgram(this.median.program);
     gl.deleteProgram(this.comp.program);
   }
 }
