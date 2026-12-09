@@ -111,10 +111,12 @@ func usage() {
       xynxpix-pro list
       xynxpix-pro decrypt <pixcook-archive> <hashId|memberName> <output>
       xynxpix-pro verify <pixcook-archive>
+      xynxpix-pro render <in-image> <out-image> [--exposure N] [--grain N] ...
 
     list     print the immediate hashId -> member mapping census
     decrypt  extract one member (md5_key scheme, else QrcAI transform, else raw)
     verify   count members and check md5_key integrity for encrypted ones
+    render   run the equivalent-reimplementation pipeline on an image
     """)
 }
 
@@ -183,6 +185,13 @@ case "verify":
         }
     }
     print("members=\(members.count) md5_key_ok=\(encrypted) qrcai_dunn=\(qrcAiMarkers) failed=\(failed)")
+
+case "render":
+    #if canImport(Metal)
+    exit(RenderCommand.run(Array(args.dropFirst(2))))
+    #else
+    fputs("render requires Metal (build on macOS)\n", stderr); exit(1)
+    #endif
 
 default:
     usage()

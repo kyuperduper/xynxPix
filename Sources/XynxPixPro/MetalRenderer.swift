@@ -93,12 +93,13 @@ final class MetalRenderer {
 
     // MARK: - Texture helpers
 
-    /// A renderable + sampleable texture of the given size.
-    func makeTarget(width: Int, height: Int) throws -> MTLTexture {
+    /// A renderable + sampleable texture. Intermediates default to `.private`;
+    /// pass `.shared` for a texture the CPU must read back (getBytes).
+    func makeTarget(width: Int, height: Int, storage: MTLStorageMode = .private) throws -> MTLTexture {
         let d = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: pixelFormat, width: max(1, width), height: max(1, height), mipmapped: false)
         d.usage = [.renderTarget, .shaderRead]
-        d.storageMode = .private
+        d.storageMode = storage
         guard let t = device.makeTexture(descriptor: d) else { throw MetalRendererError.noDevice }
         return t
     }
@@ -108,6 +109,7 @@ final class MetalRenderer {
         let d = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: pixelFormat, width: width, height: height, mipmapped: false)
         d.usage = [.shaderRead, .renderTarget]
+        d.storageMode = .shared
         guard let t = device.makeTexture(descriptor: d) else { throw MetalRendererError.noDevice }
         rgba.withUnsafeBytes { buf in
             t.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
@@ -134,7 +136,7 @@ final class MetalRenderer {
         let blur = try makeTarget(width: bw, height: bh)
         let wideTmp = try makeTarget(width: bw, height: bh)
         let blurWide = try makeTarget(width: bw, height: bh)
-        let output = try makeTarget(width: w, height: h)
+        let output = try makeTarget(width: w, height: h, storage: .shared)
 
         guard let cmd = queue.makeCommandBuffer() else { throw MetalRendererError.noDevice }
 
