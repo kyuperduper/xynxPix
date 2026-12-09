@@ -29,11 +29,15 @@ final class Pipeline {
     init(renderer: MetalRenderer) { self.renderer = renderer }
     convenience init() throws { self.init(renderer: try MetalRenderer()) }
 
+    /// Build masks automatically from detected landmarks (pass false to skip,
+    /// e.g. when supplying masks explicitly or to save the rasterization cost).
+    var buildMasks = true
+
     /// Run the full pipeline and return the retouched image.
     func process(_ image: CGImage,
                  detector: PortraitDetecting = NullDetector(),
                  params: PipelineParams = PipelineParams(),
-                 masks: MaskTextures = MaskTextures()) throws -> CGImage {
+                 masks: MaskTextures? = nil) throws -> CGImage {
         let w = image.width, h = image.height
         let rgba = try Pipeline.cgToRGBA(image)
         let source = try renderer.makeImageTexture(rgba: rgba, width: w, height: h)
@@ -42,12 +46,19 @@ final class Pipeline {
         let splats = Warp.buildWarpSplats(faces, params: .perFace(params.facesWarp))
         let mesh = Warp.buildWarpMesh(splats)
 
+        // auto masks from the detected landmarks (unless supplied)
+        var maskTex = masks ?? MaskTextures()
+        if masks == nil && buildMasks && !faces.isEmpty {
+            let bmp = MaskRasterizer.build(faces: faces, source: (rgba, w, h))
+            maskTex = try MaskRasterizer.textures(bmp, renderer: renderer)
+        }
+
         let faceU = MetalUniforms.buildFaceUniforms(params.facesRetouch)
         let globals = MetalUniforms.buildGlobals(params.globals)
         let pal = Palette.metalPalette()
 
         let out = try renderer.render(
-            source: source, mesh: mesh, masks: masks, globals: globals,
+            source: source, mesh: mesh, masks: maskTex, globals: globals,
             faces: faceU, pal: pal, split: params.split,
             showOriginal: params.showOriginal, seed: params.seed)
         return try Pipeline.rgbaToCG(renderer.readRGBA(out), width: w, height: h)

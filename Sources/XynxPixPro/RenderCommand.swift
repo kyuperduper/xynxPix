@@ -45,7 +45,15 @@ enum RenderCommand {
             let pipeline = try Pipeline()
             var params = PipelineParams()
             params.globals = globals
-            let out = try pipeline.process(image, params: params)
+            // Debug: XYNX_SYNTH_FACE injects one synthetic face so the mask +
+            // face-retouch path can be exercised without a MediaPipe detector.
+            let detector: PortraitDetecting = ProcessInfo.processInfo.environment["XYNX_SYNTH_FACE"] != nil
+                ? SyntheticDetector() : NullDetector()
+            if detector is SyntheticDetector {
+                params.facesWarp = [["jawline": 40, "eyeSize": 30, "smile": 25]]
+                params.facesRetouch = [["skinSmooth": 60, "blemishRemove": 50, "teethWhite": 40, "lipMakeup": 60]]
+            }
+            let out = try pipeline.process(image, detector: detector, params: params)
             guard saveImage(out, outPath) else {
                 fputs("cannot write image: \(outPath)\n", stderr); return 1
             }
@@ -72,5 +80,40 @@ enum RenderCommand {
         CGImageDestinationAddImage(dest, image, nil)
         return CGImageDestinationFinalize(dest)
     }
+}
+
+/// Debug detector: one synthetic frontal face (478 landmarks on a rough oval).
+/// Not anatomically exact — it exercises the mask + face-retouch path when no
+/// MediaPipe detector is present (CLI). Enabled by XYNX_SYNTH_FACE.
+struct SyntheticDetector: PortraitDetecting {
+    func detectFaces(_ image: CGImage) throws -> [DetectedFace] {
+        var raw = [(x: Double, y: Double, z: Double)](repeating: (0.5, 0.46, 0), count: 478)
+        func set(_ i: Int, _ x: Double, _ y: Double) { if i < raw.count { raw[i] = (x, y, 0) } }
+        func ellipse(_ idx: [Int], _ cx: Double, _ cy: Double, _ rx: Double, _ ry: Double, _ start: Double = -.pi / 2) {
+            for (k, i) in idx.enumerated() {
+                let a = start + 2 * Double.pi * Double(k) / Double(max(1, idx.count))
+                set(i, cx + rx * cos(a), cy + ry * sin(a))
+            }
+        }
+        ellipse(Warp.LM.FACE_OVAL, 0.5, 0.46, 0.17, 0.23)
+        ellipse(Warp.LM.LEFT_EYE, 0.42, 0.42, 0.035, 0.018)
+        ellipse(Warp.LM.RIGHT_EYE, 0.58, 0.42, 0.035, 0.018)
+        for (k, i) in Warp.LM.LEFT_BROW.enumerated() { set(i, 0.37 + 0.09 * Double(k) / 9, 0.37) }
+        for (k, i) in Warp.LM.RIGHT_BROW.enumerated() { set(i, 0.54 + 0.09 * Double(k) / 9, 0.37) }
+        ellipse(Warp.LM.LIPS_OUTER, 0.5, 0.62, 0.06, 0.03)
+        ellipse(Warp.LM.LIPS_INNER, 0.5, 0.62, 0.045, 0.018)
+        let singles: [(Int, Double, Double)] = [
+            (234, 0.33, 0.46), (454, 0.67, 0.46), (10, 0.5, 0.23), (152, 0.5, 0.69),
+            (33, 0.385, 0.42), (133, 0.455, 0.42), (263, 0.545, 0.42), (362, 0.615, 0.42),
+            (13, 0.5, 0.605), (14, 0.5, 0.635), (78, 0.44, 0.62), (308, 0.56, 0.62),
+            (129, 0.46, 0.52), (358, 0.54, 0.52), (61, 0.43, 0.62), (291, 0.57, 0.62),
+            (168, 0.5, 0.40), (6, 0.5, 0.42), (144, 0.42, 0.45), (373, 0.58, 0.45),
+            (50, 0.40, 0.55), (280, 0.60, 0.55),
+        ]
+        for (i, x, y) in singles { set(i, x, y) }
+        return Detection.makeFace(raw).map { [$0] } ?? []
+    }
+    func detectPose(_ image: CGImage) throws -> PoseResult? { nil }
+    func segment(_ image: CGImage) throws -> SegmentationMask? { nil }
 }
 #endif
