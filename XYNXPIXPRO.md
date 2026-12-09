@@ -40,8 +40,44 @@ bash scripts/package-app.sh   # release build + dist/XynxPixPro.app (ad-hoc sign
    (진행: `Detection.swift` 추상화 + `MediaPipeDetector.swift` 실제 구현)
 3. **렌더러**: Metal 셰이더로 web의 WebGL2 합성 패스를 이식
    (warp → spotless → 주파수 리터치 → 블렌드), 상수는 `EVOTO_CONSTS` 공유.
-   (진행: `MetalShaders.swift` MSL 5패스 + `MetalRenderer.swift` 패스 그래프)
-4. **GUI (SwiftUI)**: 사진 열기, 인물 선택, 효과 슬라이더, 내보내기.
+   (완료: `MetalShaders.swift` MSL 5패스 + `MetalRenderer.swift` 패스 그래프)
+4. **마스크 생성**: 랜드마크 → 얼굴 파트 마스크 텍스처.
+   (완료: `MaskShapes.swift` 지오메트리 + `MaskRasterizer.swift` 래스터라이저)
+5. **오케스트레이터 + CLI**: CGImage→검출→워프→마스크→렌더→CGImage.
+   (완료: `Pipeline.swift`, `Palette.swift`, `render` 서브커맨드)
+6. **GUI/앱 (다음 단계)**: 아직 미착수. 아래 "다음 단계: 앱 타깃" 참조.
+
+### 파이프라인 상태 (SwiftPM CLI — 런타임 검증 완료)
+
+`Retouch`·`Warp`·`Detection`(추상화)·`MetalShaders`·`MetalRenderer`·
+`MaskShapes`·`MaskRasterizer`·`Pipeline`·`Palette`가 모두 빌드되고,
+`render` 서브커맨드로 엔드투엔드 동작을 확인했다:
+
+```bash
+swift build
+.build/debug/XynxPixPro render <in.png> <out.png> --exposure 8 --grain 25 ...
+XYNX_SYNTH_FACE=1 .build/debug/XynxPixPro render <in.png> <out.png>   # 합성 얼굴로 마스크·얼굴 리터치 경로 검증
+```
+
+- 무파라미터 렌더는 입력과 픽셀 평균 동일(충실한 패스스루), 파라미터 적용 시 변화.
+- 합성 얼굴(`XYNX_SYNTH_FACE`)로 마스크 빌드→6마스크 워프→얼굴 인식 합성까지
+  크래시 없이 동작 확인. MSL은 런타임 `makeLibrary(source:)`로 유효성 확인.
+
+### 다음 단계: 앱 타깃 (GUI + MediaPipe) — 미착수
+
+SwiftPM 실행 파일로는 여기까지다. 남은 것은 **Xcode 앱 타깃**이 필요한
+별도 단계로, 구조 결정이 선행돼야 한다:
+
+- **플랫폼**: iOS 앱(서명팀 XYNX `26MCTJ2939`, CLAUDE.md 참조)인지 macOS 앱인지.
+  MediaPipeTasksVision 바이너리 프레임워크는 iOS 지향이므로 iOS 앱이 자연스럽다.
+- **구조**: 현재 `Sources/XynxPixPro`의 코어를 공유 타깃(프레임워크/SPM 라이브러리)
+  으로 빼고 앱 타깃이 참조. `MediaPipeDetector.swift`(이미 `#if canImport`
+  가드)가 `PortraitDetecting`을 실제 구현해 `Pipeline`에 주입된다.
+- **UI**: 사진 열기 → 검출 → 인물 선택 → 효과 슬라이더(글로벌/per-face) →
+  `Pipeline.process` 미리보기 → 내보내기. 슬라이더 키는 web UI와 동일
+  (`MetalUniforms.buildFaceUniforms/buildGlobals`, `PipelineParams`).
+- 서명 빌드는 pbxproj 수정 없이
+  `xcodebuild ... -allowProvisioningUpdates DEVELOPMENT_TEAM=26MCTJ2939 build`.
 
 ### Metal 렌더러 (web gl 이식)
 
@@ -57,8 +93,16 @@ bash scripts/package-app.sh   # release build + dist/XynxPixPro.app (ad-hoc sign
 - MSL은 런타임 `makeLibrary(source:)`에서 컴파일·검증된다(디바이스 필요).
   빌드타임 `xcrun metal` AOT 검증은 Metal Toolchain 컴포넌트가 있어야 한다
   (`xcodebuild -downloadComponent MetalToolchain`).
-- 남은 것: 랜드마크→마스크 텍스처 생성(web `face/masks.js`·`mask_shapes.js`
-  이식)과 GUI 연결. 렌더러는 완성된 마스크 텍스처를 입력으로 받는다.
+- 마스크 텍스처는 `MaskRasterizer`가 공급한다(아래 참조). 렌더러는 완성된
+  마스크 텍스처를 입력으로 받는다.
+
+### 마스크 생성 (web face/masks.js·mask_shapes.js 이식)
+
+- `MaskShapes.swift`: 랜드마크 → 정규화 좌표 지오메트리(스킨 오벌·눈·눈썹·입·
+  목·주름·보조개·립·블러셔·눈꺼풀·속눈썹·잔머리 링·안경). `Warp`의 LM/avg/dist 재사용.
+- `MaskRasterizer.swift`: 지오메트리 → 7개 합성 마스크 텍스처. 캔버스2D 대신
+  CoreGraphics 그레이 컨텍스트, CSS `blur()` 대신 분리형 가우시안, `skinScore`
+  HSV 스킨 정제, 인물별 인덱스, 세그멘테이션 씬. 채널 레이아웃은 composite 셰이더와 일치.
 
 ### 검출 연동 (MediaPipe Tasks Vision)
 
