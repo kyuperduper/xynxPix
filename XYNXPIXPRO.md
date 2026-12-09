@@ -45,7 +45,9 @@ bash scripts/package-app.sh   # release build + dist/XynxPixPro.app (ad-hoc sign
    (완료: `MaskShapes.swift` 지오메트리 + `MaskRasterizer.swift` 래스터라이저)
 5. **오케스트레이터 + CLI**: CGImage→검출→워프→마스크→렌더→CGImage.
    (완료: `Pipeline.swift`, `Palette.swift`, `render` 서브커맨드)
-6. **GUI/앱 (다음 단계)**: 아직 미착수. 아래 "다음 단계: 앱 타깃" 참조.
+6. **GUI/앱 (진행 중)**: macOS SwiftUI 프런트엔드 착수. 단일 SwiftPM 실행
+   파일에 앱 진입점 추가(`GUIApp.swift`·`GUIViews.swift`), `main.swift`가
+   서브커맨드 없이 실행되면 `XynxPixApp.main()`으로 창을 띄운다. 아래 참조.
 
 ### 파이프라인 상태 (SwiftPM CLI — 런타임 검증 완료)
 
@@ -63,21 +65,33 @@ XYNX_SYNTH_FACE=1 .build/debug/XynxPixPro render <in.png> <out.png>   # 합성 �
 - 합성 얼굴(`XYNX_SYNTH_FACE`)로 마스크 빌드→6마스크 워프→얼굴 인식 합성까지
   크래시 없이 동작 확인. MSL은 런타임 `makeLibrary(source:)`로 유효성 확인.
 
-### 다음 단계: 앱 타깃 (GUI + MediaPipe) — 미착수
+### 앱 타깃 (macOS SwiftUI) — 진행 중
 
-SwiftPM 실행 파일로는 여기까지다. 남은 것은 **Xcode 앱 타깃**이 필요한
-별도 단계로, 구조 결정이 선행돼야 한다:
+플랫폼은 **macOS**로 결정. Xcode 프로젝트를 새로 만드는 대신, 코어를 그대로
+둔 채 같은 SwiftPM 실행 타깃에 SwiftUI 진입점을 추가해 `swift build`가
+컴파일 체크로 계속 동작하도록 했다. 분리 라이브러리/퍼블릭화 리팩터 없이
+같은 타깃(internal 접근)에서 코어를 직접 쓴다.
 
-- **플랫폼**: iOS 앱(서명팀 XYNX `26MCTJ2939`, CLAUDE.md 참조)인지 macOS 앱인지.
-  MediaPipeTasksVision 바이너리 프레임워크는 iOS 지향이므로 iOS 앱이 자연스럽다.
-- **구조**: 현재 `Sources/XynxPixPro`의 코어를 공유 타깃(프레임워크/SPM 라이브러리)
-  으로 빼고 앱 타깃이 참조. `MediaPipeDetector.swift`(이미 `#if canImport`
-  가드)가 `PortraitDetecting`을 실제 구현해 `Pipeline`에 주입된다.
-- **UI**: 사진 열기 → 검출 → 인물 선택 → 효과 슬라이더(글로벌/per-face) →
-  `Pipeline.process` 미리보기 → 내보내기. 슬라이더 키는 web UI와 동일
-  (`MetalUniforms.buildFaceUniforms/buildGlobals`, `PipelineParams`).
-- 서명 빌드는 pbxproj 수정 없이
-  `xcodebuild ... -allowProvisioningUpdates DEVELOPMENT_TEAM=26MCTJ2939 build`.
+```bash
+swift build && swift run XynxPixPro        # 또는 서브커맨드 없이 실행 → GUI
+```
+
+- **진입**: `main.swift`가 서브커맨드가 없거나 `gui`면 `XynxPixApp.main()` 호출.
+  `AppDelegate`가 `setActivationPolicy(.regular)`로 Dock 표시·포그라운드 활성화.
+- **모델**(`GUIApp.swift` `AppModel`): 사진 열기(`NSOpenPanel`), 프리뷰는
+  1600px 다운스케일 소스로 라이브 렌더(serial 큐 + generation 드롭), 내보내기는
+  풀해상도 재렌더(`NSSavePanel`→PNG/JPEG). 슬라이더는 dict 바인딩으로 즉시 렌더.
+- **UI**(`GUIViews.swift`): 좌측 프리뷰 + 우측 슬라이더(톤/효과/배경·조명/
+  얼굴 리터치·형태/비교 분할). 슬라이더 키·범위는 `MetalUniforms`와 일치
+  (톤 -100~100, 효과·리터치 0~100).
+- **검출**: 기본 `NullDetector`(글로벌 그레이드·배경·스튜디오광만 적용).
+  "얼굴(데모)" 토글은 `SyntheticDetector`를 주입해 마스크·얼굴 리터치 경로를
+  적용한다. **남은 것**: 실제 얼굴 검출을 macOS에 연동. MediaPipeTasksVision은
+  iOS 중심이라 macOS에서는 `MediaPipeDetector`(iOS/UIKit 가드) 대신 Apple
+  Vision 또는 macOS용 MediaPipe 경로를 `PortraitDetecting`으로 구현해 주입해야
+  한다(468 토폴로지 매핑 필요). 그 전까지는 데모 얼굴로 경로를 검증한다.
+- 번들 .app(아이콘·Info.plist·서명 배포)은 후속. 현재는 `swift run`으로 창이
+  뜨는 실행 파일이다.
 
 ### Metal 렌더러 (web gl 이식)
 

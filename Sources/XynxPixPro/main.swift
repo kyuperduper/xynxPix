@@ -108,11 +108,13 @@ func usage() {
     XynxPixPro — local core CLI
 
     USAGE:
+      xynxpix-pro [gui]
       xynxpix-pro list
       xynxpix-pro decrypt <pixcook-archive> <hashId|memberName> <output>
       xynxpix-pro verify <pixcook-archive>
       xynxpix-pro render <in-image> <out-image> [--exposure N] [--grain N] ...
 
+    gui      launch the macOS app (default when no subcommand is given)
     list     print the immediate hashId -> member mapping census
     decrypt  extract one member (md5_key scheme, else QrcAI transform, else raw)
     verify   count members and check md5_key integrity for encrypted ones
@@ -121,7 +123,16 @@ func usage() {
 }
 
 let args = CommandLine.arguments
+#if canImport(SwiftUI) && canImport(AppKit) && canImport(Metal)
+// No subcommand (or `gui`) launches the macOS SwiftUI app; App.main() runs the
+// AppKit run loop and returns only on quit.
+if args.count < 2 || args[1] == "gui" {
+    XynxPixApp.main()
+    exit(0)
+}
+#else
 guard args.count >= 2 else { usage(); exit(2) }
+#endif
 
 switch args[1] {
 case "list":
