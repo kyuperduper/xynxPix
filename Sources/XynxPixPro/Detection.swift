@@ -1,0 +1,145 @@
+// Detection abstraction: the seam between MediaPipe Tasks and the XynxPix
+// retouch/warp core. These types and helpers are pure (no MediaPipe import),
+// so they compile in the macOS CLI package and are unit-testable. The real
+// MediaPipe-backed detector lives in MediaPipeDetector.swift, compiled only
+// where the MediaPipeTasksVision module is linked (the iOS/macOS app target).
+//
+// Contract mirrors the web branch (web/js/face/{detector,pose,segmenter}.js)
+// so native and browser produce the same inputs for Retouch/Warp.
+// License boundary: MediaPipe open models are reused as-is; no Evoto binary.
+
+import Foundation
+import CoreGraphics
+
+// MARK: - Config (matches the web detectors)
+
+enum DetectConfig {
+    static let maxFaces = 6
+    static let faceMinLandmarks = 400       // drop partial faces (<400 of 478)
+    static let faceMaxSide = 1100
+    static let poseMaxSide = 1100
+    static let poseLandmarkCount = 33
+    static let poseMinDetectionConfidence = 0.4
+    static let poseMinPresenceConfidence = 0.4
+    static let poseMinTrackingConfidence = 0.4
+    static let segMaxSide = 768
+}
+
+// MARK: - Result types
+
+/// One detected face: normalized Face Mesh landmarks (+ per-point z).
+struct DetectedFace {
+    var landmarks: [LMPoint]   // x, y normalized (0..1)
+    var z: [Double]            // per-landmark depth (optional use)
+    var bboxArea: Double
+}
+
+/// selfie_multiclass_256x256 class order.
+enum SegClass: Int {
+    case background = 0, hair = 1, bodySkin = 2, faceSkin = 3, clothes = 4, others = 5
+}
+
+/// Per-pixel 0..1 coverage masks (person = 1 − background).
+struct SegmentationMask {
+    var width: Int
+    var height: Int
+    var person: [Float]
+    var hair: [Float]
+    var clothes: [Float]
+
+    /// Nearest-neighbour sample of a plane at normalized (u, v).
+    func sample(_ plane: [Float], u: Double, v: Double) -> Float {
+        guard width > 0, height > 0, !plane.isEmpty else { return 0 }
+        let xi = min(width - 1, max(0, Int(u * Double(width))))
+        let yi = min(height - 1, max(0, Int(v * Double(height))))
+        let idx = yi * width + xi
+        return idx >= 0 && idx < plane.count ? plane[idx] : 0
+    }
+}
+
+/// Whole-body pose: 33 normalized landmarks (empty / present=false when none).
+struct PoseResult {
+    var landmarks: [LMPoint]
+    var visibility: [Double]
+    var present: Bool
+}
+
+/// Everything one still image yields.
+struct DetectionResult {
+    var faces: [DetectedFace]          // largest bbox first
+    var pose: PoseResult?
+    var segmentation: SegmentationMask?
+}
+
+// MARK: - Detector protocol
+
+/// Implemented by MediaPipeDetector (app target) or a mock (tests).
+protocol PortraitDetecting {
+    func detectFaces(_ image: CGImage) throws -> [DetectedFace]
+    func detectPose(_ image: CGImage) throws -> PoseResult?
+    func segment(_ image: CGImage) throws -> SegmentationMask?
+}
+
+extension PortraitDetecting {
+    /// Convenience: run all three and assemble a DetectionResult.
+    func detectAll(_ image: CGImage) throws -> DetectionResult {
+        DetectionResult(
+            faces: try detectFaces(image),
+            pose: try detectPose(image),
+            segmentation: try segment(image)
+        )
+    }
+}
+
+// MARK: - Pure helpers
+
+enum Detection {
+    /// Bounding-box area of a landmark set in normalized units.
+    static func bboxArea(_ pts: [LMPoint]) -> Double {
+        guard !pts.isEmpty else { return 0 }
+        var x0 = 1.0, y0 = 1.0, x1 = 0.0, y1 = 0.0
+        for p in pts {
+            if p.x < x0 { x0 = p.x }
+            if p.y < y0 { y0 = p.y }
+            if p.x > x1 { x1 = p.x }
+            if p.y > y1 { y1 = p.y }
+        }
+        return max(0, x1 - x0) * max(0, y1 - y0)
+    }
+
+    /// Sort faces by bbox area, largest first (matches sortFacesByArea).
+    static func sortedByArea(_ faces: [DetectedFace]) -> [DetectedFace] {
+        faces.sorted { $0.bboxArea > $1.bboxArea }
+    }
+
+    /// Extract the `[[LMPoint]]` that Warp.buildWarpSplats consumes.
+    static func facesForWarp(_ faces: [DetectedFace]) -> [[LMPoint]] {
+        faces.map { $0.landmarks }
+    }
+
+    /// Build a DetectedFace from raw (x, y, z) landmark triples, dropping faces
+    /// with fewer than `faceMinLandmarks` points (partial detections).
+    static func makeFace(_ raw: [(x: Double, y: Double, z: Double)]) -> DetectedFace? {
+        guard raw.count >= DetectConfig.faceMinLandmarks else { return nil }
+        let pts = raw.map { LMPoint($0.x, $0.y) }
+        return DetectedFace(landmarks: pts, z: raw.map { $0.z }, bboxArea: bboxArea(pts))
+    }
+
+    /// Aspect-preserving fit: the target size whose long side is `maxSide`
+    /// (never upscales). Used before detection to match the web `maxSide` caps.
+    static func fitSize(width: Int, height: Int, maxSide: Int) -> (w: Int, h: Int, scale: Double) {
+        let longSide = max(width, height)
+        guard longSide > 0 else { return (width, height, 1) }
+        let scale = min(1.0, Double(maxSide) / Double(longSide))
+        return (max(1, Int((Double(width) * scale).rounded())),
+                max(1, Int((Double(height) * scale).rounded())),
+                scale)
+    }
+}
+
+/// A no-op detector for pipeline wiring and tests (no model needed).
+struct NullDetector: PortraitDetecting {
+    func detectFaces(_ image: CGImage) throws -> [DetectedFace] { [] }
+    func detectPose(_ image: CGImage) throws -> PoseResult? { nil }
+    func segment(_ image: CGImage) throws -> SegmentationMask? { nil }
+}

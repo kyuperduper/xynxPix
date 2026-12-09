@@ -35,12 +35,32 @@ bash scripts/package-app.sh   # release build + dist/XynxPixPro.app (ad-hoc sign
 
 1. **수식 코어 이식**: web `web/js/core/`의 순수 함수(retouch/warp)를
    Swift로 1:1 이식. 라이선스 경계 안의 수식 재구현. (진행: `Retouch.swift`)
-2. **검출 모델**: MediaPipe Tasks(네이티브 macOS/iOS) — Face Landmarker,
-   Image Segmenter(selfie_multiclass), Pose Landmarker. web의 MediaPipe
-   번들과 동일 모델군.
+2. **검출 모델**: MediaPipe Tasks — Face Landmarker, Image Segmenter
+   (selfie_multiclass), Pose Landmarker. web의 MediaPipe 번들과 동일 모델군.
+   (진행: `Detection.swift` 추상화 + `MediaPipeDetector.swift` 실제 구현)
 3. **렌더러**: Metal 셰이더로 web의 WebGL2 합성 패스를 이식
    (warp → spotless → 주파수 리터치 → 블렌드), 상수는 `EVOTO_CONSTS` 공유.
 4. **GUI (SwiftUI)**: 사진 열기, 인물 선택, 효과 슬라이더, 내보내기.
+
+### 검출 연동 (MediaPipe Tasks Vision)
+
+- `Detection.swift`는 MediaPipe import 없는 **순수 추상화**다: `PortraitDetecting`
+  프로토콜, 결과 타입(`DetectedFace`/`SegmentationMask`/`PoseResult`/
+  `DetectionResult`), 좌표·bbox·다운스케일 헬퍼(`Detection.*`), 테스트용
+  `NullDetector`. 계약은 web `web/js/face/{detector,pose,segmenter}.js`와 일치
+  (얼굴 최대 6·랜드마크 ≥400·면적순 정렬, 포즈 33점 conf 0.4, 세그
+  selfie_multiclass 클래스 0~5, person=1−bg). SPM CLI 패키지에서 그대로 빌드된다.
+- `MediaPipeDetector.swift`는 `#if canImport(MediaPipeTasksVision) &&
+  canImport(UIKit)`로 감싼 **실제 구현**이라, MediaPipeTasksVision이 링크된
+  앱 타깃에서만 컴파일되고 CLI `swift build`는 건너뛴다.
+- 앱 타깃(Xcode) 의존성 추가: SPM은 `github.com/google-ai-edge/mediapipe`에서
+  `MediaPipeTasksVision` 프로덕트를 추가하거나, CocoaPods
+  `pod 'MediaPipeTasksVision'`. 바이너리 프레임워크는 iOS 중심이라
+  네이티브 macOS CLI 코어 패키지에는 넣지 않고 앱 타깃에만 링크한다.
+- 모델 파일: web의 오픈 번들(`web/vendor/models/face_landmarker.task`,
+  `pose_landmarker_lite.task`, `selfie_multiclass_256x256.tflite`)을 앱 번들에
+  그대로 넣고 경로를 `MediaPipeDetector(faceModelPath:poseModelPath:segModelPath:)`에
+  전달한다. 이들은 MediaPipe 오픈 모델이며 Evoto 바이너리가 아니다(경계 밖).
 
 ## 라이선스 경계
 
