@@ -26,11 +26,10 @@ struct ContentView: View {
             Button { model.export() } label: { Label("내보내기", systemImage: "square.and.arrow.down") }
                 .disabled(model.sourceImage == nil || !model.isReady)
             Divider()
-            Toggle(isOn: Binding(
-                get: { model.showOriginal },
-                set: { model.showOriginal = $0; model.scheduleRender() })
-            ) { Label("원본", systemImage: "eye") }
+            Toggle(isOn: model.original) { Label("원본", systemImage: "eye") }
+                .disabled(model.sourceImage == nil)
             Button { model.reset() } label: { Label("초기화", systemImage: "arrow.counterclockwise") }
+                .disabled(model.sourceImage == nil)
         }
     }
 }
@@ -83,71 +82,99 @@ struct ControlsPane: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                Section_(title: "톤") {
-                    ForEach(ParamGroups.tone, id: \.key) { d in
-                        SliderRow(label: d.label, value: model.grade(d.key), range: -100...100)
-                    }
-                }
-                Section_(title: "효과") {
-                    ForEach(ParamGroups.effect, id: \.key) { d in
-                        SliderRow(label: d.label, value: model.grade(d.key), range: 0...100)
-                    }
-                }
-                Section_(title: "배경 · 조명") {
-                    ForEach(ParamGroups.background, id: \.key) { d in
-                        SliderRow(label: d.label, value: model.grade(d.key), range: 0...100)
-                    }
-                    HStack {
-                        Text("조명 방향").frame(width: 84, alignment: .leading).font(.caption)
-                        Picker("", selection: model.grade("studioDir")) {
-                            Text("정면").tag(0.0); Text("좌").tag(1.0); Text("우").tag(2.0)
-                        }.labelsHidden().pickerStyle(.segmented)
-                    }
-                }
-                Divider()
-                Toggle(isOn: Binding(
-                    get: { model.useFace },
-                    set: { model.useFace = $0; model.scheduleRender() })
-                ) {
-                    Text("얼굴 리터치 (데모 얼굴)").font(.callout.bold())
-                }
-                if model.useFace {
-                    Text("합성 얼굴로 마스크·리터치 경로를 적용합니다. 실제 검출(MediaPipe/Vision)은 다음 단계입니다.")
-                        .font(.caption2).foregroundStyle(.secondary)
-                    Section_(title: "피부 · 눈 · 입") {
-                        ForEach(ParamGroups.retouch, id: \.key) { d in
-                            SliderRow(label: d.label, value: model.retouch(d.key), range: 0...100)
+            VStack(alignment: .leading, spacing: 14) {
+                DetectionStatus()
+
+                GroupBox("톤") {
+                    VStack(spacing: 6) {
+                        ForEach(ParamGroups.tone, id: \.key) { d in
+                            SliderRow(label: d.label, value: model.grade(d.key), range: -100...100)
                         }
-                    }
-                    Section_(title: "형태") {
-                        ForEach(ParamGroups.warp, id: \.key) { d in
-                            SliderRow(label: d.label, value: model.warp(d.key), range: 0...100)
-                        }
-                    }
+                    }.padding(.vertical, 4)
                 }
-                Divider()
-                SliderRow(label: "비교 분할", value: Binding(
-                    get: { model.split },
-                    set: { model.split = $0; model.scheduleRender() }), range: 0...100)
+                GroupBox("효과") {
+                    VStack(spacing: 6) {
+                        ForEach(ParamGroups.effect, id: \.key) { d in
+                            SliderRow(label: d.label, value: model.grade(d.key), range: 0...100)
+                        }
+                    }.padding(.vertical, 4)
+                }
+                GroupBox("배경 · 조명") {
+                    VStack(spacing: 6) {
+                        if !model.hasSegmentation && model.sourceImage != nil {
+                            Text("인물 분리가 없어 배경 효과는 전체에 적용됩니다.")
+                                .font(.caption2).foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        ForEach(ParamGroups.background, id: \.key) { d in
+                            SliderRow(label: d.label, value: model.grade(d.key), range: 0...100)
+                        }
+                        HStack {
+                            Text("조명 방향").frame(width: 84, alignment: .leading).font(.caption)
+                            Picker("", selection: model.grade("studioDir")) {
+                                Text("정면").tag(0.0); Text("좌").tag(1.0); Text("우").tag(2.0)
+                            }.labelsHidden().pickerStyle(.segmented)
+                        }
+                    }.padding(.vertical, 4)
+                }
+
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Toggle(isOn: model.faceOn) {
+                            Text("얼굴 보정 (자동 검출)").font(.callout.bold())
+                        }
+                        if model.faceRetouchOn {
+                            if model.faceCount == 0 {
+                                Text("얼굴이 검출되지 않았습니다.")
+                                    .font(.caption2).foregroundStyle(.orange)
+                            } else {
+                                Text("검출된 \(model.faceCount)개 중 가장 큰 얼굴에 적용됩니다.")
+                                    .font(.caption2).foregroundStyle(.secondary)
+                            }
+                            VStack(spacing: 6) {
+                                ForEach(ParamGroups.retouch, id: \.key) { d in
+                                    SliderRow(label: d.label, value: model.retouch(d.key), range: 0...100)
+                                }
+                            }
+                            Text("형태").font(.caption.bold()).foregroundStyle(.secondary).padding(.top, 2)
+                            VStack(spacing: 6) {
+                                ForEach(ParamGroups.warp, id: \.key) { d in
+                                    SliderRow(label: d.label, value: model.warp(d.key), range: 0...100)
+                                }
+                            }
+                        }
+                    }.padding(.vertical, 4)
+                }
+
+                SliderRow(label: "비교 분할", value: model.splitBinding, range: 0...100)
             }
             .padding(16)
         }
     }
 }
 
-// MARK: - Reusable rows
-
-private struct Section_<Content: View>: View {
-    let title: String
-    @ViewBuilder let content: Content
+/// Face / background detection chips for the loaded photo.
+private struct DetectionStatus: View {
+    @EnvironmentObject var model: AppModel
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.caption.bold()).foregroundStyle(.secondary)
-            content
+        if model.sourceImage != nil {
+            HStack(spacing: 8) {
+                chip("얼굴 \(model.faceCount)", model.faceCount > 0 ? .green : .secondary)
+                chip(model.hasSegmentation ? "배경 분리 ✓" : "배경 분리 —",
+                     model.hasSegmentation ? .green : .secondary)
+                Spacer()
+            }
         }
     }
+    private func chip(_ text: String, _ color: Color) -> some View {
+        Text(text)
+            .font(.caption2.bold()).foregroundStyle(color)
+            .padding(.horizontal, 8).padding(.vertical, 3)
+            .background(color.opacity(0.12), in: Capsule())
+    }
 }
+
+// MARK: - Reusable rows
 
 struct SliderRow: View {
     let label: String

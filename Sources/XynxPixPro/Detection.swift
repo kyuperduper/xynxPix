@@ -143,3 +143,15 @@ struct NullDetector: PortraitDetecting {
     func detectPose(_ image: CGImage) throws -> PoseResult? { nil }
     func segment(_ image: CGImage) throws -> SegmentationMask? { nil }
 }
+
+/// Returns detection results computed earlier (ignores the image). Lets the GUI
+/// detect once per loaded photo and reuse it across every slider render, and —
+/// because landmarks/segmentation are normalized — reuse preview-scale results
+/// for the full-resolution export too.
+struct PrecomputedDetector: PortraitDetecting {
+    var faces: [DetectedFace] = []
+    var seg: SegmentationMask?
+    func detectFaces(_ image: CGImage) throws -> [DetectedFace] { faces }
+    func detectPose(_ image: CGImage) throws -> PoseResult? { nil }
+    func segment(_ image: CGImage) throws -> SegmentationMask? { seg }
+}

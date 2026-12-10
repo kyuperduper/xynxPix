@@ -84,14 +84,22 @@ swift build && swift run XynxPixPro        # 또는 서브커맨드 없이 실�
 - **UI**(`GUIViews.swift`): 좌측 프리뷰 + 우측 슬라이더(톤/효과/배경·조명/
   얼굴 리터치·형태/비교 분할). 슬라이더 키·범위는 `MetalUniforms`와 일치
   (톤 -100~100, 효과·리터치 0~100).
-- **검출**: 기본 `NullDetector`(글로벌 그레이드·배경·스튜디오광만 적용).
-  "얼굴(데모)" 토글은 `SyntheticDetector`를 주입해 마스크·얼굴 리터치 경로를
-  적용한다. **남은 것**: 실제 얼굴 검출을 macOS에 연동. MediaPipeTasksVision은
-  iOS 중심이라 macOS에서는 `MediaPipeDetector`(iOS/UIKit 가드) 대신 Apple
-  Vision 또는 macOS용 MediaPipe 경로를 `PortraitDetecting`으로 구현해 주입해야
-  한다(468 토폴로지 매핑 필요). 그 전까지는 데모 얼굴로 경로를 검증한다.
-- 번들 .app(아이콘·Info.plist·서명 배포)은 후속. 현재는 `swift run`으로 창이
-  뜨는 실행 파일이다.
+- **검출(실제)**: `VisionDetector.swift` — Apple Vision으로 얼굴 랜드마크 +
+  인물 세그멘테이션을 네이티브로 수행(외부 의존성 0). MediaPipeTasksVision은
+  macOS SwiftPM 빌드가 마땅찮아 Vision으로 간다. Vision 76점 constellation을
+  `Warp.LM`/`MaskShapes`가 읽는 MediaPipe-478 인덱스 그룹(눈·눈썹·입·코·오벌
+  +핵심 단일점)에 **재매핑**하므로 warp/mask 파이프라인은 그대로 돈다. 좌우는
+  이미지 기준(subject-left=image-right)으로 스왑. 이마 컨투어가 없어 오벌은
+  바운딩박스로 합성. 인물 세그는 `VNGeneratePersonSegmentationRequest`로
+  `SegmentationMask.person`을 채워 배경 효과(흐림/어둡게/정리)에 공급한다.
+  `AppModel`은 사진 로드 시 1회 검출해 캐시(`PrecomputedDetector`)하고 모든
+  슬라이더 렌더·내보내기에 재사용한다(랜드마크·세그가 정규화라 풀해상도에도 OK).
+  검증: `XynxPixPro detect <image>`로 얼굴 수·478 랜드마크·세그 커버리지 출력,
+  `XYNX_VISION=1 … render …`로 풀 경로 렌더 확인.
+- **번들**: `scripts/make-macos-app.sh`가 `XynxPixPro.app`(Info.plist +
+  NSPrincipalClass=NSApplication)을 만든다. 맨 실행 파일을 터미널에서 띄우면
+  AppKit 런루프가 유지되지 않아 창이 안 뜨므로, `open ./XynxPixPro.app`로 띄운다.
+  **남은 것(미세)**: 앱 아이콘(.icns)·서명 배포, 다중 얼굴 개별 파라미터 UI.
 
 ### Metal 렌더러 (web gl 이식)
 

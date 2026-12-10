@@ -113,12 +113,14 @@ func usage() {
       xynxpix-pro decrypt <pixcook-archive> <hashId|memberName> <output>
       xynxpix-pro verify <pixcook-archive>
       xynxpix-pro render <in-image> <out-image> [--exposure N] [--grain N] ...
+      xynxpix-pro detect <image>
 
     gui      launch the macOS app (default when no subcommand is given)
     list     print the immediate hashId -> member mapping census
     decrypt  extract one member (md5_key scheme, else QrcAI transform, else raw)
     verify   count members and check md5_key integrity for encrypted ones
     render   run the equivalent-reimplementation pipeline on an image
+    detect   print Vision face-landmark + person-segmentation results
     """)
 }
 
@@ -202,6 +204,13 @@ case "render":
     exit(RenderCommand.run(Array(args.dropFirst(2))))
     #else
     fputs("render requires Metal (build on macOS)\n", stderr); exit(1)
+    #endif
+
+case "detect":
+    #if canImport(Vision)
+    exit(DetectCommand.run(Array(args.dropFirst(2))))
+    #else
+    fputs("detect requires Vision (build on macOS)\n", stderr); exit(1)
     #endif
 
 default:

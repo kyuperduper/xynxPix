@@ -45,11 +45,19 @@ enum RenderCommand {
             let pipeline = try Pipeline()
             var params = PipelineParams()
             params.globals = globals
-            // Debug: XYNX_SYNTH_FACE injects one synthetic face so the mask +
-            // face-retouch path can be exercised without a MediaPipe detector.
-            let detector: PortraitDetecting = ProcessInfo.processInfo.environment["XYNX_SYNTH_FACE"] != nil
-                ? SyntheticDetector() : NullDetector()
-            if detector is SyntheticDetector {
+            // Detector selection (debug envs):
+            //   XYNX_VISION     — real Apple Vision face + person segmentation
+            //   XYNX_SYNTH_FACE — one synthetic centered face (no detection)
+            //   (neither)       — NullDetector (global grade only)
+            let env = ProcessInfo.processInfo.environment
+            var detector: PortraitDetecting = NullDetector()
+            #if canImport(Vision)
+            if env["XYNX_VISION"] != nil { detector = VisionDetector() }
+            #endif
+            if detector is NullDetector, env["XYNX_SYNTH_FACE"] != nil {
+                detector = SyntheticDetector()
+            }
+            if !(detector is NullDetector) {
                 params.facesWarp = [["jawline": 40, "eyeSize": 30, "smile": 25]]
                 params.facesRetouch = [["skinSmooth": 60, "blemishRemove": 50, "teethWhite": 40, "lipMakeup": 60]]
             }

@@ -50,18 +50,25 @@ final class AppModel: ObservableObject {
     @Published var sourceImage: CGImage?        // full-res, used for export
     @Published var preview: CGImage?            // rendered (downscaled) preview
     @Published var status = "이미지를 열어 시작하세요"
+    @Published var fileName = ""
     @Published var isRendering = false
     @Published var isReady = true
 
     // render switches
     @Published var showOriginal = false
     @Published var split: Double = 0
-    @Published var useFace = false
+    @Published var faceRetouchOn = false
 
     // parameter dictionaries (web-UI keys)
     @Published var globals: [String: Double] = [:]
     @Published var faceRetouch: [String: Double] = [:]
     @Published var faceWarp: [String: Double] = [:]
+
+    // cached detection for the loaded photo (normalized → reused for export)
+    @Published var faceCount = 0
+    @Published var hasSegmentation = false
+    private var detFaces: [DetectedFace] = []
+    private var detSeg: SegmentationMask?
 
     private var previewSource: CGImage?         // downscaled source for live render
     private let queue = DispatchQueue(label: "pro.xynxpix.render", qos: .userInitiated)
@@ -86,6 +93,15 @@ final class AppModel: ObservableObject {
         Binding(get: { self.faceRetouch[key] ?? 0 },
                 set: { self.faceRetouch[key] = $0; self.scheduleRender() })
     }
+    var faceOn: Binding<Bool> {
+        Binding(get: { self.faceRetouchOn }, set: { self.faceRetouchOn = $0; self.scheduleRender() })
+    }
+    var original: Binding<Bool> {
+        Binding(get: { self.showOriginal }, set: { self.showOriginal = $0; self.scheduleRender() })
+    }
+    var splitBinding: Binding<Double> {
+        Binding(get: { self.split }, set: { self.split = $0; self.scheduleRender() })
+    }
     func warp(_ key: String) -> Binding<Double> {
         Binding(get: { self.faceWarp[key] ?? 0 },
                 set: { self.faceWarp[key] = $0; self.scheduleRender() })
@@ -104,8 +120,37 @@ final class AppModel: ObservableObject {
               let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return }
         sourceImage = img
         previewSource = Self.downscale(img, maxDim: 1600)
-        status = "\(img.width)×\(img.height)  ·  \(url.lastPathComponent)"
-        scheduleRender()
+        fileName = url.lastPathComponent
+        status = "\(img.width)×\(img.height)  ·  \(url.lastPathComponent)  ·  분석 중…"
+        detFaces = []; detSeg = nil; faceCount = 0; hasSegmentation = false
+        detectThenRender()
+    }
+
+    /// Detect faces + person segmentation once for the loaded photo (Vision runs
+    /// off the main thread), cache the result, then render.
+    private func detectThenRender() {
+        guard let src = previewSource else { return }
+        isRendering = true
+        queue.async {
+            var faces: [DetectedFace] = []
+            var seg: SegmentationMask?
+            #if canImport(Vision)
+            let det = VisionDetector()
+            faces = (try? det.detectFaces(src)) ?? []
+            seg = (try? det.segment(src)) ?? nil
+            #endif
+            DispatchQueue.main.async {
+                self.detFaces = faces
+                self.detSeg = seg
+                self.faceCount = faces.count
+                self.hasSegmentation = (seg != nil)
+                let parts = [self.fileName,
+                             "얼굴 \(faces.count)개",
+                             seg != nil ? "배경 분리 ✓" : "배경 분리 없음"]
+                self.status = parts.filter { !$0.isEmpty }.joined(separator: "  ·  ")
+                self.scheduleRender()
+            }
+        }
     }
 
     func export() {
@@ -115,10 +160,9 @@ final class AppModel: ObservableObject {
         panel.nameFieldStringValue = "xynxpix-export.png"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         let params = currentParams()
-        let synthetic = useFace
+        let detector = PrecomputedDetector(faces: faceRetouchOn ? detFaces : [], seg: detSeg)
         status = "내보내는 중…"
         queue.async {
-            let detector: PortraitDetecting = synthetic ? SyntheticDetector() : NullDetector()
             guard let out = try? pipeline.process(full, detector: detector, params: params) else {
                 DispatchQueue.main.async { self.status = "렌더 실패" }
                 return
@@ -145,10 +189,9 @@ final class AppModel: ObservableObject {
         generation += 1
         let gen = generation
         let params = currentParams()
-        let synthetic = useFace
+        let detector = PrecomputedDetector(faces: faceRetouchOn ? detFaces : [], seg: detSeg)
         isRendering = true
         queue.async {
-            let detector: PortraitDetecting = synthetic ? SyntheticDetector() : NullDetector()
             let out = try? pipeline.process(src, detector: detector, params: params)
             DispatchQueue.main.async {
                 guard gen == self.generation else { return }   // drop stale frames
@@ -163,7 +206,7 @@ final class AppModel: ObservableObject {
         p.globals = globals
         p.showOriginal = showOriginal
         p.split = Float(split / 100)
-        if useFace {
+        if faceRetouchOn {
             p.facesWarp = [faceWarp]
             p.facesRetouch = [faceRetouch]
         }

@@ -46,10 +46,20 @@ final class Pipeline {
         let splats = Warp.buildWarpSplats(faces, params: .perFace(params.facesWarp))
         let mesh = Warp.buildWarpMesh(splats)
 
-        // auto masks from the detected landmarks (unless supplied)
+        // Person segmentation → scene mask for background effects (blur/dim/clean).
+        let seg = (try? detector.segment(image)) ?? nil
+        let segData = seg.map {
+            SegData(width: $0.width, height: $0.height, person: $0.person,
+                    hair: $0.hair.isEmpty ? nil : $0.hair,
+                    clothes: $0.clothes.isEmpty ? nil : $0.clothes)
+        }
+
+        // auto masks from the detected landmarks + segmentation (unless supplied).
+        // Build when there is a face OR a scene mask, so background effects work
+        // even with no detected face.
         var maskTex = masks ?? MaskTextures()
-        if masks == nil && buildMasks && !faces.isEmpty {
-            let bmp = MaskRasterizer.build(faces: faces, source: (rgba, w, h))
+        if masks == nil && buildMasks && (!faces.isEmpty || segData != nil) {
+            let bmp = MaskRasterizer.build(faces: faces, source: (rgba, w, h), seg: segData)
             maskTex = try MaskRasterizer.textures(bmp, renderer: renderer)
         }
 
