@@ -31,6 +31,7 @@ const MIME = {
   '.wasm': 'application/wasm',
   '.task': 'application/octet-stream',
   '.tflite': 'application/octet-stream',
+  '.onnx': 'application/octet-stream',
 };
 
 function registerProtocol() {
@@ -94,6 +95,53 @@ function registerIpc() {
     if (result.canceled || !result.filePaths.length) return { ok: false };
     manifestCache = { dir: result.filePaths[0], rows: null };
     return { ok: true, dir: result.filePaths[0] };
+  });
+
+  // Open-source ONNX models directory resolution (Face Parsing / Matting / MediaPipe)
+  const OPEN_MODEL_ALLOWLIST = new Set([
+    'face_detector.onnx',
+    'face_mesh.onnx',
+    'selfie_multiclass.onnx',
+    'face_parsing.onnx',
+    'portrait_matting.onnx',
+  ]);
+
+  function resolveOpenModelsDir() {
+    const candidates = [
+      modelsDir(),
+      path.join(__dirname, '..', 'Resources', 'models'),
+    ].filter(Boolean);
+    for (const dir of candidates) {
+      if (fs.existsSync(dir)) return dir;
+    }
+    return null;
+  }
+
+  ipcMain.handle('model:list-open', async () => {
+    const dir = resolveOpenModelsDir();
+    if (!dir) return { ok: true, dir: null, models: [] };
+    try {
+      const entries = await fs.promises.readdir(dir);
+      const models = entries.filter((name) => OPEN_MODEL_ALLOWLIST.has(name));
+      return { ok: true, dir, models };
+    } catch (err) {
+      return { ok: false, error: String(err && err.message || err), models: [] };
+    }
+  });
+
+  ipcMain.handle('model:read-open', async (_event, fileName) => {
+    if (typeof fileName !== 'string' || !OPEN_MODEL_ALLOWLIST.has(fileName)) {
+      return { ok: false, error: 'model not in open allowlist' };
+    }
+    const dir = resolveOpenModelsDir();
+    if (!dir) return { ok: false, error: 'open models dir not found' };
+    try {
+      const target = path.join(dir, fileName);
+      const data = await fs.promises.readFile(target);
+      return { ok: true, fileName, bytes: new Uint8Array(data) };
+    } catch (err) {
+      return { ok: false, error: String(err && err.message || err) };
+    }
   });
 }
 

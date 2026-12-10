@@ -7,4 +7,6 @@ contextBridge.exposeInMainWorld('xynxPixNative', {
   isHybrid: true,
   lookupModel: (hashId) => ipcRenderer.invoke('model:lookup', hashId),
   pickModelsDir: () => ipcRenderer.invoke('dialog:pick-models-dir'),
+  listOpenModels: () => ipcRenderer.invoke('model:list-open'),
+  readOpenModel: (fileName) => ipcRenderer.invoke('model:read-open', fileName),
 });
