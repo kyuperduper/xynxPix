@@ -69,6 +69,12 @@ final class AppModel: ObservableObject {
     @Published var hasSegmentation = false
     private var detFaces: [DetectedFace] = []
     private var detSeg: SegmentationMask?
+    #if canImport(ORTShim)
+    // MediaPipe-over-ONNX detector (478 mesh + multiclass seg). Loaded once and
+    // reused across photos; falls back to Vision if the models fail to load.
+    private lazy var onnxDetector: OnnxDetector? = try? OnnxDetector()
+    #endif
+    private var detectorName = "Vision"
 
     private var previewSource: CGImage?         // downscaled source for live render
     private let queue = DispatchQueue(label: "pro.xynxpix.render", qos: .userInitiated)
@@ -134,14 +140,26 @@ final class AppModel: ObservableObject {
         queue.async {
             var faces: [DetectedFace] = []
             var seg: SegmentationMask?
+            var name = "none"
+            #if canImport(ORTShim)
+            if let onnx = self.onnxDetector {
+                faces = (try? onnx.detectFaces(src)) ?? []
+                seg = (try? onnx.segment(src)) ?? nil
+                name = "MediaPipe(ONNX)"
+            }
+            #endif
             #if canImport(Vision)
-            let det = VisionDetector()
-            faces = (try? det.detectFaces(src)) ?? []
-            seg = (try? det.segment(src)) ?? nil
+            if name == "none" {
+                let det = VisionDetector()
+                faces = (try? det.detectFaces(src)) ?? []
+                seg = (try? det.segment(src)) ?? nil
+                name = "Vision"
+            }
             #endif
             DispatchQueue.main.async {
                 self.detFaces = faces
                 self.detSeg = seg
+                self.detectorName = name
                 self.faceCount = faces.count
                 self.hasSegmentation = (seg != nil)
                 let parts = [self.fileName,

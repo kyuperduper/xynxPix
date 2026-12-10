@@ -15,15 +15,27 @@ cd "$(dirname "$0")/.."
 CONFIG="${1:-debug}"
 APP="XynxPixPro.app"
 
+# ONNX Runtime dylib is gitignored; fetch it if missing.
+scripts/fetch-onnxruntime.sh
+
 swift build -c "$CONFIG"
 BIN="$(swift build -c "$CONFIG" --show-bin-path)/XynxPixPro"
 [ -x "$BIN" ] || { echo "binary not found: $BIN" >&2; exit 1; }
 
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
 cp "$BIN" "$APP/Contents/MacOS/XynxPixPro"
 
 [ -f Resources/AppIcon.icns ] && cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+
+# ONNX Runtime dylib → Frameworks (the executable's @rpath/../Frameworks).
+ORT_DYLIB="$(ls Vendor/onnxruntime/lib/libonnxruntime.1.*.dylib | head -1)"
+cp "$ORT_DYLIB" "$APP/Contents/Frameworks/"
+( cd "$APP/Contents/Frameworks" && ln -sf "$(basename "$ORT_DYLIB")" libonnxruntime.1.dylib )
+
+# ONNX models → Resources/models (OnnxDetector resolves Bundle Resources/models).
+mkdir -p "$APP/Contents/Resources/models"
+cp Resources/models/*.onnx "$APP/Contents/Resources/models/"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -39,7 +51,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>     <string>APPL</string>
     <key>CFBundleShortVersionString</key> <string>0.1.0</string>
     <key>CFBundleVersion</key>         <string>1</string>
-    <key>LSMinimumSystemVersion</key>  <string>13.0</string>
+    <key>LSMinimumSystemVersion</key>  <string>14.0</string>
     <key>NSHighResolutionCapable</key> <true/>
     <key>NSPrincipalClass</key>        <string>NSApplication</string>
     <key>LSApplicationCategoryType</key> <string>public.app-category.photography</string>
