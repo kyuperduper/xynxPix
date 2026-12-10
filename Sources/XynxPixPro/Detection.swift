@@ -46,6 +46,8 @@ struct SegmentationMask {
     var person: [Float]
     var hair: [Float]
     var clothes: [Float]
+    var bodySkin: [Float] = []
+    var faceSkin: [Float] = []
 
     /// Nearest-neighbour sample of a plane at normalized (u, v).
     func sample(_ plane: [Float], u: Double, v: Double) -> Float {
@@ -55,6 +57,42 @@ struct SegmentationMask {
         let idx = yi * width + xi
         return idx >= 0 && idx < plane.count ? plane[idx] : 0
     }
+}
+
+/// CelebAMask-HQ 19-class pixel-accurate face parsing mask for one face ROI.
+/// ROI is a normalized box in full-image coordinates (x0..x1, y0..y1).
+struct FaceParsingMask {
+    enum ClassID: UInt8 {
+        case background = 0, skin = 1, lBrow = 2, rBrow = 3
+        case lEye = 4, rEye = 5, glasses = 6, lEar = 7, rEar = 8
+        case earRing = 9, nose = 10, mouth = 11, uLip = 12, lLip = 13
+        case neck = 14, necklace = 15, cloth = 16, hair = 17, hat = 18
+    }
+
+    var faceIndex: Int
+    var x0: Double, y0: Double, x1: Double, y1: Double
+    var size: Int
+    var classes: [UInt8]   // size × size, row-major top-left
+
+    func classAt(u: Double, v: Double) -> UInt8 {
+        guard size > 0, classes.count >= size * size,
+              u >= x0, u <= x1, v >= y0, v <= y1 else { return 0 }
+        let lu = (u - x0) / max(1e-6, x1 - x0)
+        let lv = (v - y0) / max(1e-6, y1 - y0)
+        let xi = min(size - 1, max(0, Int(lu * Double(size))))
+        let yi = min(size - 1, max(0, Int(lv * Double(size))))
+        return classes[yi * size + xi]
+    }
+}
+
+/// Cached per-photo analysis shared across live preview slider drags and full-res export.
+struct FaceROICache {
+    var faces: [DetectedFace] = []
+    var segmentation: SegmentationMask? = nil
+    var parsings: [FaceParsingMask] = []
+    var maskBitmaps: MaskBitmaps? = nil
+    var detectorName: String = "none"
+    var hasFaceParsing: Bool { !parsings.isEmpty }
 }
 
 /// Whole-body pose: 33 normalized landmarks (empty / present=false when none).
@@ -78,9 +116,12 @@ protocol PortraitDetecting {
     func detectFaces(_ image: CGImage) throws -> [DetectedFace]
     func detectPose(_ image: CGImage) throws -> PoseResult?
     func segment(_ image: CGImage) throws -> SegmentationMask?
+    func parseFaces(_ image: CGImage, faces: [DetectedFace]) throws -> [FaceParsingMask]
 }
 
 extension PortraitDetecting {
+    func parseFaces(_ image: CGImage, faces: [DetectedFace]) throws -> [FaceParsingMask] { [] }
+
     /// Convenience: run all three and assemble a DetectionResult.
     func detectAll(_ image: CGImage) throws -> DetectionResult {
         DetectionResult(
@@ -151,7 +192,9 @@ struct NullDetector: PortraitDetecting {
 struct PrecomputedDetector: PortraitDetecting {
     var faces: [DetectedFace] = []
     var seg: SegmentationMask?
+    var parsings: [FaceParsingMask] = []
     func detectFaces(_ image: CGImage) throws -> [DetectedFace] { faces }
     func detectPose(_ image: CGImage) throws -> PoseResult? { nil }
     func segment(_ image: CGImage) throws -> SegmentationMask? { seg }
+    func parseFaces(_ image: CGImage, faces: [DetectedFace]) throws -> [FaceParsingMask] { parsings }
 }

@@ -1,14 +1,12 @@
-// macOS SwiftUI front-end for the equivalent-reimplementation pipeline.
+// macOS SwiftUI front-end for the multi-pass XynxPixPro pipeline.
 //
-// Single SwiftPM executable: `main.swift` launches this App when run with no
-// CLI subcommand (or `gui`), so `swift build` / `swift run` still produce the
-// CLI too. The window drives Pipeline.process: open a photo, adjust the web-UI
-// grade/face sliders, see a live preview, export full-resolution.
-//
-// Detection: NullDetector by default (global grade / background / studio light
-// apply with no face). The "얼굴(데모)" toggle injects SyntheticDetector so the
-// mask + face-retouch path is exercised; a real MediaPipe/Vision detector is
-// the next integration (MediaPipeDetector is already guarded in the core).
+// Features:
+//   - Single SwiftPM executable (`main.swift` launches GUI when no subcommand is given)
+//   - FaceROICache computed once per loaded photo (fast slider drags + export reuse)
+//   - Multi-face per-person controls (up to 6 faces)
+//   - Manual spot-healing clicks + auto pyramid PatchMatch blemish removal
+//   - Undo / Redo snapshot history
+//   - Optional BiSeNet FaceParsing & MODNet Matting via OnnxDetector (Vision fallback)
 
 #if canImport(SwiftUI) && canImport(AppKit) && canImport(Metal)
 import SwiftUI
@@ -27,20 +25,38 @@ struct XynxPixApp: App {
         WindowGroup("XynxPix Pro") {
             ContentView()
                 .environmentObject(model)
-                .frame(minWidth: 900, minHeight: 560)
+                .frame(minWidth: 980, minHeight: 620)
         }
-        .defaultSize(width: 1180, height: 760)
+        .defaultSize(width: 1260, height: 800)
+        .commands {
+            CommandGroup(replacing: .undoRedo) {
+                Button("실행 취소") { model.undo() }
+                    .keyboardShortcut("z", modifiers: .command)
+                    .disabled(!model.canUndo)
+                Button("다시 실행") { model.redo() }
+                    .keyboardShortcut("z", modifiers: [.command, .shift])
+                    .disabled(!model.canRedo)
+            }
+        }
     }
 }
 
-/// A bare SwiftPM executable can launch as an accessory; force a normal,
-/// foreground, Dock-visible app and activate it.
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { true }
     func applicationDidFinishLaunching(_ n: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
     }
+}
+
+// MARK: - Edit Snapshot (Undo / Redo)
+
+struct EditSnapshot: Equatable {
+    var globals: [String: Double]
+    var facesRetouch: [[String: Double]]
+    var facesWarp: [[String: Double]]
+    var healSpots: [HealSpot]
+    var pyramidBlemish: Double
 }
 
 // MARK: - Model
@@ -54,39 +70,98 @@ final class AppModel: ObservableObject {
     @Published var isRendering = false
     @Published var isReady = true
 
-    // render switches
+    // render & tool switches
     @Published var showOriginal = false
     @Published var split: Double = 0
     @Published var faceRetouchOn = true
+    @Published var healMode = false
+    @Published var healRadius: Double = 0.018
+    @Published var pyramidBlemish: Double = 0
 
-    // parameter dictionaries (web-UI keys)
+    // parameter state (multi-face up to 6)
     @Published var globals: [String: Double] = [:]
-    @Published var faceRetouch: [String: Double] = [:]
-    @Published var faceWarp: [String: Double] = [:]
+    @Published var facesRetouch: [[String: Double]] = [[:]]
+    @Published var facesWarp: [[String: Double]] = [[:]]
+    @Published var selectedFaceIndex: Int = 0
+    @Published var healSpots: [HealSpot] = []
 
-    // cached detection for the loaded photo (normalized → reused for export)
+    // undo/redo history
+    private var undoStack: [EditSnapshot] = []
+    private var redoStack: [EditSnapshot] = []
+    var canUndo: Bool { !undoStack.isEmpty }
+    var canRedo: Bool { !redoStack.isEmpty }
+
+    // cached analysis for the loaded photo (FaceROICache reused across renders & export)
     @Published var faceCount = 0
     @Published var hasSegmentation = false
-    private var detFaces: [DetectedFace] = []
-    private var detSeg: SegmentationMask?
-    #if canImport(ORTShim)
-    // MediaPipe-over-ONNX detector (478 mesh + multiclass seg). Loaded once and
-    // reused across photos; falls back to Vision if the models fail to load.
-    private lazy var onnxDetector: OnnxDetector? = try? OnnxDetector()
-    #endif
-    private var detectorName = "Vision"
+    @Published var hasFaceParsing = false
+    @Published var hasBodySkin = false
+    @Published var detectorLabel = ""
+    private var roiCache = FaceROICache()
 
-    private var previewSource: CGImage?         // downscaled source for live render
+    #if canImport(ORTShim)
+    private let onnxDetector: OnnxDetector?
+    #endif
+
+    private var previewSource: CGImage?
     private let queue = DispatchQueue(label: "pro.xynxpix.render", qos: .userInitiated)
     private var generation = 0
     private let pipeline: Pipeline?
 
     init() {
         pipeline = try? Pipeline()
+        #if canImport(ORTShim)
+        onnxDetector = try? OnnxDetector()
+        #endif
         if pipeline == nil {
             isReady = false
             status = "Metal 초기화 실패 — 이 기기에서 렌더할 수 없습니다"
         }
+    }
+
+    // MARK: History helpers
+
+    private func currentSnapshot() -> EditSnapshot {
+        EditSnapshot(globals: globals, facesRetouch: facesRetouch, facesWarp: facesWarp,
+                     healSpots: healSpots, pyramidBlemish: pyramidBlemish)
+    }
+
+    func commitHistoryCheckpoint() {
+        let snap = currentSnapshot()
+        if undoStack.last != snap {
+            undoStack.append(snap)
+            if undoStack.count > 40 { undoStack.removeFirst() }
+            redoStack.removeAll()
+        }
+    }
+
+    private func applySnapshot(_ s: EditSnapshot) {
+        globals = s.globals
+        facesRetouch = s.facesRetouch.isEmpty ? [[:]] : s.facesRetouch
+        facesWarp = s.facesWarp.isEmpty ? [[:]] : s.facesWarp
+        healSpots = s.healSpots
+        pyramidBlemish = s.pyramidBlemish
+        selectedFaceIndex = min(selectedFaceIndex, max(0, facesRetouch.count - 1))
+        scheduleRender()
+    }
+
+    func undo() {
+        guard let prev = undoStack.popLast() else { return }
+        redoStack.append(currentSnapshot())
+        applySnapshot(prev)
+    }
+
+    func redo() {
+        guard let next = redoStack.popLast() else { return }
+        undoStack.append(currentSnapshot())
+        applySnapshot(next)
+    }
+
+    // MARK: Multi-face helpers
+
+    private func ensureFaceSlot(_ idx: Int) {
+        while facesRetouch.count <= idx { facesRetouch.append([:]) }
+        while facesWarp.count <= idx { facesWarp.append([:]) }
     }
 
     // MARK: Bindings that re-render on change
@@ -96,21 +171,65 @@ final class AppModel: ObservableObject {
                 set: { self.globals[key] = $0; self.scheduleRender() })
     }
     func retouch(_ key: String) -> Binding<Double> {
-        Binding(get: { self.faceRetouch[key] ?? 0 },
-                set: { self.faceRetouch[key] = $0; self.scheduleRender() })
-    }
-    var faceOn: Binding<Bool> {
-        Binding(get: { self.faceRetouchOn }, set: { self.faceRetouchOn = $0; self.scheduleRender() })
-    }
-    var original: Binding<Bool> {
-        Binding(get: { self.showOriginal }, set: { self.showOriginal = $0; self.scheduleRender() })
-    }
-    var splitBinding: Binding<Double> {
-        Binding(get: { self.split }, set: { self.split = $0; self.scheduleRender() })
+        Binding(get: {
+            let i = self.selectedFaceIndex
+            return i < self.facesRetouch.count ? (self.facesRetouch[i][key] ?? 0) : 0
+        }, set: { val in
+            let i = self.selectedFaceIndex
+            self.ensureFaceSlot(i)
+            self.facesRetouch[i][key] = val
+            self.scheduleRender()
+        })
     }
     func warp(_ key: String) -> Binding<Double> {
-        Binding(get: { self.faceWarp[key] ?? 0 },
-                set: { self.faceWarp[key] = $0; self.scheduleRender() })
+        Binding(get: {
+            let i = self.selectedFaceIndex
+            return i < self.facesWarp.count ? (self.facesWarp[i][key] ?? 0) : 0
+        }, set: { val in
+            let i = self.selectedFaceIndex
+            self.ensureFaceSlot(i)
+            self.facesWarp[i][key] = val
+            self.scheduleRender()
+        })
+    }
+    var pyramidBlemishBinding: Binding<Double> {
+        Binding(get: { self.pyramidBlemish },
+                set: { self.pyramidBlemish = $0; self.scheduleRender() })
+    }
+    var faceOn: Binding<Bool> {
+        Binding(get: { self.faceRetouchOn },
+                set: { self.faceRetouchOn = $0; self.scheduleRender() })
+    }
+    var original: Binding<Bool> {
+        Binding(get: { self.showOriginal },
+                set: { self.showOriginal = $0; self.scheduleRender() })
+    }
+    var splitBinding: Binding<Double> {
+        Binding(get: { self.split },
+                set: { self.split = $0; self.scheduleRender() })
+    }
+
+    // MARK: Manual Spot Healing (PyramidInpainter)
+
+    func addHealSpot(nx: Double, ny: Double) {
+        guard sourceImage != nil else { return }
+        commitHistoryCheckpoint()
+        healSpots.append(HealSpot(x: min(1, max(0, nx)), y: min(1, max(0, ny)), radius: healRadius))
+        scheduleRender()
+    }
+
+    func undoLastSpot() {
+        guard !healSpots.isEmpty else { return }
+        commitHistoryCheckpoint()
+        healSpots.removeLast()
+        scheduleRender()
+    }
+
+    func clearSpots() {
+        guard !healSpots.isEmpty else { return }
+        commitHistoryCheckpoint()
+        healSpots.removeAll()
+        scheduleRender()
     }
 
     // MARK: File I/O
@@ -128,43 +247,58 @@ final class AppModel: ObservableObject {
         previewSource = Self.downscale(img, maxDim: 1600)
         fileName = url.lastPathComponent
         status = "\(img.width)×\(img.height)  ·  \(url.lastPathComponent)  ·  분석 중…"
-        detFaces = []; detSeg = nil; faceCount = 0; hasSegmentation = false
+        roiCache = FaceROICache()
+        faceCount = 0; hasSegmentation = false; hasFaceParsing = false; hasBodySkin = false
+        selectedFaceIndex = 0
+        healSpots.removeAll(); undoStack.removeAll(); redoStack.removeAll()
+        facesRetouch = [[:]]; facesWarp = [[:]]
         detectThenRender()
     }
 
-    /// Detect faces + person segmentation once for the loaded photo (Vision runs
-    /// off the main thread), cache the result, then render.
+    /// Build FaceROICache once for the loaded photo off the main thread, then render.
     private func detectThenRender() {
-        guard let src = previewSource else { return }
+        guard let pipeline, let src = previewSource else { return }
         isRendering = true
+        #if canImport(ORTShim)
+        let onnx = self.onnxDetector
+        #endif
         queue.async {
-            var faces: [DetectedFace] = []
-            var seg: SegmentationMask?
+            var detector: PortraitDetecting = NullDetector()
             var name = "none"
             #if canImport(ORTShim)
-            if let onnx = self.onnxDetector {
-                faces = (try? onnx.detectFaces(src)) ?? []
-                seg = (try? onnx.segment(src)) ?? nil
-                name = "MediaPipe(ONNX)"
+            if let onnx {
+                detector = onnx
+                var tags = ["MediaPipe(ONNX)"]
+                if onnx.hasFaceParsingModel { tags.append("FaceParsing") }
+                if onnx.hasHighResMattingModel { tags.append("Matting") }
+                name = tags.joined(separator: "+")
             }
             #endif
             #if canImport(Vision)
             if name == "none" {
-                let det = VisionDetector()
-                faces = (try? det.detectFaces(src)) ?? []
-                seg = (try? det.segment(src)) ?? nil
+                detector = VisionDetector()
                 name = "Vision"
             }
             #endif
+
+            let builtCache = (try? pipeline.prepareCache(src, detector: detector, detectorName: name))
+                ?? FaceROICache(detectorName: name)
+
             DispatchQueue.main.async {
-                self.detFaces = faces
-                self.detSeg = seg
-                self.detectorName = name
-                self.faceCount = faces.count
-                self.hasSegmentation = (seg != nil)
-                let parts = [self.fileName,
-                             "얼굴 \(faces.count)개",
-                             seg != nil ? "배경 분리 ✓" : "배경 분리 없음"]
+                self.roiCache = builtCache
+                self.faceCount = builtCache.faces.count
+                self.hasSegmentation = (builtCache.segmentation != nil)
+                self.hasFaceParsing = builtCache.hasFaceParsing
+                self.hasBodySkin = !(builtCache.segmentation?.bodySkin.isEmpty ?? true)
+                self.detectorLabel = builtCache.detectorName
+                let count = max(1, builtCache.faces.count)
+                self.facesRetouch = Array(repeating: [:], count: count)
+                self.facesWarp = Array(repeating: [:], count: count)
+                self.selectedFaceIndex = 0
+
+                var parts = [self.fileName, "얼굴 \(builtCache.faces.count)개",
+                             builtCache.segmentation != nil ? "배경 분리 ✓" : "배경 분리 없음"]
+                if builtCache.hasFaceParsing { parts.append("FaceParsing ✓") }
                 self.status = parts.filter { !$0.isEmpty }.joined(separator: "  ·  ")
                 self.scheduleRender()
             }
@@ -178,10 +312,11 @@ final class AppModel: ObservableObject {
         panel.nameFieldStringValue = "xynxpix-export.png"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         let params = currentParams()
-        let detector = PrecomputedDetector(faces: faceRetouchOn ? detFaces : [], seg: detSeg)
+        let cache = self.roiCache
+        let faceEnabled = self.faceRetouchOn
         status = "내보내는 중…"
         queue.async {
-            guard let out = try? pipeline.process(full, detector: detector, params: params) else {
+            guard let out = try? pipeline.process(full, cache: cache, params: params, faceEnabled: faceEnabled) else {
                 DispatchQueue.main.async { self.status = "렌더 실패" }
                 return
             }
@@ -195,7 +330,13 @@ final class AppModel: ObservableObject {
     }
 
     func reset() {
-        globals.removeAll(); faceRetouch.removeAll(); faceWarp.removeAll()
+        commitHistoryCheckpoint()
+        globals.removeAll()
+        let count = max(1, faceCount)
+        facesRetouch = Array(repeating: [:], count: count)
+        facesWarp = Array(repeating: [:], count: count)
+        healSpots.removeAll()
+        pyramidBlemish = 0
         split = 0; showOriginal = false
         scheduleRender()
     }
@@ -207,10 +348,11 @@ final class AppModel: ObservableObject {
         generation += 1
         let gen = generation
         let params = currentParams()
-        let detector = PrecomputedDetector(faces: faceRetouchOn ? detFaces : [], seg: detSeg)
+        let cache = self.roiCache
+        let faceEnabled = self.faceRetouchOn
         isRendering = true
         queue.async {
-            let out = try? pipeline.process(src, detector: detector, params: params)
+            let out = try? pipeline.process(src, cache: cache, params: params, faceEnabled: faceEnabled)
             DispatchQueue.main.async {
                 guard gen == self.generation else { return }   // drop stale frames
                 self.isRendering = false
@@ -224,9 +366,11 @@ final class AppModel: ObservableObject {
         p.globals = globals
         p.showOriginal = showOriginal
         p.split = Float(split / 100)
+        p.healSpots = healSpots
+        p.pyramidBlemish = pyramidBlemish
         if faceRetouchOn {
-            p.facesWarp = [faceWarp]
-            p.facesRetouch = [faceRetouch]
+            p.facesWarp = facesWarp
+            p.facesRetouch = facesRetouch
         }
         return p
     }
@@ -256,7 +400,6 @@ final class AppModel: ObservableObject {
     }
 }
 
-// All renders are serialized on AppModel.queue, so the single Pipeline/renderer
-// is never touched concurrently; the capture across that queue is safe.
 extension Pipeline: @unchecked Sendable {}
+extension FaceROICache: @unchecked Sendable {}
 #endif

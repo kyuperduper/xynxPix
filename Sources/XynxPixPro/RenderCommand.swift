@@ -16,6 +16,8 @@ enum RenderCommand {
         "exposure", "contrast", "highlights", "shadows", "temperature", "tint",
         "saturation", "clarity", "vignette", "grain",
         "bgBlur", "bgDim", "bgClean", "studioLight", "studioDir", "clothesSmooth",
+        "glow", "lensBlur", "bodySkinSmooth", "hairGlossGlobal", "studioBlendMode",
+        "pyramidBlemish",
     ]
 
     static func run(_ args: [String]) -> Int32 {
@@ -45,6 +47,7 @@ enum RenderCommand {
             let pipeline = try Pipeline()
             var params = PipelineParams()
             params.globals = globals
+            params.pyramidBlemish = globals["pyramidBlemish"] ?? 0
             // Detector selection (debug envs):
             //   XYNX_ONNX       — MediaPipe models via ONNX Runtime (478 mesh + multiclass seg)
             //   XYNX_VISION     — real Apple Vision face + person segmentation

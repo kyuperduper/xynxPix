@@ -121,6 +121,7 @@ func usage() {
     verify   count members and check md5_key integrity for encrypted ones
     render   run the equivalent-reimplementation pipeline on an image
     detect   print Vision face-landmark + person-segmentation results
+    selftest run built-in unit + Metal multi-pass integration tests
     """)
 }
 
@@ -227,6 +228,9 @@ case "ortsmoke":
     #else
     fputs("ortsmoke requires ORTShim\n", stderr); exit(1)
     #endif
+
+case "selftest":
+    exit(SelfTest.run())
 
 default:
     usage()

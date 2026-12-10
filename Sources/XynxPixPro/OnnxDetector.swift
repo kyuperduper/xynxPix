@@ -13,19 +13,28 @@
 import Foundation
 import CoreGraphics
 
-final class OnnxDetector: PortraitDetecting {
-    private let det: OrtSession      // face_detector  [1,128,128,3] -> reg[1,896,16], cls[1,896,1]
-    private let mesh: OrtSession     // face_mesh       [1,256,256,3] -> [1,1,1,1434], score, ...
-    private let seg: OrtSession      // selfie_multiclass [1,256,256,3] -> [1,256,256,6]
+final class OnnxDetector: PortraitDetecting, @unchecked Sendable {
+    private let det: OrtSession        // face_detector  [1,128,128,3] -> reg[1,896,16], cls[1,896,1]
+    private let mesh: OrtSession       // face_mesh      [1,256,256,3] -> [1,1,1,1434], score, ...
+    private let seg: OrtSession        // selfie_multiclass [1,256,256,3] -> [1,256,256,6]
+    private let faceParsing: OrtSession? // optional BiSeNet 19-class [1,3,512,512] -> [1,19,512,512]
+    private let matting: OrtSession?     // optional MODNet [1,3,512,512] -> [1,1,512,512]
     private let anchors: [(cx: Float, cy: Float)]
 
+    var hasFaceParsingModel: Bool { faceParsing != nil }
+    var hasHighResMattingModel: Bool { matting != nil }
+
     /// - modelDir: folder holding face_detector.onnx / face_mesh.onnx /
-    ///   selfie_multiclass.onnx. Resolved by `defaultModelDir()` when nil.
+    ///   selfie_multiclass.onnx (and optional face_parsing.onnx / portrait_matting.onnx).
     init(modelDir: String? = nil) throws {
         let dir = modelDir ?? OnnxDetector.defaultModelDir()
         det  = try OrtSession(modelPath: dir + "/face_detector.onnx")
         mesh = try OrtSession(modelPath: dir + "/face_mesh.onnx")
         seg  = try OrtSession(modelPath: dir + "/selfie_multiclass.onnx")
+        let fpPath = dir + "/face_parsing.onnx"
+        faceParsing = FileManager.default.fileExists(atPath: fpPath) ? (try? OrtSession(modelPath: fpPath)) : nil
+        let matPath = dir + "/portrait_matting.onnx"
+        matting = FileManager.default.fileExists(atPath: matPath) ? (try? OrtSession(modelPath: matPath)) : nil
         anchors = OnnxDetector.blazeAnchors()
     }
 
@@ -73,13 +82,112 @@ final class OnnxDetector: PortraitDetecting {
         var person = [Float](repeating: 0, count: S * S)
         var hair = [Float](repeating: 0, count: S * S)
         var clothes = [Float](repeating: 0, count: S * S)
+        var bodySkin = [Float](repeating: 0, count: S * S)
+        var faceSkin = [Float](repeating: 0, count: S * S)
         for i in 0..<(S * S) {
             let base = i * 6
             person[i] = 1 - probs[base + SegClass.background.rawValue]
             hair[i] = probs[base + SegClass.hair.rawValue]
+            bodySkin[i] = probs[base + SegClass.bodySkin.rawValue]
+            faceSkin[i] = probs[base + SegClass.faceSkin.rawValue]
             clothes[i] = probs[base + SegClass.clothes.rawValue]
         }
-        return SegmentationMask(width: S, height: S, person: person, hair: hair, clothes: clothes)
+
+        // Optional high-resolution portrait matting (MODNet 512x512 NCHW [-1,1])
+        if let mat = matting, let hiAlpha = try? runPortraitMatting(mat, img: img, size: 512) {
+            let M = 512
+            func up(_ src: [Float]) -> [Float] {
+                var dst = [Float](repeating: 0, count: M * M)
+                for y in 0..<M {
+                    let sy = min(S - 1, y * S / M)
+                    for x in 0..<M {
+                        let sx = min(S - 1, x * S / M)
+                        dst[y * M + x] = src[sy * S + sx]
+                    }
+                }
+                return dst
+            }
+            return SegmentationMask(width: M, height: M, person: hiAlpha,
+                                    hair: up(hair), clothes: up(clothes),
+                                    bodySkin: up(bodySkin), faceSkin: up(faceSkin))
+        }
+
+        return SegmentationMask(width: S, height: S, person: person,
+                                hair: hair, clothes: clothes,
+                                bodySkin: bodySkin, faceSkin: faceSkin)
+    }
+
+    /// Optional CelebAMask-HQ 19-class BiSeNet face parsing per detected face ROI.
+    func parseFaces(_ image: CGImage, faces: [DetectedFace]) throws -> [FaceParsingMask] {
+        guard let fp = faceParsing, !faces.isEmpty, let img = RGBAImage(image) else { return [] }
+        let S = 512
+        let mean: (Float, Float, Float) = (0.485, 0.456, 0.406)
+        let std:  (Float, Float, Float) = (0.229, 0.224, 0.225)
+        var results: [FaceParsingMask] = []
+        let W = Double(img.w), H = Double(img.h)
+
+        for (fi, face) in faces.prefix(DetectConfig.maxFaces).enumerated() {
+            let bb = Warp.bbox(face.landmarks)
+            let cx = (bb.x0 + bb.x1) * 0.5
+            let cy = (bb.y0 + bb.y1) * 0.5
+            let spanPx = max(bb.w * W, bb.h * H) * 1.65
+            let halfW = (spanPx * 0.5) / W
+            let halfH = (spanPx * 0.5) / H
+            let x0 = max(0, cx - halfW), x1 = min(1, cx + halfW)
+            let y0 = max(0, cy - halfH), y1 = min(1, cy + halfH)
+            guard x1 > x0 + 1e-3, y1 > y0 + 1e-3 else { continue }
+
+            // NCHW [1, 3, 512, 512], ImageNet normalized
+            var input = [Float](repeating: 0, count: 3 * S * S)
+            let plane = S * S
+            for v in 0..<S {
+                let ny = y0 + (Double(v) + 0.5) / Double(S) * (y1 - y0)
+                let sy = ny * H - 0.5
+                for u in 0..<S {
+                    let nx = x0 + (Double(u) + 0.5) / Double(S) * (x1 - x0)
+                    let sx = nx * W - 0.5
+                    let (r, g, b) = img.bilinear(sx, sy)
+                    let idx = v * S + u
+                    input[idx]             = (Float(r) / 255 - mean.0) / std.0
+                    input[plane + idx]     = (Float(g) / 255 - mean.1) / std.1
+                    input[2 * plane + idx] = (Float(b) / 255 - mean.2) / std.2
+                }
+            }
+            let outs = try fp.run(input: input, shape: [1, 3, S, S], outCapacities: [19 * S * S])
+            guard let logits = outs.first, logits.count >= 19 * S * S else { continue }
+            var cls = [UInt8](repeating: 0, count: S * S)
+            for idx in 0..<(S * S) {
+                var bestC: UInt8 = 0
+                var bestV = logits[idx]
+                for c in 1..<19 {
+                    let val = logits[c * plane + idx]
+                    if val > bestV { bestV = val; bestC = UInt8(c) }
+                }
+                cls[idx] = bestC
+            }
+            results.append(FaceParsingMask(faceIndex: fi, x0: x0, y0: y0, x1: x1, y1: y1,
+                                           size: S, classes: cls))
+        }
+        return results
+    }
+
+    private func runPortraitMatting(_ sess: OrtSession, img: RGBAImage, size S: Int) throws -> [Float]? {
+        var input = [Float](repeating: 0, count: 3 * S * S)
+        let plane = S * S
+        for y in 0..<S {
+            let sy = (Double(y) + 0.5) / Double(S) * Double(img.h) - 0.5
+            for x in 0..<S {
+                let sx = (Double(x) + 0.5) / Double(S) * Double(img.w) - 0.5
+                let (r, g, b) = img.bilinear(sx, sy)
+                let idx = y * S + x
+                input[idx]             = Float(r) / 127.5 - 1
+                input[plane + idx]     = Float(g) / 127.5 - 1
+                input[2 * plane + idx] = Float(b) / 127.5 - 1
+            }
+        }
+        let outs = try sess.run(input: input, shape: [1, 3, S, S], outCapacities: [S * S])
+        guard let alpha = outs.first, alpha.count >= S * S else { return nil }
+        return alpha.prefix(S * S).map { min(1, max(0, $0)) }
     }
 
     // MARK: - Face detector (BlazeFace short-range)

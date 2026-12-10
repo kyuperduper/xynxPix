@@ -25,18 +25,21 @@ struct SegData {
     var person: [Float]
     var hair: [Float]?
     var clothes: [Float]?
+    var bodySkin: [Float]? = nil
+    var faceSkin: [Float]? = nil
 }
 
 /// CPU-rasterized composite mask bitmaps (size×size RGBA, top-left origin).
 struct MaskBitmaps {
     let size: Int
-    var mask: [UInt8]
-    var under: [UInt8]
-    var wrinkle: [UInt8]
-    var makeup: [UInt8]
-    var detail: [UInt8]
-    var index: [UInt8]
-    var scene: [UInt8]?
+    var mask: [UInt8]       // R skin, G eyes, B teeth, A sclera
+    var under: [UInt8]      // R under-eye, G under-chin, B iris, A hairSeam
+    var wrinkle: [UInt8]    // R nasolabial, G eye, B neck, A teethGap
+    var makeup: [UInt8]     // R lips, G blush, B eyelid
+    var detail: [UInt8]     // R stray-hair ring, G glasses, B lash, A T-zone
+    var index: [UInt8]      // R per-person index code
+    var scene: [UInt8]?     // R person matte, G hair, B clothes, A bodySkin
+    var stereo: [UInt8]     // R highlight guide, G shadow guide, B faceSkin
 }
 
 enum MaskRasterizer {
@@ -47,19 +50,20 @@ enum MaskRasterizer {
 
     static func build(faces: [[LMPoint]], size: Int = maskSize,
                       source: (rgba: [UInt8], width: Int, height: Int)? = nil,
-                      seg: SegData? = nil) -> MaskBitmaps {
+                      seg: SegData? = nil,
+                      parsings: [FaceParsingMask] = []) -> MaskBitmaps {
         let list = faces.filter { $0.count >= 400 }
         let sceneBmp = seg.flatMap { renderScene($0, size) }
         if list.isEmpty {
             let zero = [UInt8](repeating: 0, count: size * size * 4)
             return MaskBitmaps(size: size, mask: zero, under: zero, wrinkle: zero,
-                               makeup: zero, detail: zero, index: zero, scene: sceneBmp)
+                               makeup: zero, detail: zero, index: zero, scene: sceneBmp, stereo: zero)
         }
         let shapes = list.map { MaskShapes.buildMaskShapes($0) }
         let s = Double(size)
 
-        // --- mask: skin / eyes / teeth ---
-        let skinC = grayChannel(size, blur: s * 0.012) { ctx, sz in
+        // --- mask: skin / eyes / teeth / sclera (eyes minus iris) ---
+        var skinC = grayChannel(size, blur: s * 0.012) { ctx, sz in
             for f in shapes {
                 fillPoly(ctx, f.skin, sz)
                 fillPoly(ctx, f.neck, sz)
@@ -67,25 +71,38 @@ enum MaskRasterizer {
             ctx.setFillColor(CGColor(gray: 0, alpha: 1))
             for f in shapes { for h in f.holes { fillPoly(ctx, h, sz) } }
         }
-        let eyeC = grayChannel(size, blur: s * 0.004) { ctx, sz in
+        var eyeC = grayChannel(size, blur: s * 0.004) { ctx, sz in
             for f in shapes { for e in f.eyes { fillPoly(ctx, e, sz) } }
         }
-        let teethC = grayChannel(size, blur: s * 0.003) { ctx, sz in
+        var teethC = grayChannel(size, blur: s * 0.003) { ctx, sz in
             for f in shapes { fillPoly(ctx, f.teeth, sz) }
         }
-        var mask = pack(size, skinC, eyeC, teethC)
-        if let source { refineSkinWithHsv(&mask, size: size, source: source) }
+        let irisC = grayChannel(size, blur: s * 0.0025) { ctx, sz in
+            for f in shapes { fillEllipses(ctx, f.iris, sz) }
+        }
+        // Sclera = eye minus slightly expanded iris
+        let scleraC = grayChannel(size, blur: s * 0.003) { ctx, sz in
+            for f in shapes { for e in f.eyes { fillPoly(ctx, e, sz) } }
+            ctx.setFillColor(CGColor(gray: 0, alpha: 1))
+            for f in shapes {
+                let expandedIris = f.iris.map { MaskEllipse(x: $0.x, y: $0.y, rx: $0.rx * 1.15, ry: $0.ry * 1.15) }
+                fillEllipses(ctx, expandedIris, sz)
+            }
+        }
 
-        // --- under: under-eye / under-chin ---
+        // --- under: under-eye / under-chin / iris / hairSeam ---
         let underC = grayChannel(size, blur: s * 0.012) { ctx, sz in
             for f in shapes { fillEllipses(ctx, f.underEye, sz) }
         }
         let chinC = grayChannel(size, blur: s * 0.010) { ctx, sz in
             for f in shapes { fillEllipses(ctx, f.chinShadow, sz) }
         }
-        let under = pack(size, underC, chinC, nil)
+        let hairSeamC = grayChannel(size, blur: s * 0.006) { ctx, sz in
+            for f in shapes { fillPoly(ctx, f.hairSeam, sz) }
+        }
+        let under = pack(size, underC, chinC, irisC, hairSeamC)
 
-        // --- wrinkle: nasolabial / eye / neck ---
+        // --- wrinkle: nasolabial / eye / neck / teethGap ---
         let nasoC = grayChannel(size, blur: s * 0.0025) { ctx, sz in
             for f in shapes { for p in f.nasolabial { fillPoly(ctx, p, sz) } }
         }
@@ -95,10 +112,10 @@ enum MaskRasterizer {
         let neckWrinkleC = grayChannel(size, blur: s * 0.006) { ctx, sz in
             for f in shapes { fillEllipses(ctx, f.neckWrinkles, sz) }
         }
-        let wrinkle = pack(size, nasoC, eyeWrinkleC, neckWrinkleC)
+        let wrinkle = pack(size, nasoC, eyeWrinkleC, neckWrinkleC, teethC)
 
         // --- makeup: lips / blush / eyelid ---
-        let lipsC = grayChannel(size, blur: s * 0.003) { ctx, sz in
+        var lipsC = grayChannel(size, blur: s * 0.003) { ctx, sz in
             for f in shapes { fillPoly(ctx, f.lips, sz) }
         }
         let blushC = grayChannel(size, blur: s * 0.018) { ctx, sz in
@@ -107,13 +124,12 @@ enum MaskRasterizer {
         let eyelidC = grayChannel(size, blur: s * 0.005) { ctx, sz in
             for f in shapes { for p in f.eyelid { fillPoly(ctx, p, sz) } }
         }
-        let makeup = pack(size, lipsC, blushC, eyelidC)
 
-        // --- detail: stray hair / glasses / lash ---
+        // --- detail: stray hair / glasses / lash / T-zone ---
         let strayC = grayChannel(size, blur: s * 0.004) { ctx, sz in
             for f in shapes { fillPoly(ctx, f.strayRing, sz) }
         }
-        let glassesC = grayChannel(size, blur: s * 0.006) { ctx, sz in
+        var glassesC = grayChannel(size, blur: s * 0.006) { ctx, sz in
             for f in shapes { fillEllipses(ctx, f.glasses, sz) }
             ctx.setFillColor(CGColor(gray: 0.45, alpha: 1))
             for f in shapes { fillPoly(ctx, f.glassesBridge, sz) }
@@ -121,14 +137,39 @@ enum MaskRasterizer {
         let lashC = grayChannel(size, blur: s * 0.002) { ctx, sz in
             for f in shapes { for p in f.lash { fillPoly(ctx, p, sz) } }
         }
-        let detail = pack(size, strayC, glassesC, lashC)
+        let tZoneC = grayChannel(size, blur: s * 0.015) { ctx, sz in
+            for f in shapes { for p in f.tZone { fillPoly(ctx, p, sz) } }
+        }
 
-        // --- per-person index (rings/glasses first, faces/necks on top) ---
+        // --- Optional pixel-accurate FaceParsing (BiSeNet 19-class) refinement ---
+        if !parsings.isEmpty {
+            applyFaceParsingRefinement(
+                parsings: parsings, size: size,
+                skin: &skinC, eyes: &eyeC, teeth: &teethC, lips: &lipsC, glasses: &glassesC)
+        }
+
+        var mask = pack(size, skinC, eyeC, teethC, scleraC)
+        if let source { refineSkinWithHsv(&mask, size: size, source: source) }
+
+        let makeup = pack(size, lipsC, blushC, eyelidC)
+        let detail = pack(size, strayC, glassesC, lashC, tZoneC)
+
+        // --- stereo: FaceStereo 3D highlight / shadow / faceSkin ---
+        let stHiC = grayChannel(size, blur: s * 0.020) { ctx, sz in
+            for f in shapes { for p in f.stereoHighlight { fillPoly(ctx, p, sz) } }
+        }
+        let stShC = grayChannel(size, blur: s * 0.022) { ctx, sz in
+            for f in shapes { for p in f.stereoShadow { fillPoly(ctx, p, sz) } }
+        }
+        let stereo = pack(size, stHiC, stShC, skinC)
+
+        // --- per-person index (rings/glasses/seam first, faces/necks on top) ---
         let indexC = grayRaw(size) { ctx, sz in
             for (i, f) in shapes.enumerated() {
                 let v = min(255, (i + 1) * faceIndexSteps)
                 ctx.setFillColor(CGColor(gray: CGFloat(v) / 255, alpha: 1))
                 fillPoly(ctx, f.strayRing, sz)
+                fillPoly(ctx, f.hairSeam, sz)
                 fillPoly(ctx, f.glassesBridge, sz)
                 fillEllipses(ctx, f.glasses, sz)
             }
@@ -142,7 +183,50 @@ enum MaskRasterizer {
         let index = pack(size, indexC, nil, nil)
 
         return MaskBitmaps(size: size, mask: mask, under: under, wrinkle: wrinkle,
-                           makeup: makeup, detail: detail, index: index, scene: sceneBmp)
+                           makeup: makeup, detail: detail, index: index, scene: sceneBmp, stereo: stereo)
+    }
+
+    /// Refine polygon-rasterized masks with pixel-accurate CelebAMask-HQ 19-class parsing.
+    private static func applyFaceParsingRefinement(
+        parsings: [FaceParsingMask], size: Int,
+        skin: inout [UInt8], eyes: inout [UInt8], teeth: inout [UInt8],
+        lips: inout [UInt8], glasses: inout [UInt8]
+    ) {
+        for p in parsings {
+            let x0 = max(0, Int(floor(p.x0 * Double(size))))
+            let x1 = min(size - 1, Int(ceil(p.x1 * Double(size))))
+            let y0 = max(0, Int(floor(p.y0 * Double(size))))
+            let y1 = min(size - 1, Int(ceil(p.y1 * Double(size))))
+            guard x1 >= x0, y1 >= y0 else { continue }
+            for y in y0...y1 {
+                let v = (Double(y) + 0.5) / Double(size)
+                for x in x0...x1 {
+                    let u = (Double(x) + 0.5) / Double(size)
+                    let cls = p.classAt(u: u, v: v)
+                    let idx = y * size + x
+                    switch cls {
+                    case 1, 10, 14: // skin, nose, neck → boost/preserve skin
+                        skin[idx] = max(skin[idx], 220)
+                    case 2, 3, 17, 18, 16: // brows, hair, hat, cloth → hard-protect from skin retouch
+                        skin[idx] = UInt8(Double(skin[idx]) * 0.12)
+                    case 4, 5: // eyes
+                        skin[idx] = 0
+                        eyes[idx] = max(eyes[idx], 235)
+                    case 6: // eyeglasses
+                        skin[idx] = UInt8(Double(skin[idx]) * 0.15)
+                        glasses[idx] = max(glasses[idx], 235)
+                    case 11: // inner mouth / teeth
+                        skin[idx] = 0
+                        teeth[idx] = max(teeth[idx], 220)
+                    case 12, 13: // upper / lower lip
+                        skin[idx] = 0
+                        lips[idx] = max(lips[idx], 235)
+                    default:
+                        break
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - CoreGraphics rasterization
@@ -205,45 +289,45 @@ enum MaskRasterizer {
         }
     }
 
-    // MARK: - Separable gaussian blur (gray plane in place)
+    // MARK: - Fast O(1)-per-pixel 3-pass sliding-window Gaussian blur
 
     private static func gaussianBlur(_ bytes: inout [UInt8], size: Int, sigma: Double) {
-        let radius = max(1, Int((sigma * 3).rounded(.up)))
-        var kernel = [Double](repeating: 0, count: radius * 2 + 1)
-        var sum = 0.0
-        let s2 = 2 * sigma * sigma
-        for i in -radius...radius {
-            let w = exp(-Double(i * i) / s2)
-            kernel[i + radius] = w; sum += w
-        }
-        for i in kernel.indices { kernel[i] /= sum }
+        guard sigma >= 0.4, size > 1 else { return }
+        // 3 box passes of radius r approximate Gaussian(sigma) with sigma^2 ≈ 3 * ((2r+1)^2 - 1) / 12
+        let r = max(1, min(size - 1, Int(((sigma * 1.15).rounded()))))
+        let win = Double(2 * r + 1)
+        let inv = 1.0 / win
+        var a = bytes.map { Double($0) }
+        var b = [Double](repeating: 0, count: size * size)
 
-        var src = bytes.map { Double($0) }
-        var tmp = [Double](repeating: 0, count: size * size)
-        // horizontal
-        for y in 0..<size {
-            let row = y * size
-            for x in 0..<size {
-                var acc = 0.0
-                for k in -radius...radius {
-                    let xx = min(size - 1, max(0, x + k))
-                    acc += src[row + xx] * kernel[k + radius]
+        for _ in 0..<3 {
+            // Horizontal sliding sum
+            for y in 0..<size {
+                let row = y * size
+                var sum = a[row] * Double(r + 1)
+                for k in 1...r { sum += a[row + min(size - 1, k)] }
+                b[row] = sum * inv
+                for x in 1..<size {
+                    let addIdx = min(size - 1, x + r)
+                    let remIdx = max(0, x - r - 1)
+                    sum += a[row + addIdx] - a[row + remIdx]
+                    b[row + x] = sum * inv
                 }
-                tmp[row + x] = acc
+            }
+            // Vertical sliding sum
+            for x in 0..<size {
+                var sum = b[x] * Double(r + 1)
+                for k in 1...r { sum += b[min(size - 1, k) * size + x] }
+                a[x] = sum * inv
+                for y in 1..<size {
+                    let addY = min(size - 1, y + r)
+                    let remY = max(0, y - r - 1)
+                    sum += b[addY * size + x] - b[remY * size + x]
+                    a[y * size + x] = sum * inv
+                }
             }
         }
-        // vertical
-        for y in 0..<size {
-            for x in 0..<size {
-                var acc = 0.0
-                for k in -radius...radius {
-                    let yy = min(size - 1, max(0, y + k))
-                    acc += tmp[yy * size + x] * kernel[k + radius]
-                }
-                src[y * size + x] = acc
-            }
-        }
-        for i in bytes.indices { bytes[i] = UInt8(min(255, max(0, src[i].rounded()))) }
+        for i in bytes.indices { bytes[i] = UInt8(min(255, max(0, a[i].rounded()))) }
     }
 
     // MARK: - Channel packing
@@ -340,7 +424,7 @@ enum MaskRasterizer {
                 out[di] = ch(seg.person, si)
                 out[di + 1] = ch(seg.hair, si)
                 out[di + 2] = ch(seg.clothes, si)
-                out[di + 3] = 255
+                out[di + 3] = ch(seg.bodySkin, si)
             }
         }
         return out
@@ -351,7 +435,7 @@ enum MaskRasterizer {
 import Metal
 
 extension MaskRasterizer {
-    /// Upload the mask bitmaps into GPU textures for the composite pass.
+    /// Upload the mask bitmaps into GPU textures for the multi-pass renderer.
     static func textures(_ bmp: MaskBitmaps, renderer: MetalRenderer) throws -> MaskTextures {
         func tex(_ rgba: [UInt8]) throws -> MTLTexture {
             try renderer.makeImageTexture(rgba: rgba, width: bmp.size, height: bmp.size)
@@ -363,6 +447,7 @@ extension MaskRasterizer {
         out.makeup = try tex(bmp.makeup)
         out.detail = try tex(bmp.detail)
         out.faceIdx = try tex(bmp.index)
+        out.stereo = try tex(bmp.stereo)
         if let scene = bmp.scene { out.scene = try tex(scene) }
         return out
     }

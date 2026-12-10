@@ -178,9 +178,106 @@ enum Retouch {
         var grainThreshold = 0.045
         var grainStrengthY = 1.0
         var grainStrengthC = 0.35
+        // RetouchFoggy (variance-weighted smooth + G-channel high-pass sharpening)
+        var foggyBlurPadding = -0.05
+        var foggyPaddingVal = -0.15
+        var foggyExpandFactor = 3.5
+        var foggyVarPadding = 0.08
+        var foggyWeightMixAlpha = 0.85
+        var foggySharpFactor = 0.45
+        var foggySharpMin = -0.08
+        var foggySharpMax = 0.08
+        var foggySharpAlpha = 0.35
     }
 
     static let evotoConsts = EvotoConsts()
+
+    // MARK: - LayerBlend 5 modes (Normal, Multiply, Screen, Darken, Lighten)
+
+    enum BlendMode: Int {
+        case normal = 0
+        case multiply = 1
+        case screen = 2
+        case darken = 3
+        case lighten = 4
+    }
+
+    static func blendChannel(_ mode: BlendMode, base: Double, top: Double) -> Double {
+        switch mode {
+        case .normal:   return top
+        case .multiply: return base * top
+        case .screen:   return 1 - (1 - base) * (1 - top)
+        case .darken:   return min(base, top)
+        case .lighten:  return max(base, top)
+        }
+    }
+
+    /// LayerBlend with mask alpha transition:
+    /// result = mix(src, blend(top, src), clamp(alpha * mask, 0, 1)).
+    static func layerBlend(_ mode: BlendMode, src: RGB, top: RGB,
+                           alpha: Double, mask: Double = 1.0) -> RGB {
+        let a = clamp01(alpha * mask)
+        guard a > 0 else { return src }
+        let blended = RGB(
+            blendChannel(mode, base: src.x, top: top.x),
+            blendChannel(mode, base: src.y, top: top.y),
+            blendChannel(mode, base: src.z, top: top.z)
+        )
+        return clampVec(mixVec(src, blended, a), 0, 1)
+    }
+
+    /// RetouchFoggy: variance-based skin smoothing followed by clamped green-channel
+    /// high-pass sharpening to preserve crisp micro-texture without plastic blur.
+    static func retouchFoggy(_ src: RGB, blur: RGB, skinMask: Double, degree: Double,
+                             sharpAlpha: Double? = nil, k: EvotoConsts = evotoConsts) -> RGB {
+        let d = clamp01(degree) * clamp01(skinMask)
+        guard d > 0.001 else { return src }
+        let diff = src - blur
+        let v = minScalar(RGB(diff.x * diff.x, diff.y * diff.y, diff.z * diff.z) * (7.07 * 7.07), 1)
+        let meanVar = (v.x + v.y + v.z) / 3
+        let wVar = 1 - meanVar / (meanVar + k.foggyVarPadding)
+        let wColor = clamp01((min(src.x, blur.x + k.foggyBlurPadding) + k.foggyPaddingVal) * k.foggyExpandFactor)
+        let w = (1 + (wVar - 1) * k.foggyWeightMixAlpha) * (0.25 + 0.75 * wColor) * d
+        var out = mixVec(src, blur, w)
+        let sa = clamp01((sharpAlpha ?? k.foggySharpAlpha) * d)
+        if sa > 0.001 {
+            let hp = min(k.foggySharpMax, max(k.foggySharpMin, k.foggySharpFactor * (src.y - blur.y)))
+            let sharpened = clampVec(out + RGB(hp, hp, hp), 0, 1)
+            out = mixVec(out, sharpened, sa)
+        }
+        return clampVec(out, 0, 1)
+    }
+
+    /// SkinDB (Dodge & Burn): pulls low-frequency shadow/highlight blotches toward
+    /// the broader skin tone while leaving high-frequency pores untouched.
+    static func skinDB(_ src: RGB, narrowBlur: RGB, wideBlur: RGB,
+                       skinMask: Double, degree: Double) -> RGB {
+        let amt = clamp01(degree) * clamp01(skinMask)
+        guard amt > 0.001 else { return src }
+        let blotch = wideBlur - narrowBlur
+        let lumDelta = luma(blotch.x, blotch.y, blotch.z)
+        // Compress low-frequency luminance unevenness gently (max ±0.12)
+        let corr = min(0.12, max(-0.12, lumDelta * 0.65)) * amt
+        return clampVec(src + RGB(corr, corr * 0.96, corr * 0.92), 0, 1)
+    }
+
+    /// Grease suppression: targets high-luma, low-saturation specular shine on skin
+    /// and pulls it down toward local diffuse skin tone.
+    static func greaseSuppress(_ src: RGB, localTone: RGB,
+                               skinMask: Double, degree: Double) -> RGB {
+        let amt = clamp01(degree) * clamp01(skinMask)
+        guard amt > 0.001 else { return src }
+        let lum = luma(src.x, src.y, src.z)
+        let maxC = max(src.x, max(src.y, src.z))
+        let minC = min(src.x, min(src.y, src.z))
+        let sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0
+        let spec = smoothstep(0.64, 0.92, lum) * (1 - smoothstep(0.08, 0.34, sat))
+        let pull = clamp01(spec * amt * 0.85)
+        let target = mixVec(localTone, RGB(luma(localTone.x, localTone.y, localTone.z),
+                                           luma(localTone.x, localTone.y, localTone.z),
+                                           luma(localTone.x, localTone.y, localTone.z)), 0.15)
+        return clampVec(mixVec(src, minScalar(target, lum), pull), 0, 1)
+    }
 
     /// SpotlessProcessWithSkinMask: dark spots lifted toward the blur (clamped
     /// difference), bright spots pulled toward it by whiteDiffFactor.

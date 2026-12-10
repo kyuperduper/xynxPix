@@ -106,30 +106,32 @@ swift build && swift run XynxPixPro        # 또는 서브커맨드 없이 실�
   AppKit 런루프가 유지되지 않아 창이 안 뜨므로, `open ./XynxPixPro.app`로 띄운다.
   **남은 것(미세)**: 앱 아이콘(.icns)·서명 배포, 다중 얼굴 개별 파라미터 UI.
 
-### Metal 렌더러 (web gl 이식)
+### Metal 다패스 렌더러 (P0-5 / P1-6 / P3 확장 완료)
 
-- `MetalShaders.swift`는 web `gl/shaders.js`의 5개 셰이더(mesh-warp, blur,
-  median, composite)를 MSL로 1:1 이식한 소스 문자열이다. `EVOTO_CONSTS`는
-  `Retouch.EvotoConsts`에서 보간해 삽입하므로 WebGL2와 수식·상수가 어긋나지
-  않는다.
-- `MetalRenderer.swift`는 `gl/renderer.js`의 패스 그래프를 그대로 옮긴다:
-  mesh 워프 → 마스크 워프(1b) → 1/4 해상도 median+가우시안(+wide) → composite,
-  13개 텍스처·per-face 유니폼(A~F×6)·팔레트 바인딩, 결정적 mulberry32 노이즈,
-  RGBA 리드백. `MetalUniforms.buildFaceUniforms/buildGlobals`는 web
-  `buildFaceUniforms/buildUniforms`를 미러한다.
-- MSL은 런타임 `makeLibrary(source:)`에서 컴파일·검증된다(디바이스 필요).
-  빌드타임 `xcrun metal` AOT 검증은 Metal Toolchain 컴포넌트가 있어야 한다
-  (`xcodebuild -downloadComponent MetalToolchain`).
-- 마스크 텍스처는 `MaskRasterizer`가 공급한다(아래 참조). 렌더러는 완성된
-  마스크 텍스처를 입력으로 받는다.
+- `MetalShaders.swift`와 `MetalRenderer.swift`는 단일 `composite` 구조를 6단계 다패스 그래프로 분리해 구동한다:
+  1. **Pass 1 (`fs_mesh`)**: 랜드마크 워프 메시로 소스와 8종 마스크 텍스처(RGBA 알파 채널 보존) 정렬.
+  2. **Pass 2 (`fs_median` + `fs_blur`)**: 1/4 해상도 3×3 median, narrow/wide separable gaussian.
+  3. **Pass 3 (`fs_pass_spotless`)**: 방향별 Spotless + 8방향 이방성 가드 + 유분기(`Grease`) 억제 + 닷지 앤 번 음영 균일화(`SkinDB`).
+  4. **Pass 4 (`fs_pass_retouch`)**: `RetouchHLFreq` + `RetouchFoggy`(분산 기반 스무딩 + G채널 고역 샤프닝) + 홍조 + 주름(팔자, 눈가, 수평 방향성 `NeckLineV3` 목주름) + 다크서클/이중턱.
+  5. **Pass 5 (`fs_pass_blend`)**: `LayerBlend` 5모드(Normal, Multiply, Screen, Darken, Lighten) 기반 메이크업(립·블러셔·아이섀도우·속눈썹), `FaceStereo`(3D 입체 윤곽), `EyeWhiten`(공막 미백), `IrisEditing`(홍채 강조), 치아 미백 및 치간 틈 보정(`teethRefine`), `HairGloss`(모발 윤기), `HairSeam`(가르마 보정), 손·바디 피부(`bodySkin`), 의상 주름.
+  6. **Pass 6 (`fs_pass_final`)**: 16탭 보겔 디스크 커널 `LensBlur` 보케(전경 블리드 억제), 스튜디오 조명(Screen/Normal/Lighten), `Glow` 하이라이트 블룸, 색감 그레이딩, 비네팅, `RealGrain`(BT.601 YUV + Catmull-Rom), Before/After Split.
+- `MetalUniforms`는 인물별 8개 vec4 블록(`A~H × 6 = 192 floats`)과 전역 28 floats를 공급한다.
 
-### 마스크 생성 (web face/masks.js·mask_shapes.js 이식)
+### 멀티스케일 피라미드 잡티 인페인팅 (`PyramidInpainter.swift`)
 
-- `MaskShapes.swift`: 랜드마크 → 정규화 좌표 지오메트리(스킨 오벌·눈·눈썹·입·
-  목·주름·보조개·립·블러셔·눈꺼풀·속눈썹·잔머리 링·안경). `Warp`의 LM/avg/dist 재사용.
-- `MaskRasterizer.swift`: 지오메트리 → 7개 합성 마스크 텍스처. 캔버스2D 대신
-  CoreGraphics 그레이 컨텍스트, CSS `blur()` 대신 분리형 가우시안, `skinScore`
-  HSV 스킨 정제, 인물별 인덱스, 세그멘테이션 씬. 채널 레이아웃은 composite 셰이더와 일치.
+- Coarse-to-Fine 피라미드 PatchMatch 인페인터(`calCutSize` → `pyramidInit` → `pyramidFillFirstLayer` → `pyramidPyrUp` → 7×7 패치 `propagation`/`randomFill`/`calDist`/`pyramidInpaint7_7` → `lastLayerRescale`)를 순수 Swift로 구현했다.
+- `Pipeline` Pass 0에서 수동 스팟 힐링 클릭(`[HealSpot]`)과 자동 대형 잡티 검출(`pyramidBlemish`)을 모두 처리한다. 릴리스 빌드 기준 96×96 ROI 인페인팅 **0.9 ms**.
+
+### Face ROI 캐시 · ONNX 확장 · 마스크 생성 (`Detection.swift`, `OnnxDetector.swift`, `MaskRasterizer.swift`)
+
+- `FaceROICache`: 사진 로드 시 1회 검출·파싱·마스크 래스터라이즈를 수행해 캐시하고, 이후 라이브 슬라이더 조작과 원본 해상도 내보내기에서 재사용한다.
+- `OnnxDetector`: `selfie_multiclass.onnx`에서 `bodySkin`/`faceSkin` 평면을 추가 노출하고, 선택적 오픈소스 모델 `face_parsing.onnx`(BiSeNet 19-class) 및 `portrait_matting.onnx`(MODNet 512×512)가 `Resources/models/`에 있으면 자동 활성화, 없으면 기존 MediaPipe 경로로 폴백한다(`scripts/fetch-open-models.sh` 제공).
+- `MaskShapes.swift` / `MaskRasterizer.swift`: O(1) 3패스 슬라이딩 윈도우 가우시안 블러로 최적화(릴리스 128×128 전 채널 **10.2 ms**), 공막(`mask.a`), 홍채(`under.b`), 가르마(`under.a`), 치간 틈(`wrinkle.a`), T존(`detail.a`), 바디 피부(`scene.a`), 3D 입체 가이드(`stereo.rg`) 채널과 `FaceParsingMask` 픽셀 정제를 지원한다.
+
+### macOS SwiftUI GUI 및 자가 검증 (`GUIApp.swift`, `GUIViews.swift`, `SelfTest.swift`)
+
+- 5개 탭(피부, 눈·입, 메이크업, 헤어·바디, 배경·톤), 다중 인물 선택 칩(최대 6명), 프리뷰 클릭 기반 수동 스팟 힐링 오버레이, `⌘Z`/`⇧⌘Z` Undo/Redo 히스토리를 지원한다.
+- 내장 테스트: `XynxPixPro.app/Contents/MacOS/XynxPixPro selftest` (`passed=19 failed=0`).
 
 ### 검출 연동 (MediaPipe Tasks Vision)
 

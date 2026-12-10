@@ -53,6 +53,11 @@ struct FaceShapes {
     var strayRing: [LMPoint] = []
     var glasses: [MaskEllipse] = []
     var glassesBridge: [LMPoint] = []
+    var iris: [MaskEllipse] = []
+    var hairSeam: [LMPoint] = []
+    var tZone: [[LMPoint]] = []
+    var stereoHighlight: [[LMPoint]] = []
+    var stereoShadow: [[LMPoint]] = []
     var eyeLC: LMPoint = LMPoint(0.4, 0.4)
     var eyeRC: LMPoint = LMPoint(0.6, 0.4)
     var eyeW: Double = 0.05
@@ -357,6 +362,58 @@ enum MaskShapes {
         out.eyeLC = eyeLC
         out.eyeRC = eyeRC
         out.eyeW = eyeW
+
+        // --- Iris ellipses (refined 468..477 when present, fallback to eye centers) ---
+        func irisEllipse(_ indices: [Int], fallbackCenter: LMPoint) -> MaskEllipse {
+            if let c = Warp.at(lm, indices[0]) {
+                var rSum = 0.0, cnt = 0.0
+                for idx in indices.dropFirst() {
+                    if let p = Warp.at(lm, idx) { rSum += Warp.dist(c, p); cnt += 1 }
+                }
+                let rad = cnt > 0 ? max(eyeW * 0.16, rSum / cnt) : eyeW * 0.26
+                return ellipseRegion(c.x, c.y, rad, rad)
+            }
+            return ellipseRegion(fallbackCenter.x, fallbackCenter.y, eyeW * 0.25, eyeW * 0.25)
+        }
+        out.iris = [
+            irisEllipse(Warp.LM.LEFT_IRIS, fallbackCenter: eyeLC),
+            irisEllipse(Warp.LM.RIGHT_IRIS, fallbackCenter: eyeRC),
+        ]
+
+        // --- Crown hair parting strip (above forehead landmark 10) ---
+        if let top = Warp.at(lm, 10) {
+            let p0 = LMPoint(top.x, max(0.005, top.y - faceH * 0.03))
+            let p1 = LMPoint(top.x, max(0.005, top.y - faceH * 0.26))
+            out.hairSeam = polylineBand([p0, mixPoint(p0, p1, 0.5), p1], width: faceW * 0.045)
+        }
+
+        // --- T-zone (forehead + nose bridge) for Grease specular weighting ---
+        if let fh = Warp.at(lm, 10), let gl = Warp.at(lm, 168), let tip = Warp.at(lm, 4) {
+            let bridge = polylineBand([gl, mixPoint(gl, tip, 0.5), tip], width: faceW * 0.075)
+            let browBand = polylineBand(
+                [LMPoint(cxMid - faceW * 0.26, fh.y + faceH * 0.10),
+                 LMPoint(cxMid, fh.y + faceH * 0.08),
+                 LMPoint(cxMid + faceW * 0.26, fh.y + faceH * 0.10)],
+                width: faceH * 0.075)
+            out.tZone = [bridge, browBand]
+        }
+
+        // --- FaceStereo 3D guides: center highlights + lateral contour shadows ---
+        if let gl = Warp.at(lm, 168), let tip = Warp.at(lm, 4), let fh = Warp.at(lm, 10), let ch = Warp.at(lm, Warp.LM.CHIN) {
+            // Highlight: nose bridge, forehead center, chin tip
+            out.stereoHighlight.append(polylineBand([gl, mixPoint(gl, tip, 0.5), tip], width: faceW * 0.042))
+            let fhC = LMPoint(cxMid, fh.y + faceH * 0.10)
+            out.stereoHighlight.append(polylineBand([LMPoint(fhC.x - faceW * 0.11, fhC.y), fhC, LMPoint(fhC.x + faceW * 0.11, fhC.y)], width: faceH * 0.055))
+            out.stereoHighlight.append(polylineBand([LMPoint(ch.x - faceW * 0.06, ch.y - faceH * 0.05), LMPoint(ch.x + faceW * 0.06, ch.y - faceH * 0.05)], width: faceH * 0.035))
+
+            // Shadow: left/right nose sides + under-cheekbone hollows
+            let noseOff = faceW * 0.068
+            out.stereoShadow.append(polylineBand([LMPoint(gl.x - noseOff, gl.y + faceH * 0.02), LMPoint(tip.x - noseOff, tip.y - faceH * 0.01)], width: faceW * 0.032))
+            out.stereoShadow.append(polylineBand([LMPoint(gl.x + noseOff, gl.y + faceH * 0.02), LMPoint(tip.x + noseOff, tip.y - faceH * 0.01)], width: faceW * 0.032))
+            let cheekY = (eyeLC.y + mouthY) * 0.52
+            out.stereoShadow.append(polylineBand([LMPoint(p234.x + faceW * 0.04, cheekY - faceH * 0.03), LMPoint(p234.x + faceW * 0.16, cheekY + faceH * 0.08)], width: faceW * 0.055))
+            out.stereoShadow.append(polylineBand([LMPoint(p454.x - faceW * 0.04, cheekY - faceH * 0.03), LMPoint(p454.x - faceW * 0.16, cheekY + faceH * 0.08)], width: faceW * 0.055))
+        }
         return out
     }
 }
