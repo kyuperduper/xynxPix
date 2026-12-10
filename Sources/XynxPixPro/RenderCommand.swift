@@ -58,8 +58,20 @@ enum RenderCommand {
                 detector = SyntheticDetector()
             }
             if !(detector is NullDetector) {
-                params.facesWarp = [["jawline": 40, "eyeSize": 30, "smile": 25]]
-                params.facesRetouch = [["skinSmooth": 60, "blemishRemove": 50, "teethWhite": 40, "lipMakeup": 60]]
+                // XYNX_FACE_WARP / XYNX_FACE_RETOUCH = "key=v,key=v" override the demo set.
+                func parse(_ s: String?) -> [String: Double]? {
+                    guard let s else { return nil }
+                    var d: [String: Double] = [:]
+                    for kv in s.split(separator: ",") {
+                        let p = kv.split(separator: "=")
+                        if p.count == 2, let v = Double(p[1]) { d[String(p[0])] = v }
+                    }
+                    return d
+                }
+                params.facesWarp = [parse(env["XYNX_FACE_WARP"])
+                    ?? ["jawline": 40, "eyeSize": 30, "smile": 25]]
+                params.facesRetouch = [parse(env["XYNX_FACE_RETOUCH"])
+                    ?? ["skinSmooth": 60, "blemishRemove": 50, "teethWhite": 40, "lipMakeup": 60]]
             }
             let out = try pipeline.process(image, detector: detector, params: params)
             guard saveImage(out, outPath) else {

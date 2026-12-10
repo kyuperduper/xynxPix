@@ -77,7 +77,11 @@ enum MetalShaders {
                             device const float2* positions [[buffer(0)]],
                             device const float2* uvs [[buffer(1)]]) {
             VOut o;
-            o.pos = float4(positions[vid], 0.0, 1.0);
+            // Warp mesh positions follow the WebGL convention (clip y = 2v-1,
+            // v = 0 at the image top). Metal's clip y = +1 is the target's top
+            // row, so negate y to keep v = 0 on the top row.
+            float2 p = positions[vid];
+            o.pos = float4(p.x, -p.y, 0.0, 1.0);
             o.uv = uvs[vid];
             return o;
         }

@@ -93,6 +93,10 @@ struct VisionDetector: PortraitDetecting {
             let a = src[i0], b = src[i1]
             return LMPoint(a.x + (b.x - a.x) * frac, a.y + (b.y - a.y) * frac)
         }
+        func resample(_ src: [LMPoint], _ n: Int) -> [LMPoint] {
+            guard src.count >= 2, n >= 2 else { return src }
+            return (0..<n).map { sample(src, Double($0) / Double(n - 1), closed: false) }
+        }
         func place(_ indices: [Int], _ src: [LMPoint], closed: Bool) {
             guard src.count >= 2, !indices.isEmpty else { return }
             let n = indices.count
@@ -118,14 +122,75 @@ struct VisionDetector: PortraitDetecting {
         ellipse(Warp.LM.FACE_OVAL, cx: ovalCx, cy: ovalCy, rx: ovalRx, ry: ovalRy)
         ellipse(Warp.LM.TEMPLE, cx: ovalCx, cy: ovalCy, rx: ovalRx * 0.96, ry: ovalRy * 0.9)
 
-        // Feature groups from real Vision regions.
+        // Split a closed Vision loop into its upper and lower arcs between the
+        // leftmost and rightmost points, each ordered left → right (y down, so
+        // the arc with the smaller mean y is the upper one).
+        func arcs(_ loop: [LMPoint]) -> (upper: [LMPoint], lower: [LMPoint])? {
+            guard loop.count >= 4,
+                  let lo = loop.indices.min(by: { loop[$0].x < loop[$1].x }),
+                  let hi = loop.indices.max(by: { loop[$0].x < loop[$1].x }) else { return nil }
+            func walk(_ step: Int) -> [LMPoint] {
+                var out = [loop[lo]], i = lo
+                while i != hi {
+                    i = (i + step + loop.count) % loop.count
+                    out.append(loop[i])
+                }
+                return out
+            }
+            let a = walk(1), b = walk(-1)
+            let meanY = { (p: [LMPoint]) in p.reduce(0.0) { $0 + $1.y } / Double(p.count) }
+            return meanY(a) < meanY(b) ? (a, b) : (b, a)
+        }
+        // Place an ordered index arc along an open path (endpoints included).
+        func arc(_ indices: [Int], _ path: [LMPoint]) { place(indices, path, closed: false) }
+
+        // Feature groups from real Vision regions, in MediaPipe index order so
+        // the mask polygons (LIPS_OUTER/INNER, LEFT/RIGHT_LID) trace correctly.
         place(Warp.LM.JAW, contour, closed: false)
-        place(Warp.LM.LEFT_EYE, eyeImgLeft, closed: true)
-        place(Warp.LM.RIGHT_EYE, eyeImgRight, closed: true)
-        place(Warp.LM.LEFT_BROW, browImgLeft, closed: false)
-        place(Warp.LM.RIGHT_BROW, browImgRight, closed: false)
-        place(Warp.LM.LIPS_OUTER, outer, closed: true)
-        place(Warp.LM.LIPS_INNER, inner, closed: true)
+
+        // Eyes: image-left eye corners 33 (outer, left) → 133 (inner);
+        // image-right eye 263 (outer, right) → 362 (inner).
+        if let e = arcs(eyeImgLeft) {
+            arc([33, 7, 163, 144, 145, 153, 154, 155, 133], e.lower)
+            arc([33, 246, 161, 160, 159, 158, 157, 173, 133], e.upper)
+        }
+        if let e = arcs(eyeImgRight) {
+            arc([263, 249, 390, 373, 374, 380, 381, 382, 362], e.lower.reversed())
+            arc([263, 466, 388, 387, 386, 385, 384, 398, 362], e.upper.reversed())
+        }
+
+        // Lips: outer/inner, upper/lower arcs, corners 61/291 (outer), 78/308 (inner).
+        if let o = arcs(outer) {
+            arc([61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291], o.lower)
+            arc([61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291], o.upper)
+        }
+        if let i = arcs(inner) {
+            arc([78, 95, 88, 178, 87, 14, 317, 402, 318, 324, 308], i.lower)
+            arc([78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308], i.upper)
+        } else if let o = arcs(outer) {
+            // no inner contour (closed mouth): collapse onto the outer midline
+            let mid = zip(o.upper.isEmpty ? [] : resample(o.upper, 11),
+                          o.lower.isEmpty ? [] : resample(o.lower, 11))
+                .map { LMPoint(($0.x + $1.x) / 2, ($0.y + $1.y) / 2) }
+            arc([78, 95, 88, 178, 87, 14, 317, 402, 318, 324, 308], mid)
+            arc([78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308], mid)
+        }
+
+        // Brows: Vision gives a centre line; build upper/lower edges around it.
+        // MediaPipe order: upper edge outer→inner, lower edge inner→outer.
+        let browT = Double(bb.size.width) * 0.018
+        func brow(_ line: [LMPoint], upper: [Int], lower: [Int], outerIsLeft: Bool) {
+            guard line.count >= 2 else { return }
+            var c = line.sorted { $0.x < $1.x }
+            if !outerIsLeft { c.reverse() }                    // outer → inner
+            let up = c.map { LMPoint($0.x, $0.y - browT) }
+            let dn = c.map { LMPoint($0.x, $0.y + browT) }
+            arc(upper, up)
+            arc(lower, Array(dn.reversed()))                   // inner → outer
+        }
+        brow(browImgLeft, upper: [70, 63, 105, 66, 107], lower: [55, 65, 52, 53, 46], outerIsLeft: true)
+        brow(browImgRight, upper: [300, 293, 334, 296, 336], lower: [285, 295, 282, 283, 276], outerIsLeft: false)
+
         place(Warp.LM.NOSE_BRIDGE, noseCrest, closed: false)
         place(Warp.LM.NOSE_ALAR, noseOutline, closed: false)
 
@@ -133,17 +198,8 @@ struct VisionDetector: PortraitDetecting {
         if let l = contour.min(by: { $0.x < $1.x }) { set(234, l) }
         if let r = contour.max(by: { $0.x < $1.x }) { set(454, r) }
         if let chin = contour.max(by: { $0.y < $1.y }) { set(152, chin) }
-        if let o = eyeImgLeft.min(by: { $0.x < $1.x }) { set(33, o) }
-        if let i = eyeImgLeft.max(by: { $0.x < $1.x }) { set(133, i) }
-        if let i = eyeImgRight.min(by: { $0.x < $1.x }) { set(362, i) }
-        if let o = eyeImgRight.max(by: { $0.x < $1.x }) { set(263, o) }
-        if let l = outer.min(by: { $0.x < $1.x }) { set(61, l); set(78, l) }
-        if let r = outer.max(by: { $0.x < $1.x }) { set(291, r); set(308, r) }
-        if !inner.isEmpty {
-            let mx = inner.reduce(0.0) { $0 + $1.x } / Double(inner.count)
-            if let top = inner.min(by: { $0.y < $1.y }) { set(13, LMPoint(mx, top.y)) }
-            if let bot = inner.max(by: { $0.y < $1.y }) { set(14, LMPoint(mx, bot.y)) }
-        }
+        // (eye corners 33/133/263/362, mouth corners 61/291/78/308 and lip
+        //  centres 13/14 are set by the arcs above.)
         if let top = noseCrest.min(by: { $0.y < $1.y }) { set(168, top); set(6, top) }
         if let tip = noseCrest.max(by: { $0.y < $1.y }) { set(1, tip); set(4, tip) }
 

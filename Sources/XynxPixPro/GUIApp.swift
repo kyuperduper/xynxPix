@@ -57,7 +57,7 @@ final class AppModel: ObservableObject {
     // render switches
     @Published var showOriginal = false
     @Published var split: Double = 0
-    @Published var faceRetouchOn = false
+    @Published var faceRetouchOn = true
 
     // parameter dictionaries (web-UI keys)
     @Published var globals: [String: Double] = [:]

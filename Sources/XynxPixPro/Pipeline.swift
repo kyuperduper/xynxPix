@@ -83,9 +83,10 @@ final class Pipeline {
             data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
             space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else { throw MetalRendererError.noDevice }
-        // Flip so buffer row 0 is the image top (matches MediaPipe/Metal top-left).
-        ctx.translateBy(x: 0, y: CGFloat(h))
-        ctx.scaleBy(x: 1, y: -1)
+        // A bitmap context's memory row 0 is already the image top when the image
+        // is drawn unflipped, so the buffer is top-down (matches landmarks, mask
+        // bitmaps and Metal's top-left texture origin). Do NOT add a y-flip here:
+        // it made the buffer bottom-up and mirrored every face/scene effect.
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
         guard let data = ctx.data else { throw MetalRendererError.noDevice }
         let p = data.bindMemory(to: UInt8.self, capacity: w * h * 4)
