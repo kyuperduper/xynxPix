@@ -46,13 +46,20 @@ enum RenderCommand {
             var params = PipelineParams()
             params.globals = globals
             // Detector selection (debug envs):
+            //   XYNX_ONNX       — MediaPipe models via ONNX Runtime (478 mesh + multiclass seg)
             //   XYNX_VISION     — real Apple Vision face + person segmentation
             //   XYNX_SYNTH_FACE — one synthetic centered face (no detection)
             //   (neither)       — NullDetector (global grade only)
             let env = ProcessInfo.processInfo.environment
             var detector: PortraitDetecting = NullDetector()
+            #if canImport(ORTShim)
+            if env["XYNX_ONNX"] != nil {
+                do { detector = try OnnxDetector() }
+                catch { fputs("onnx detector init failed: \(error)\n", stderr); return 1 }
+            }
+            #endif
             #if canImport(Vision)
-            if env["XYNX_VISION"] != nil { detector = VisionDetector() }
+            if detector is NullDetector, env["XYNX_VISION"] != nil { detector = VisionDetector() }
             #endif
             if detector is NullDetector, env["XYNX_SYNTH_FACE"] != nil {
                 detector = SyntheticDetector()

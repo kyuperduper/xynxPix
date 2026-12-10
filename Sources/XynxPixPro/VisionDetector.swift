@@ -307,7 +307,15 @@ enum DetectCommand {
               let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
             fputs("cannot read image: \(path)\n", stderr); return 1
         }
-        let det = VisionDetector()
+        let det: PortraitDetecting
+        #if canImport(ORTShim)
+        if ProcessInfo.processInfo.environment["XYNX_ONNX"] != nil {
+            do { det = try OnnxDetector() }
+            catch { fputs("onnx detector init failed: \(error)\n", stderr); return 1 }
+        } else { det = VisionDetector() }
+        #else
+        det = VisionDetector()
+        #endif
         do {
             let faces = try det.detectFaces(img)
             print("image \(img.width)x\(img.height)")
