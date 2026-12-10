@@ -150,7 +150,7 @@ function refineSkinWithHsv(maskCanvas, sourceCanvas, size) {
   mctx.putImageData(img, 0, 0);
 }
 
-export function renderMaskCanvas(faces, size = MASK_SIZE, sourceCanvas = null) {
+export function renderMaskCanvas(faces, size = MASK_SIZE, sourceCanvas = null, parsings = []) {
   const list = (faces || []).filter((f) => Array.isArray(f) && f.length >= 400);
   const shapesList = list.map((lm) => buildMaskShapes(lm));
   const shapes = buildMaskShapesForFaces(list);
@@ -158,6 +158,7 @@ export function renderMaskCanvas(faces, size = MASK_SIZE, sourceCanvas = null) {
     skinExpanded: expandPolygon(s.skin, 1.12),
     neck: s.neck && s.neck.length ? [s.neck] : [],
     strayRing: s.strayRing && s.strayRing.length ? [s.strayRing] : [],
+    hairSeam: s.hairSeam && s.hairSeam.length ? [s.hairSeam] : [],
     glasses: s.glasses || [],
     glassesBridge: s.glassesBridge && s.glassesBridge.length ? [s.glassesBridge] : [],
   }));
@@ -188,6 +189,21 @@ export function renderMaskCanvas(faces, size = MASK_SIZE, sourceCanvas = null) {
     }
   }, size * 0.003);
 
+  const irisC = channel(size, (ctx, s) => {
+    fillEllipses(ctx, shapes.iris, s);
+  }, size * 0.0025);
+
+  const scleraC = channel(size, (ctx, s) => {
+    for (const poly of shapes.eyes) {
+      if (tracePolygon(ctx, poly, s)) ctx.fill();
+    }
+    ctx.globalCompositeOperation = 'destination-out';
+    fillEllipses(ctx, (shapes.iris || []).map((e) => ({
+      x: e.x, y: e.y, rx: e.rx * 1.15, ry: e.ry * 1.15,
+    })), s);
+    ctx.globalCompositeOperation = 'source-over';
+  }, size * 0.003);
+
   const underC = channel(size, (ctx, s) => {
     fillEllipses(ctx, shapes.underEye, s);
   }, size * 0.012);
@@ -196,12 +212,19 @@ export function renderMaskCanvas(faces, size = MASK_SIZE, sourceCanvas = null) {
     fillEllipses(ctx, shapes.chinShadow, s);
   }, size * 0.010);
 
-  const out = packChannels(size, [skinC, eyeC, teethC]);
+  const hairSeamC = channel(size, (ctx, s) => {
+    for (const poly of shapes.hairSeam || []) {
+      if (tracePolygon(ctx, poly, s)) ctx.fill();
+    }
+  }, size * 0.006);
+
+  // mask: R skin, G eyes, B teeth, A sclera
+  const out = packChannels(size, [skinC, eyeC, teethC, scleraC]);
   if (sourceCanvas) refineSkinWithHsv(out, sourceCanvas, size);
   out.__shapes = shapes;
 
-  // under-eye (R) + under-chin shadow (G)
-  out.__under = packChannels(size, [underC, chinShadowC]);
+  // under: R under-eye, G under-chin shadow, B iris, A hairSeam
+  out.__under = packChannels(size, [underC, chinShadowC, irisC, hairSeamC]);
 
   const nasoC = channel(size, (ctx, s) => {
     for (const poly of shapes.nasolabial || []) {
@@ -214,7 +237,8 @@ export function renderMaskCanvas(faces, size = MASK_SIZE, sourceCanvas = null) {
   const neckWrinkleC = channel(size, (ctx, s) => {
     fillEllipses(ctx, shapes.neckWrinkles, s);
   }, size * 0.006);
-  out.__wrinkle = packChannels(size, [nasoC, eyeWrinkleC, neckWrinkleC]);
+  // wrinkle: R nasolabial, G eye, B neck, A teethGap
+  out.__wrinkle = packChannels(size, [nasoC, eyeWrinkleC, neckWrinkleC, teethC]);
 
   // makeup: lips (R), blush (G), eyelid shadow (B)
   const lipsC = channel(size, (ctx, s) => {
@@ -232,7 +256,7 @@ export function renderMaskCanvas(faces, size = MASK_SIZE, sourceCanvas = null) {
   }, size * 0.005);
   out.__makeup = packChannels(size, [lipsC, blushC, eyelidC]);
 
-  // detail: stray hair ring (R), glasses lens + bridge (G), lash line (B)
+  // detail: stray hair ring (R), glasses lens + bridge (G), lash line (B), T-zone (A)
   const strayC = channel(size, (ctx, s) => {
     for (const poly of shapes.strayRing || []) {
       if (tracePolygon(ctx, poly, s)) ctx.fill();
@@ -240,7 +264,6 @@ export function renderMaskCanvas(faces, size = MASK_SIZE, sourceCanvas = null) {
   }, size * 0.004);
   const glassesC = channel(size, (ctx, s) => {
     fillEllipses(ctx, shapes.glasses, s);
-    // the bridge glints far less than the lenses: half-weight mask
     ctx.fillStyle = 'rgba(255,255,255,0.45)';
     for (const poly of shapes.glassesBridge || []) {
       if (tracePolygon(ctx, poly, s)) ctx.fill();
@@ -251,12 +274,32 @@ export function renderMaskCanvas(faces, size = MASK_SIZE, sourceCanvas = null) {
       if (tracePolygon(ctx, poly, s)) ctx.fill();
     }
   }, size * 0.002);
-  out.__detail = packChannels(size, [strayC, glassesC, lashC]);
+  const tZoneC = channel(size, (ctx, s) => {
+    for (const poly of shapes.tZone || []) {
+      if (tracePolygon(ctx, poly, s)) ctx.fill();
+    }
+  }, size * 0.015);
+  out.__detail = packChannels(size, [strayC, glassesC, lashC, tZoneC]);
 
-  // per-person index (one flat gray value per face region, includes neck + the
-  // outside-the-oval hair ring and glasses lens so those tools stay per person).
-  // Rings/glasses go first, faces and necks on top, so a neighbour's hair ring
-  // can never steal the skin region of another person.
+  // stereo: R highlight guide, G shadow guide, B faceSkin
+  const stHiC = channel(size, (ctx, s) => {
+    for (const poly of shapes.stereoHighlight || []) {
+      if (tracePolygon(ctx, poly, s)) ctx.fill();
+    }
+  }, size * 0.020);
+  const stShC = channel(size, (ctx, s) => {
+    for (const poly of shapes.stereoShadow || []) {
+      if (tracePolygon(ctx, poly, s)) ctx.fill();
+    }
+  }, size * 0.022);
+  out.__stereo = packChannels(size, [stHiC, stShC, skinC]);
+
+  // Optional CelebAMask-HQ 19-class FaceParsing refinement hook
+  if (Array.isArray(parsings) && parsings.length) {
+    applyFaceParsingRefinement(out, parsings, size);
+  }
+
+  // per-person index
   const indexCanvas = canvas(size);
   const ictx = indexCanvas.getContext('2d', { willReadFrequently: true });
   ictx.fillStyle = '#000';
@@ -268,7 +311,7 @@ export function renderMaskCanvas(faces, size = MASK_SIZE, sourceCanvas = null) {
   };
   perFace.forEach((s, i) => {
     fillFaceValue(i, () => {
-      for (const poly of [...s.strayRing, ...s.glassesBridge]) {
+      for (const poly of [...s.strayRing, ...s.hairSeam, ...s.glassesBridge]) {
         if (tracePolygon(ictx, poly, size)) ictx.fill();
       }
       fillEllipses(ictx, s.glasses, size);
@@ -286,6 +329,40 @@ export function renderMaskCanvas(faces, size = MASK_SIZE, sourceCanvas = null) {
   return out;
 }
 
+/** Optional pixel-accurate CelebAMask-HQ 19-class refinement (for hybrid ORT or web ONNX). */
+function applyFaceParsingRefinement(maskCanvas, parsings, size) {
+  const mctx = maskCanvas.getContext('2d', { willReadFrequently: true });
+  const mImg = mctx.getImageData(0, 0, size, size);
+  const d = mImg.data;
+  for (const p of parsings) {
+    if (!p || !p.classes || !p.size) continue;
+    const x0 = Math.max(0, Math.floor(p.x0 * size));
+    const x1 = Math.min(size - 1, Math.ceil(p.x1 * size));
+    const y0 = Math.max(0, Math.floor(p.y0 * size));
+    const y1 = Math.min(size - 1, Math.ceil(p.y1 * size));
+    for (let y = y0; y <= y1; y++) {
+      const v = (y + 0.5) / size;
+      for (let x = x0; x <= x1; x++) {
+        const u = (x + 0.5) / size;
+        const lu = (u - p.x0) / Math.max(1e-6, p.x1 - p.x0);
+        const lv = (v - p.y0) / Math.max(1e-6, p.y1 - p.y0);
+        if (lu < 0 || lu > 1 || lv < 0 || lv > 1) continue;
+        const xi = Math.min(p.size - 1, Math.max(0, Math.floor(lu * p.size)));
+        const yi = Math.min(p.size - 1, Math.max(0, Math.floor(lv * p.size)));
+        const cls = p.classes[yi * p.size + xi];
+        const i = (y * size + x) * 4;
+        if (cls === 1 || cls === 10 || cls === 14) d[i] = Math.max(d[i], 220);
+        else if (cls === 2 || cls === 3 || cls === 17 || cls === 18 || cls === 16) d[i] = Math.round(d[i] * 0.12);
+        else if (cls === 4 || cls === 5) { d[i] = 0; d[i + 1] = Math.max(d[i + 1], 235); }
+        else if (cls === 6) d[i] = Math.round(d[i] * 0.15);
+        else if (cls === 11) { d[i] = 0; d[i + 2] = Math.max(d[i + 2], 220); }
+        else if (cls === 12 || cls === 13) d[i] = 0;
+      }
+    }
+  }
+  mctx.putImageData(mImg, 0, 0);
+}
+
 /** Blank mask (no face detected) — all channels zero. */
 export function blankMaskCanvas(size = MASK_SIZE) {
   const c = canvas(size);
@@ -298,15 +375,11 @@ export function blankMaskCanvas(size = MASK_SIZE) {
   c.__detail = c;
   c.__scene = c;
   c.__index = c;
+  c.__stereo = c;
   return c;
 }
 
-/**
- * Pack a person segmentation into a scene mask canvas.
- * @param {{width:number,height:number,person:Float32Array,hair:Float32Array,clothes:Float32Array}} seg
- *        channels hold 0..1 coverage at the segmenter's native resolution
- * @param {number} size output size
- */
+/** Pack a person segmentation into a scene mask canvas (R person, G hair, B clothes, A bodySkin). */
 export function renderSceneMask(seg, size = MASK_SIZE) {
   if (!seg || !seg.width || !seg.height || !seg.person) return null;
   const small = canvas(seg.width);
@@ -320,7 +393,7 @@ export function renderSceneMask(seg, size = MASK_SIZE) {
     img.data[o] = Math.round(255 * Math.max(0, Math.min(1, seg.person[i] || 0)));
     img.data[o + 1] = Math.round(255 * Math.max(0, Math.min(1, seg.hair?.[i] || 0)));
     img.data[o + 2] = Math.round(255 * Math.max(0, Math.min(1, seg.clothes?.[i] || 0)));
-    img.data[o + 3] = 255;
+    img.data[o + 3] = Math.round(255 * Math.max(0, Math.min(1, seg.bodySkin?.[i] || 0)));
   }
   sctx.putImageData(img, 0, 0);
 
@@ -328,8 +401,7 @@ export function renderSceneMask(seg, size = MASK_SIZE) {
   const octx = out.getContext('2d', { willReadFrequently: true });
   octx.imageSmoothingEnabled = true;
   octx.imageSmoothingQuality = 'high';
-  octx.fillStyle = '#000';
-  octx.fillRect(0, 0, size, size);
+  octx.clearRect(0, 0, size, size);
   octx.drawImage(small, 0, 0, size, size);
   return out;
 }

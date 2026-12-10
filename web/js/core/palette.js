@@ -30,6 +30,12 @@ export const BLUSH_TONES = Object.freeze([
 /** Studio key-light directions — index order is the stored `studioDir` value. */
 export const STUDIO_DIRECTIONS = Object.freeze(['정면', '좌측', '우측']);
 
+/** LayerBlend 5-mode labels for makeup blending (`makeupBlendMode` 0..5). */
+export const BLEND_MODE_LABELS = Object.freeze(['자동', 'Normal', 'Multiply', 'Screen', 'Darken', 'Lighten']);
+
+/** Studio light blend mode labels (`studioBlendMode` 0..2). */
+export const STUDIO_BLEND_LABELS = Object.freeze(['Screen', 'Normal', 'Lighten']);
+
 export function lipColor(index) {
   const i = Math.max(0, Math.min(LIP_COLORS.length - 1, Math.round(Number(index) || 0)));
   return LIP_COLORS[i];

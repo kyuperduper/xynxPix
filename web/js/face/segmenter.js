@@ -19,6 +19,8 @@ const MODEL_URL = new URL('../../vendor/models/selfie_multiclass_256x256.tflite'
 
 const BG = 0;
 const HAIR = 1;
+const BODY_SKIN = 2;
+const FACE_SKIN = 3;
 const CLOTHES = 4;
 
 export class PersonSegmenter {
@@ -106,22 +108,31 @@ export class PersonSegmenter {
       const n = width * height;
       const bg = masks[BG].getAsFloat32Array();
       const hair = masks[HAIR].getAsFloat32Array();
+      const bodySkin = masks[BODY_SKIN].getAsFloat32Array();
+      const faceSkin = masks[FACE_SKIN].getAsFloat32Array();
       const clothes = masks[CLOTHES].getAsFloat32Array();
       const person = new Float32Array(n);
       const hairOut = new Float32Array(n);
+      const bodySkinOut = new Float32Array(n);
+      const faceSkinOut = new Float32Array(n);
       const clothesOut = new Float32Array(n);
       let covered = 0;
       for (let i = 0; i < n; i++) {
         const p = 1 - (bg[i] || 0);
         person[i] = p;
         hairOut[i] = hair[i] || 0;
+        bodySkinOut[i] = bodySkin[i] || 0;
+        faceSkinOut[i] = faceSkin[i] || 0;
         clothesOut[i] = clothes[i] || 0;
         if (p > 0.5) covered += 1;
       }
       this.lastDetectMs = Math.round(performance.now() - t0);
       const coverage = n ? covered / n : 0;
       if (coverage < 0.02) return null; // nothing person-like → no matte
-      return { width, height, person, hair: hairOut, clothes: clothesOut, coverage };
+      return {
+        width, height, person, hair: hairOut, clothes: clothesOut,
+        bodySkin: bodySkinOut, faceSkin: faceSkinOut, coverage,
+      };
     } finally {
       try { result?.close?.(); } catch { /* ignore */ }
     }

@@ -168,7 +168,96 @@ export const EVOTO_CONSTS = Object.freeze({
   grainThreshold: 0.045,
   grainStrengthY: 1.0,
   grainStrengthC: 0.35,
+  // RetouchFoggy (variance-weighted smooth + G-channel high-pass sharpening)
+  foggyBlurPadding: -0.05,
+  foggyPaddingVal: -0.15,
+  foggyExpandFactor: 3.5,
+  foggyVarPadding: 0.08,
+  foggyWeightMixAlpha: 0.85,
+  foggySharpFactor: 0.45,
+  foggySharpMin: -0.08,
+  foggySharpMax: 0.08,
+  foggySharpAlpha: 0.35,
 });
+
+/** LayerBlend 5 modes matching gl/shaders.js and MetalShaders.swift. */
+export const BLEND_MODES = Object.freeze({
+  NORMAL: 0,
+  MULTIPLY: 1,
+  SCREEN: 2,
+  DARKEN: 3,
+  LIGHTEN: 4,
+});
+
+function blendChannel(mode, base, top) {
+  if (mode === 1) return base * top;
+  if (mode === 2) return 1 - (1 - base) * (1 - top);
+  if (mode === 3) return Math.min(base, top);
+  if (mode === 4) return Math.max(base, top);
+  return top;
+}
+
+/** LayerBlend with mask alpha transition: mix(src, blend(top, src), clamp(alpha * mask)). */
+export function layerBlend(mode, src, top, alpha, mask = 1) {
+  const a = clamp01(alpha * mask);
+  if (!(a > 0)) return src.slice();
+  const blended = [
+    blendChannel(mode, src[0], top[0]),
+    blendChannel(mode, src[1], top[1]),
+    blendChannel(mode, src[2], top[2]),
+  ];
+  return clamp3(mix3(src, blended, a), 0, 1);
+}
+
+/**
+ * RetouchFoggy: variance-based skin smoothing followed by clamped G-channel
+ * high-pass sharpening to preserve crisp micro-texture.
+ */
+export function retouchFoggy(src, blur, {
+  skinMask = 1, degree = 0, sharpAlpha = null, k = EVOTO_CONSTS,
+} = {}) {
+  const d = clamp01(degree) * clamp01(skinMask);
+  if (!(d > 0.001)) return src.slice();
+  const diff = sub3(src, blur);
+  const v = diff.map((x) => Math.min((x * 7.07) * (x * 7.07), 1));
+  const meanVar = (v[0] + v[1] + v[2]) / 3;
+  const wVar = 1 - meanVar / (meanVar + k.foggyVarPadding);
+  const wColor = clamp01((Math.min(src[0], blur[0] + k.foggyBlurPadding) + k.foggyPaddingVal) * k.foggyExpandFactor);
+  const w = (1 + (wVar - 1) * k.foggyWeightMixAlpha) * (0.25 + 0.75 * wColor) * d;
+  let out = mix3(src, blur, w);
+  const sa = clamp01((sharpAlpha ?? k.foggySharpAlpha) * d);
+  if (sa > 0.001) {
+    const hp = Math.min(k.foggySharpMax, Math.max(k.foggySharpMin, k.foggySharpFactor * (src[1] - blur[1])));
+    const sharpened = clamp3([out[0] + hp, out[1] + hp, out[2] + hp], 0, 1);
+    out = mix3(out, sharpened, sa);
+  }
+  return clamp3(out, 0, 1);
+}
+
+/** SkinDB (Dodge & Burn): compresses low-frequency shadow/highlight blotches. */
+export function skinDB(src, narrowBlur, wideBlur, { skinMask = 1, degree = 0 } = {}) {
+  const amt = clamp01(degree) * clamp01(skinMask);
+  if (!(amt > 0.001)) return src.slice();
+  const blotch = sub3(wideBlur, narrowBlur);
+  const lumDelta = luma(blotch[0], blotch[1], blotch[2]);
+  const corr = Math.min(0.12, Math.max(-0.12, lumDelta * 0.65)) * amt;
+  return clamp3([src[0] + corr, src[1] + corr * 0.96, src[2] + corr * 0.92], 0, 1);
+}
+
+/** Grease suppression: pulls high-luma, low-saturation specular shine toward diffuse skin. */
+export function greaseSuppress(src, localTone, { skinMask = 1, degree = 0 } = {}) {
+  const amt = clamp01(degree) * clamp01(skinMask);
+  if (!(amt > 0.001)) return src.slice();
+  const lum = luma(src[0], src[1], src[2]);
+  const maxC = Math.max(src[0], src[1], src[2]);
+  const minC = Math.min(src[0], src[1], src[2]);
+  const sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0;
+  const spec = smoothstep(0.64, 0.92, lum) * (1 - smoothstep(0.08, 0.34, sat));
+  const pull = clamp01(spec * amt * 0.85);
+  const ll = luma(localTone[0], localTone[1], localTone[2]);
+  const target = mix3(localTone, [ll, ll, ll], 0.15).map((v) => Math.min(v, lum));
+  return clamp3(mix3(src, target, pull), 0, 1);
+}
 
 const add3 = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
 const sub3 = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
