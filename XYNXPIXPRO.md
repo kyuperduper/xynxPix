@@ -84,18 +84,23 @@ swift build && swift run XynxPixPro        # 또는 서브커맨드 없이 실�
 - **UI**(`GUIViews.swift`): 좌측 프리뷰 + 우측 슬라이더(톤/효과/배경·조명/
   얼굴 리터치·형태/비교 분할). 슬라이더 키·범위는 `MetalUniforms`와 일치
   (톤 -100~100, 효과·리터치 0~100).
-- **검출(실제)**: `VisionDetector.swift` — Apple Vision으로 얼굴 랜드마크 +
-  인물 세그멘테이션을 네이티브로 수행(외부 의존성 0). MediaPipeTasksVision은
-  macOS SwiftPM 빌드가 마땅찮아 Vision으로 간다. Vision 76점 constellation을
-  `Warp.LM`/`MaskShapes`가 읽는 MediaPipe-478 인덱스 그룹(눈·눈썹·입·코·오벌
-  +핵심 단일점)에 **재매핑**하므로 warp/mask 파이프라인은 그대로 돈다. 좌우는
-  이미지 기준(subject-left=image-right)으로 스왑. 이마 컨투어가 없어 오벌은
-  바운딩박스로 합성. 인물 세그는 `VNGeneratePersonSegmentationRequest`로
-  `SegmentationMask.person`을 채워 배경 효과(흐림/어둡게/정리)에 공급한다.
-  `AppModel`은 사진 로드 시 1회 검출해 캐시(`PrecomputedDetector`)하고 모든
-  슬라이더 렌더·내보내기에 재사용한다(랜드마크·세그가 정규화라 풀해상도에도 OK).
-  검증: `XynxPixPro detect <image>`로 얼굴 수·478 랜드마크·세그 커버리지 출력,
-  `XYNX_VISION=1 … render …`로 풀 경로 렌더 확인.
+- **검출(실제, 기본)**: `OnnxDetector.swift` — web과 **동일한 MediaPipe 오픈
+  모델**(BlazeFace short-range 검출기 + 478 Face Mesh + selfie_multiclass
+  세그)을 ONNX Runtime으로 돌린다. iOS/web 런타임이 내부에서 하던 MediaPipe
+  그래프(레터박스 → 896 SSD 앵커 디코딩 → weighted NMS → 회전 ROI 크롭 →
+  478 메시 → 좌표 역매핑)를 Swift로 재구현했다. `Warp.LM`/`MaskShapes`가 읽는
+  478 인덱스를 그대로 채우므로 재매핑이 필요 없다. 세그는 person(=1−bg)·hair·
+  clothes 평면을 배경·조명 효과에 공급한다. `AppModel`이 모델을 1회 로드해
+  모든 사진에 재사용하고, 로드 실패 시 Vision으로 폴백한다.
+  런타임: `Sources/ORTShim`(ORT C++ API에 순수 C 표면을 씌운 셰임) +
+  `OrtRuntime.swift`(Swift 래퍼). dylib는 `Vendor/onnxruntime`(공식 macOS
+  arm64 1.32.0, MIT)에서 가져오며 `scripts/fetch-onnxruntime.sh`로 내려받는다.
+  모델은 `Resources/models/*.onnx`(web의 `.task`/`.tflite`를 tf2onnx로 변환).
+  검증: `DYLD_LIBRARY_PATH=Vendor/onnxruntime/lib XYNX_ONNX=1 … detect/render …`.
+- **검출(대체)**: `VisionDetector.swift` — Apple Vision(외부 의존성 0). Vision
+  76점을 478 인덱스 그룹에 재매핑하는 폴백 경로. ONNX 모델이 없을 때 쓴다.
+  좌우는 이미지 기준(subject-left=image-right) 스왑, 오벌은 턱선+이마 반타원
+  으로 합성.
 - **번들**: `scripts/make-macos-app.sh`가 `XynxPixPro.app`(Info.plist +
   NSPrincipalClass=NSApplication)을 만든다. 맨 실행 파일을 터미널에서 띄우면
   AppKit 런루프가 유지되지 않아 창이 안 뜨므로, `open ./XynxPixPro.app`로 띄운다.
