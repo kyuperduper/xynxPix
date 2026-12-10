@@ -24,3 +24,4 @@ __pycache__/
 # packaged app output (local)
 dist/
 /dist-electron
+XynxPixPro.app/
