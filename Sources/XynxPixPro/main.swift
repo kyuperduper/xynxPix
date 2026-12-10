@@ -213,6 +213,21 @@ case "detect":
     fputs("detect requires Vision (build on macOS)\n", stderr); exit(1)
     #endif
 
+case "ortsmoke":
+    #if canImport(ORTShim)
+    guard args.count == 3 else { fputs("usage: ortsmoke <model.onnx>\n", stderr); exit(2) }
+    do {
+        let sess = try OrtSession(modelPath: args[2])
+        // 1x256x256x3 zeros for the selfie model; just prove load+run works.
+        let input = [Float](repeating: 0, count: 256*256*3)
+        let outs = try sess.run(input: input, shape: [1,256,256,3], outCapacities: [256*256*6])
+        print("ort ok: outputs=\(outs.count) firstCount=\(outs.first?.count ?? 0)")
+    } catch { fputs("ort smoke failed: \(error)\n", stderr); exit(1) }
+    exit(0)
+    #else
+    fputs("ortsmoke requires ORTShim\n", stderr); exit(1)
+    #endif
+
 default:
     usage()
     exit(2)
