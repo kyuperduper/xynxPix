@@ -429,8 +429,28 @@ enum MetalShaders {
             float hairMask = clamp(sc.g, 0.0, 1.0);
             float personW = smoothstep(0.30, 0.62, max(personMask, hairMask * 0.92));
             if (U.bgBlur + U.bgDim + U.bgClean > 0.001) {
-                float3 bg = mix(col, wide, clamp(U.bgBlur, 0.0, 1.0) * 0.92);
-                bg += smoothstep(0.55, 0.95, lumaOf(wide)) * U.bgBlur * 0.30;
+                // The wide blur near the subject has the subject's own colours
+                // bled into it (dark hair/clothes smear into a ring). Measure how
+                // much person lies within the blur footprint and ease the blur
+                // off there, so the background stays clean right up to the edge.
+                float nearP = 0.0;
+                float2 asp = float2(uSize.y / max(uSize.x, 1.0), 1.0);
+                // Smooth coverage estimate (mean over 3 rings x 12 directions,
+                // rings rotated against each other) — a max over discrete taps
+                // left faint silhouette echoes in the backdrop.
+                for (int ring = 0; ring < 3; ring++) {
+                    float rad = 0.012 + 0.014 * float(ring);
+                    for (int k = 0; k < 12; k++) {
+                        float a = (float(k) + 0.33 * float(ring)) * 0.52359878;
+                        float2 dir = float2(cos(a), sin(a)) * asp;
+                        nearP += uScene.sample(SMP, uv + dir * rad).r;
+                    }
+                }
+                nearP /= 36.0;
+                float blurAmt = clamp(U.bgBlur, 0.0, 1.0) * 0.92 * (1.0 - 0.85 * smoothstep(0.0, 0.45, nearP));
+                float3 bg = mix(col, wide, blurAmt);
+                // slight bloom of already-bright backdrop (was 0.30: whitened the whole set)
+                bg += smoothstep(0.70, 0.98, lumaOf(wide)) * blurAmt * 0.05;
                 bg *= 1.0 - clamp(U.bgDim, 0.0, 1.0) * 0.55;
                 float3 neutral = float3(lumaOf(bg)) * 0.95 + 0.015;
                 bg = mix(bg, neutral, clamp(U.bgClean, 0.0, 1.0) * 0.75);
@@ -448,14 +468,22 @@ enum MetalShaders {
                     g = clamp(uv.x, 0.0, 1.0);
                 }
                 float key = smoothstep(0.0, 1.0, g) * clamp(U.studioLight, 0.0, 1.0) * personW;
-                col = col * (1.0 + key * 0.20) + key * (0.045 + 0.05 * (1.0 - clamp(lg2, 0.0, 1.0)));
+                // Highlight-protected key: lifts mids/shadows, rolls off toward
+                // white so already-bright skin does not wash out.
+                float hl = clamp(lg2, 0.0, 1.0);
+                float protect = 1.0 - smoothstep(0.55, 0.95, hl);
+                col = col * (1.0 + key * 0.12 * protect) + key * (0.015 + 0.07 * (1.0 - hl)) * protect;
 
                 float pR = uScene.sample(SMP, uv + float2(uTexel.x * 3.0, 0.0)).r;
                 float pU = uScene.sample(SMP, uv + float2(0.0, uTexel.y * 3.0)).r;
                 float edge = clamp(abs(personMask - pR) + abs(personMask - pU), 0.0, 1.0);
                 float rimSide = U.studioDir < 1.5 ? g : (U.studioDir < 2.5 ? clamp(uv.x, 0.0, 1.0) : clamp(1.0 - uv.x, 0.0, 1.0));
-                float rim = smoothstep(0.03, 0.32, edge) * clamp(U.studioLight, 0.0, 1.0) * personW;
-                col += rim * 0.065 * float3(1.0, 0.985, 0.96) * (0.35 + 0.65 * rimSide);
+                // Rim only on the inner side of the silhouette and never pushing
+                // highlights to white (was a white fringe on hair edges).
+                float inside = smoothstep(0.55, 0.90, personMask);
+                float rim = smoothstep(0.03, 0.32, edge) * clamp(U.studioLight, 0.0, 1.0) * inside;
+                col += rim * 0.035 * float3(1.0, 0.985, 0.96) * (0.35 + 0.65 * rimSide)
+                     * (1.0 - smoothstep(0.6, 0.95, dot(col, LUMA)));
             }
 
             // vignette

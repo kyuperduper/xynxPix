@@ -40,7 +40,7 @@ struct VisionDetector: PortraitDetecting {
     func segment(_ image: CGImage) throws -> SegmentationMask? {
         guard #available(macOS 12.0, iOS 15.0, *) else { return nil }
         let req = VNGeneratePersonSegmentationRequest()
-        req.qualityLevel = .balanced
+        req.qualityLevel = .accurate   // full-res-ish mask: crisp hair/shoulder edges
         req.outputPixelFormat = kCVPixelFormatType_OneComponent8
         let handler = VNImageRequestHandler(cgImage: image, orientation: .up, options: [:])
         try handler.perform([req])
