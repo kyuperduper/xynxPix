@@ -216,9 +216,37 @@ enum MetalShaders {
             float4 Ep = FP.e[fi] * hasFace;
             float4 Fp = FP.f[fi] * hasFace;
 
+            // Edge guard: a real blemish is small, so the narrow and wide blurs
+            // agree at its centre; at a structural edge (glasses frame, face
+            // outline, fingers, hairline) they disagree. Fade skin retouch
+            // there so those edges are not filled in or smeared.
+            float3 wide = uBlurWide.sample(SMP, uv).rgb;
+            float flat = 1.0 - smoothstep(0.035, 0.11, length(lo - wide));
+            float skinR = skin * flat;
+
             // spot removal (SpotlessProcessWithSkinMask)
             float3 res = c;
-            float spotF = clamp(hasFace * skin * Cp.x, 0.0, 1.0);
+            float spotF = clamp(hasFace * skinR * Cp.x, 0.0, 1.0);
+            // Isotropy test: a blemish differs from its surroundings in every
+            // direction; a thin line (glasses frame, crease, finger edge)
+            // matches its neighbours along the line. Sample 8 directions at a
+            // blemish-sized radius and keep spot removal only for isolated spots.
+            float isoW = 1.0;
+            if (spotF > 0.0) {
+                float r = max(3.0, 0.0045 * max(uSize.x, uSize.y));
+                float lc = dot(c, LUMA);
+                float dMin = 1e3, dMax = -1e3;
+                for (int k = 0; k < 8; k++) {
+                    float a = float(k) * 0.78539816;
+                    float2 o = float2(cos(a), sin(a)) * r * uTexel;
+                    float d = dot(uWarp.sample(SMP, uv + o).rgb, LUMA) - lc;
+                    dMin = min(dMin, d); dMax = max(dMax, d);
+                }
+                // dark spot: all neighbours brighter (dMin > 0); bright spot: all darker.
+                float iso = max(dMin / max(dMax, 1e-3), (-dMax) / max(-dMin, 1e-3));
+                isoW = smoothstep(0.12, 0.40, iso);
+                spotF *= isoW;
+            }
             if (spotF > 0.0) {
                 float dPos = length(max(lo - c, 0.0)) * SPOT_DIST_FACTOR;
                 if (dPos > SPOT_DIST_THRESHOLD) {
@@ -233,7 +261,7 @@ enum MetalShaders {
             }
 
             // skin high/low frequency retouch (RetouchHLFreqProcessSimple)
-            if (skin > 0.001) {
+            if (skinR > 0.001) {
                 float3 src = res;
                 float3 base = uMedian.sample(SMP, uv).rgb;
                 float3 newBase = lo;
@@ -245,9 +273,9 @@ enum MetalShaders {
                     float refW = length(high) * 0.577350259;
                     float darkest = min(src.r, min(src.g, src.b));
                     if (refW > HL_ACNE_THRESHOLD || darkest < 0.01) {
-                        resHigh = mix(high, high * HL_SPOT_HF_FACTOR, spotDeg * skin);
+                        resHigh = mix(high, high * HL_SPOT_HF_FACTOR, spotDeg * skinR * isoW);
                         float ma = min(HL_SPOT_LF_ALPHA + 0.2, 1.0);
-                        ref = mix(base, newBase, ma * spotDeg * skin) + resHigh;
+                        ref = mix(base, newBase, ma * spotDeg * skinR * isoW) + resHigh;
                     }
                 }
                 float retDeg = A.x;
@@ -261,9 +289,9 @@ enum MetalShaders {
                     ref = mix(ref, newBase, w) + resHigh * clamp(A.y, 0.0, 1.0);
                 }
                 float3 diff = clamp(ref - src, HL_DIFF_MIN, HL_DIFF_MAX);
-                res = mix(src, src + diff, skin);
+                res = mix(src, src + diff, skinR);
             }
-            res = mix(res, lo, A.z * 0.22 * skin);
+            res = mix(res, lo, A.z * 0.22 * skinR);
 
             // redness / blotch reduction inside skin
             float red = max(0.0, res.r - 0.5 * (res.g + res.b));
@@ -273,7 +301,6 @@ enum MetalShaders {
             // wrinkles
             float3 wr = uWrinkle.sample(SMP, uv).rgb;
             float wAmt = clamp(wr.r * Cp.y + wr.g * Cp.z + wr.b * Cp.w, 0.0, 1.0);
-            float3 wide = uBlurWide.sample(SMP, uv).rgb;
             float crease = smoothstep(0.0, 0.02, dot(wide - res, LUMA));
             res = mix(res, wide, crease * wAmt * 0.85);
             res += crease * wAmt * 0.015;

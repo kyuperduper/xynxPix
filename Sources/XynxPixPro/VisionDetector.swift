@@ -113,14 +113,29 @@ struct VisionDetector: PortraitDetecting {
             }
         }
 
-        // Full-face oval (Vision has no forehead contour): synthesize from the
-        // bounding box, extended slightly for forehead + chin.
-        let ovalCx = Double(bb.midX)
-        let ovalCy = 1.0 - Double(bb.midY)
-        let ovalRx = Double(bb.size.width) * 0.52
-        let ovalRy = Double(bb.size.height) * 0.60
-        ellipse(Warp.LM.FACE_OVAL, cx: ovalCx, cy: ovalCy, rx: ovalRx, ry: ovalRy)
-        ellipse(Warp.LM.TEMPLE, cx: ovalCx, cy: ovalCy, rx: ovalRx * 0.96, ry: ovalRy * 0.9)
+        // Full-face oval. Vision's faceContour runs ear → chin → ear but has no
+        // forehead, so the lower half follows the real jawline and only the
+        // forehead is a half-ellipse closing the loop. (A bbox ellipse overshot
+        // the chin and cheeks, so skin retouch spilled onto hands under the chin
+        // and onto the background beside the face.)
+        if let loop = Self.faceLoop(contour: contour, bb: bb) {
+            for (k, i) in Warp.LM.FACE_OVAL.enumerated() {
+                set(i, Self.sampleByLength(loop, Double(k) / Double(Warp.LM.FACE_OVAL.count)))
+            }
+            let mx = loop.reduce(0.0) { $0 + $1.x } / Double(loop.count)
+            let my = loop.reduce(0.0) { $0 + $1.y } / Double(loop.count)
+            for (k, i) in Warp.LM.TEMPLE.enumerated() {
+                let p = Self.sampleByLength(loop, Double(k) / Double(Warp.LM.TEMPLE.count))
+                set(i, LMPoint(mx + (p.x - mx) * 0.94, my + (p.y - my) * 0.90))
+            }
+        } else {
+            let ovalCx = Double(bb.midX)
+            let ovalCy = 1.0 - Double(bb.midY)
+            let ovalRx = Double(bb.size.width) * 0.50
+            let ovalRy = Double(bb.size.height) * 0.56
+            ellipse(Warp.LM.FACE_OVAL, cx: ovalCx, cy: ovalCy, rx: ovalRx, ry: ovalRy)
+            ellipse(Warp.LM.TEMPLE, cx: ovalCx, cy: ovalCy, rx: ovalRx * 0.96, ry: ovalRy * 0.9)
+        }
 
         // Split a closed Vision loop into its upper and lower arcs between the
         // leftmost and rightmost points, each ordered left → right (y down, so
@@ -204,6 +219,56 @@ struct VisionDetector: PortraitDetecting {
         if let tip = noseCrest.max(by: { $0.y < $1.y }) { set(1, tip); set(4, tip) }
 
         return Detection.makeFace(raw)
+    }
+
+    /// Closed face outline (image-normalized, y down) in MediaPipe FACE_OVAL
+    /// order: starts at the forehead top and runs toward image-right, down the
+    /// right jaw, across the chin and back up the left side.
+    private static func faceLoop(contour: [LMPoint], bb: CGRect) -> [LMPoint]? {
+        guard contour.count >= 5 else { return nil }
+        // Jaw path from image-right end to image-left end.
+        var jaw = contour
+        if let f = jaw.first, let l = jaw.last, f.x < l.x { jaw.reverse() }
+        guard let r = jaw.first, let l = jaw.last else { return nil }
+        // Forehead half-ellipse from the left end, over the top, to the right end.
+        let mx = (l.x + r.x) / 2, my = (l.y + r.y) / 2
+        let rx = (r.x - l.x) / 2
+        let top = (1.0 - Double(bb.maxY)) - Double(bb.size.height) * 0.12
+        let ry = max(0.01, my - top)
+        let n = 24
+        var upper: [LMPoint] = []
+        for k in 0...n {   // angle π (left) → 3π/2 (top) → 2π (right), y down
+            let a = Double.pi + Double.pi * Double(k) / Double(n)
+            upper.append(LMPoint(mx + rx * cos(a), my + ry * sin(a)))
+        }
+        // Start at the top point: second half of the upper arc, jaw, first half.
+        let half = n / 2
+        var loop = Array(upper[half...])          // top → right end
+        loop += jaw.dropFirst()                   // right end → chin → left end
+        loop += upper[1..<half]                   // left end → just before top
+        return loop
+    }
+
+    /// Point at fraction t (0..1) of a closed polyline's arc length.
+    private static func sampleByLength(_ loop: [LMPoint], _ t: Double) -> LMPoint {
+        let n = loop.count
+        var seg = [Double](repeating: 0, count: n)
+        var total = 0.0
+        for i in 0..<n {
+            let a = loop[i], b = loop[(i + 1) % n]
+            seg[i] = ((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)).squareRoot()
+            total += seg[i]
+        }
+        var target = (t - t.rounded(.down)) * total
+        for i in 0..<n {
+            if target <= seg[i] || i == n - 1 {
+                let a = loop[i], b = loop[(i + 1) % n]
+                let f = seg[i] > 0 ? min(1, target / seg[i]) : 0
+                return LMPoint(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f)
+            }
+            target -= seg[i]
+        }
+        return loop[0]
     }
 
     // MARK: - Segmentation pixel buffer → SegmentationMask
