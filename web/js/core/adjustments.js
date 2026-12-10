@@ -6,7 +6,9 @@
  * needs (`needs`: face / pose / matte) so the UI can disable it safely when a
  * photo has no face, no pose or no background matte.
  */
-import { LIP_COLORS, BLUSH_TONES, STUDIO_DIRECTIONS } from './palette.js';
+import {
+  LIP_COLORS, BLUSH_TONES, STUDIO_DIRECTIONS, BLEND_MODE_LABELS, STUDIO_BLEND_LABELS,
+} from './palette.js';
 
 export const SCHEMA_VERSION = 2;
 export const SERIAL_PREFIX = 'PXF1:';
@@ -48,10 +50,14 @@ export const SLIDER_GROUPS = [
     sliders: [
       { key: 'skinSmooth', label: '피부 매끈함', min: 0, max: 100, def: 0, needs: 'face' },
       { key: 'skinTexture', label: '질감 유지', min: 0, max: 100, def: 55, needs: 'face' },
+      { key: 'foggySmooth', label: '보송 질감 (Foggy)', min: 0, max: 100, def: 0, needs: 'face' },
       { key: 'skinTone', label: '피부 톤 균일화', min: 0, max: 100, def: 0, needs: 'face' },
+      { key: 'skinDB', label: '음영 균일화 (DB)', min: 0, max: 100, def: 0, needs: 'face' },
+      { key: 'greaseRemove', label: '유분기 억제', min: 0, max: 100, def: 0, needs: 'face' },
       { key: 'redness', label: '홍조 완화', min: 0, max: 100, def: 0, needs: 'face' },
       { key: 'darkCircles', label: '다크서클 완화', min: 0, max: 100, def: 0, needs: 'face' },
       { key: 'blemishRemove', label: '잡티·스팟 제거', min: 0, max: 100, def: 0, needs: 'face' },
+      { key: 'pyramidBlemish', label: '피라미드 잡티 복원', min: 0, max: 100, def: 0, needs: 'face' },
     ],
   },
   {
@@ -68,44 +74,53 @@ export const SLIDER_GROUPS = [
   {
     id: 'detail',
     tab: 'face',
-    title: '눈·입',
-    hint: '눈동자와 치아는 자동 마스크로 인식됩니다',
+    title: '눈·입·치아',
+    hint: '공막, 홍채, 치아를 자동 마스크로 분리해 정밀 보정합니다',
     sliders: [
       { key: 'eyeBrighten', label: '눈동자 밝기', min: 0, max: 100, def: 0, needs: 'face' },
       { key: 'eyeClarity', label: '눈 선명도', min: 0, max: 100, def: 0, needs: 'face' },
+      { key: 'eyeWhiten', label: '공막 미백', min: 0, max: 100, def: 0, needs: 'face' },
+      { key: 'irisEnhance', label: '홍채 강조', min: 0, max: 100, def: 0, needs: 'face' },
       { key: 'teethWhite', label: '치아 미백', min: 0, max: 100, def: 0, needs: 'face' },
+      { key: 'teethRefine', label: '치간 틈 보정', min: 0, max: 100, def: 0, needs: 'face' },
     ],
   },
   {
     id: 'makeup',
     tab: 'face',
-    title: '메이크업',
-    hint: '랜드마크 마스크로 입술·볼·눈꺼풀에만 색을 올리고 질감은 남깁니다',
+    title: '메이크업 · 입체 윤곽',
+    hint: 'LayerBlend 5모드로 입술, 볼, 눈꺼풀, 3D 입체 음영을 자연스럽게 합성합니다',
     sliders: [
+      choice('makeupBlendMode', '블렌드 모드', BLEND_MODE_LABELS),
       choice('lipColor', '립 컬러', LIP_COLORS.map((c) => c.name)),
       { key: 'lipMakeup', label: '립 메이크업', min: 0, max: 100, def: 0, needs: 'face' },
       { key: 'blush', label: '블러셔', min: 0, max: 100, def: 0, needs: 'face' },
       choice('blushTone', '블러셔 톤', BLUSH_TONES.map((c) => c.name)),
       { key: 'eyeMakeup', label: '아이 섀도우', min: 0, max: 100, def: 0, needs: 'face' },
       { key: 'lashLine', label: '속눈썹 라인', min: 0, max: 100, def: 0, needs: 'face' },
+      { key: 'faceStereo', label: '3D 입체 윤곽', min: 0, max: 100, def: 0, needs: 'face' },
     ],
   },
   {
     id: 'hair',
     tab: 'face',
-    title: '헤어 · 안경',
-    hint: '얼굴 외곽으로 흩어진 잔머리와 안경 렌즈의 반사만 골라 완화합니다',
+    title: '헤어 · 안경 · 목',
+    hint: '잔머리, 모발 윤기, 가르마, 안경 반사, 수평 목주름을 보정합니다',
     sliders: [
       { key: 'strayHair', label: '잔머리 정리', min: 0, max: 100, def: 0, needs: 'face' },
+      { key: 'hairGloss', label: '모발 윤기', min: 0, max: 100, def: 0, needs: 'face' },
+      { key: 'hairSeam', label: '가르마 보정', min: 0, max: 100, def: 0, needs: 'face' },
       { key: 'glassesGlare', label: '안경 반사 제거', min: 0, max: 100, def: 0, needs: 'face' },
+      { key: 'neckRefine', label: '목주름 정밀', min: 0, max: 100, def: 0, needs: 'face' },
     ],
   },
   {
     id: 'bg',
     tab: 'bg',
-    title: '배경 분리',
-    hint: '인물/배경 세그멘테이션 매트로 배경만 흐리게 · 톤 정리합니다',
+    title: '배경 분리 · 보케',
+    hint: '인물 매트 바깥에 16탭 디스크 보케와 배경 톤 정리를 적용합니다',
     sliders: [
+      { key: 'lensBlur', label: '렌즈 보케 (디스크)', min: 0, max: 100, def: 0, needs: 'matte' },
       { key: 'bgBlur', label: '배경 흐림 (보케)', min: 0, max: 100, def: 0, needs: 'matte' },
       { key: 'bgDim', label: '배경 어둡게', min: 0, max: 100, def: 0, needs: 'matte' },
       { key: 'bgClean', label: '배경 톤 정리', min: 0, max: 100, def: 0, needs: 'matte' },
@@ -114,11 +129,13 @@ export const SLIDER_GROUPS = [
   {
     id: 'studiolight',
     tab: 'bg',
-    title: '스튜디오 조명',
-    hint: '인물 마스크 안에 부드러운 키 라이트와 가장자리 림 라이트를 더합니다',
+    title: '스튜디오 조명 · 글로우',
+    hint: '인물 매트 안에 키·림 라이트와 하이라이트 글로우를 합성합니다',
     sliders: [
       { key: 'studioLight', label: '조명 강도', min: 0, max: 100, def: 0, needs: 'matte' },
       choice('studioDir', '조명 방향', STUDIO_DIRECTIONS, 'matte'),
+      choice('studioBlendMode', '조명 블렌드', STUDIO_BLEND_LABELS, 'matte'),
+      { key: 'glow', label: '하이라이트 글로우', min: 0, max: 100, def: 0, needs: 'matte' },
     ],
   },
   {
@@ -136,9 +153,10 @@ export const SLIDER_GROUPS = [
   {
     id: 'clothes',
     tab: 'body',
-    title: '의상',
-    hint: '의상 영역의 주름 그림자만 완화하고 원단 결은 남깁니다',
+    title: '바디 피부 · 의상',
+    hint: '손과 바디 피부톤을 균일화하고 의상 주름 그림자만 완화합니다',
     sliders: [
+      { key: 'bodySkinSmooth', label: '손·바디 피부', min: 0, max: 100, def: 0, needs: 'matte' },
       { key: 'clothesSmooth', label: '옷 주름 펴기', min: 0, max: 100, def: 0, needs: 'matte' },
     ],
   },

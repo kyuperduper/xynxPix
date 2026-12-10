@@ -302,14 +302,18 @@ export function buildMaskShapes(lm) {
   const innerW = Math.max(0.01, dist(lm[78] || { x: 0, y: 0 }, lm[308] || { x: 0, y: 0 }));
   const mouthOpen = innerH / innerW > 0.14;
 
-  const neck = neckPolygon(lm, { cx: (lm[234]?.x + lm[454]?.x) / 2, mouthY: avg(lm, LM.MOUTH_CORNERS).y, chinY: (lm[LM.CHIN] || { y: 0.75 }).y, h: Math.max(0.05, dist(lm[10] || { y: 0.25 }, lm[LM.CHIN] || { y: 0.75 })) });
+  const cxMid = ((lm[234]?.x ?? 0.35) + (lm[454]?.x ?? 0.65)) / 2;
+  const mouthY = avg(lm, LM.MOUTH_CORNERS).y;
+  const chinY = (lm[LM.CHIN] || { y: 0.75 }).y;
+  const faceH = Math.max(0.05, dist(lm[10] || { x: 0.5, y: 0.25 }, lm[LM.CHIN] || { x: 0.5, y: 0.75 }));
+  const neck = neckPolygon(lm, { cx: cxMid, mouthY, chinY, h: faceH });
   const wrinkle = buildWrinkleShapes(lm, {
-    cx: (lm[234]?.x + lm[454]?.x) / 2 || 0.5,
+    cx: cxMid || 0.5,
     w: faceW,
-    h: Math.max(0.05, dist(lm[10] || { y: 0.25 }, lm[LM.CHIN] || { y: 0.75 })),
+    h: faceH,
     eyeW,
-    mouthY: avg(lm, LM.MOUTH_CORNERS).y,
-    chinY: (lm[LM.CHIN] || { y: 0.75 }).y,
+    mouthY,
+    chinY,
   });
 
   const shapes = {
@@ -348,6 +352,91 @@ export function buildMaskShapes(lm) {
   shapes.strayRing = detail.strayRing;
   shapes.glasses = detail.glasses;
   shapes.glassesBridge = detail.glassesBridge;
+
+  // --- Iris ellipses (refined 468..477 when present, fallback to eye centers) ---
+  const irisEllipse = (indices, fallback) => {
+    const c = lm[indices[0]];
+    if (c) {
+      let rSum = 0, cnt = 0;
+      for (let k = 1; k < indices.length; k++) {
+        const p = lm[indices[k]];
+        if (p) { rSum += dist(c, p); cnt += 1; }
+      }
+      const rad = cnt > 0 ? Math.max(eyeW * 0.16, rSum / cnt) : eyeW * 0.26;
+      return ellipseRegion(c.x, c.y, rad, rad);
+    }
+    return ellipseRegion(fallback.x, fallback.y, eyeW * 0.25, eyeW * 0.25);
+  };
+  shapes.iris = [
+    irisEllipse(LM.LEFT_IRIS, eyeLC),
+    irisEllipse(LM.RIGHT_IRIS, eyeRC),
+  ];
+
+  // --- Crown hair parting strip (above forehead landmark 10) ---
+  const topLm = lm[10];
+  shapes.hairSeam = topLm
+    ? polylineBand(
+      [
+        { x: topLm.x, y: Math.max(0.005, topLm.y - faceH * 0.03) },
+        { x: topLm.x, y: Math.max(0.005, topLm.y - faceH * 0.145) },
+        { x: topLm.x, y: Math.max(0.005, topLm.y - faceH * 0.26) },
+      ],
+      faceW * 0.045,
+    )
+    : [];
+
+  // --- T-zone (forehead + nose bridge) for Grease specular weighting ---
+  shapes.tZone = [];
+  if (lm[10] && lm[168] && lm[4]) {
+    const fh = lm[10], gl = lm[168], tip = lm[4];
+    shapes.tZone.push(polylineBand([gl, mixPoint(gl, tip, 0.5), tip], faceW * 0.075));
+    shapes.tZone.push(polylineBand(
+      [
+        { x: cxMid - faceW * 0.26, y: fh.y + faceH * 0.10 },
+        { x: cxMid, y: fh.y + faceH * 0.08 },
+        { x: cxMid + faceW * 0.26, y: fh.y + faceH * 0.10 },
+      ],
+      faceH * 0.075,
+    ));
+  }
+
+  // --- FaceStereo 3D guides: center highlights + lateral contour shadows ---
+  shapes.stereoHighlight = [];
+  shapes.stereoShadow = [];
+  if (lm[168] && lm[4] && lm[10] && lm[LM.CHIN]) {
+    const gl = lm[168], tip = lm[4], fh = lm[10], ch = lm[LM.CHIN];
+    shapes.stereoHighlight.push(polylineBand([gl, mixPoint(gl, tip, 0.5), tip], faceW * 0.042));
+    const fhC = { x: cxMid, y: fh.y + faceH * 0.10 };
+    shapes.stereoHighlight.push(polylineBand(
+      [{ x: fhC.x - faceW * 0.11, y: fhC.y }, fhC, { x: fhC.x + faceW * 0.11, y: fhC.y }],
+      faceH * 0.055,
+    ));
+    shapes.stereoHighlight.push(polylineBand(
+      [{ x: ch.x - faceW * 0.06, y: ch.y - faceH * 0.05 }, { x: ch.x + faceW * 0.06, y: ch.y - faceH * 0.05 }],
+      faceH * 0.035,
+    ));
+
+    const noseOff = faceW * 0.068;
+    shapes.stereoShadow.push(polylineBand(
+      [{ x: gl.x - noseOff, y: gl.y + faceH * 0.02 }, { x: tip.x - noseOff, y: tip.y - faceH * 0.01 }],
+      faceW * 0.032,
+    ));
+    shapes.stereoShadow.push(polylineBand(
+      [{ x: gl.x + noseOff, y: gl.y + faceH * 0.02 }, { x: tip.x + noseOff, y: tip.y - faceH * 0.01 }],
+      faceW * 0.032,
+    ));
+    const cheekY = (eyeLC.y + mouthY) * 0.52;
+    const leftEdge = lm[234] || { x: cxMid - faceW * 0.5, y: cheekY };
+    const rightEdge = lm[454] || { x: cxMid + faceW * 0.5, y: cheekY };
+    shapes.stereoShadow.push(polylineBand(
+      [{ x: leftEdge.x + faceW * 0.04, y: cheekY - faceH * 0.03 }, { x: leftEdge.x + faceW * 0.16, y: cheekY + faceH * 0.08 }],
+      faceW * 0.055,
+    ));
+    shapes.stereoShadow.push(polylineBand(
+      [{ x: rightEdge.x - faceW * 0.04, y: cheekY - faceH * 0.03 }, { x: rightEdge.x - faceW * 0.16, y: cheekY + faceH * 0.08 }],
+      faceW * 0.055,
+    ));
+  }
   return shapes;
 }
 
@@ -357,6 +446,7 @@ export function buildMaskShapesForFaces(faces) {
     skin: [], holes: [], eyes: [], teeth: [], underEye: [], cheeks: [],
     neck: [], nasolabial: [], eyeWrinkles: [], neckWrinkles: [], chinShadow: [],
     lips: [], blush: [], eyelid: [], lash: [], strayRing: [], glasses: [], glassesBridge: [],
+    iris: [], hairSeam: [], tZone: [], stereoHighlight: [], stereoShadow: [],
   };
   for (const lm of faces || []) {
     if (!Array.isArray(lm) || lm.length < 400) continue;
@@ -379,6 +469,11 @@ export function buildMaskShapesForFaces(faces) {
     if (s.strayRing?.length) all.strayRing.push(s.strayRing);
     all.glasses.push(...(s.glasses || []));
     if (s.glassesBridge?.length) all.glassesBridge.push(s.glassesBridge);
+    all.iris.push(...(s.iris || []));
+    if (s.hairSeam?.length) all.hairSeam.push(s.hairSeam);
+    all.tZone.push(...(s.tZone || []));
+    all.stereoHighlight.push(...(s.stereoHighlight || []));
+    all.stereoShadow.push(...(s.stereoShadow || []));
   }
   return all;
 }

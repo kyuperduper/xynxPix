@@ -10,6 +10,8 @@
  * helper is used by the app and by export.
  */
 
+import { pyramidInpaintSpots } from './pyramid_inpaint.js';
+
 export const DEFAULT_SPOT_RADIUS = 0.014; // fraction of the image's long side
 export const MIN_SPOT_RADIUS = 0.004;
 export const MAX_SPOT_RADIUS = 0.08;
@@ -231,7 +233,18 @@ export function buildHealedCanvas(bitmap, spots) {
     const ch = y1 - y0;
     if (cw < 4 || ch < 4) continue;
     const img = ctx.getImageData(x0, y0, cw, ch);
-    healSpotInData(img.data, cw, ch, { x: cx - x0, y: cy - y0, r });
+    if (r >= 10 && cw >= 24 && ch >= 24) {
+      // Larger spots use Coarse-to-Fine Pyramid PatchMatch for seamless texture
+      const localSpot = {
+        x: (cx - x0) / cw,
+        y: (cy - y0) / ch,
+        r: r / Math.max(cw, ch),
+      };
+      const healed = pyramidInpaintSpots(img.data, cw, ch, [localSpot], 1.0);
+      img.data.set(healed);
+    } else {
+      healSpotInData(img.data, cw, ch, { x: cx - x0, y: cy - y0, r });
+    }
     ctx.putImageData(img, x0, y0);
   }
   return c;
