@@ -70,5 +70,5 @@ test('Windows packaging assets (.ico, .png, electron-builder config, CI workflow
   assert.ok(fs.statSync(pngPath).size > 10000);
   assert.ok(fs.readFileSync(ciPath, 'utf8').includes('windows-latest'));
   assert.equal(pkg.build.win.icon, 'electron/icon.ico');
-  assert.equal(pkg.scripts['dist:win'], 'electron-builder --win nsis portable --x64');
+  assert.ok(pkg.scripts['dist:win'].startsWith('electron-builder --win nsis portable --x64'));
 });

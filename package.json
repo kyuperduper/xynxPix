@@ -4,16 +4,17 @@
   "private": true,
   "type": "module",
   "description": "XynxPixGo — XynxPix web UI in an Electron shell with local model lookup",
+  "author": "XynxPix",
   "main": "electron/main.cjs",
   "scripts": {
     "start": "electron electron/main.cjs",
     "start:go": "electron electron/main.cjs",
     "start:web": "node server.js",
     "dev": "electron electron/main.cjs",
-    "dist:win": "electron-builder --win nsis portable --x64",
-    "dist:win:dir": "electron-builder --win dir --x64",
-    "dist:mac": "electron-builder --mac dmg",
-    "dist:linux": "electron-builder --linux AppImage",
+    "dist:win": "electron-builder --win nsis portable --x64 --publish never",
+    "dist:win:dir": "electron-builder --win dir --x64 --publish never",
+    "dist:mac": "electron-builder --mac dmg --publish never",
+    "dist:linux": "electron-builder --linux AppImage --publish never",
     "test": "node --test --test-concurrency=1 tests/unit",
     "test:unit": "node --test --test-concurrency=1 tests/unit",
     "test:e2e": "python3 tests/e2e_retouch.py"
@@ -31,6 +32,7 @@
   "build": {
     "appId": "app.xynxpix.go",
     "productName": "XynxPixGo",
+    "publish": null,
     "asar": true,
     "asarUnpack": [
       "node_modules/onnxruntime-node/**"
