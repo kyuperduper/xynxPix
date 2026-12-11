@@ -122,18 +122,20 @@ const SPOTLESS_UNIFORMS = [
 ];
 const RETOUCH_UNIFORMS = [
   'uPrev', 'uBlur', 'uBlurWide', 'uMedian', 'uMask', 'uUnder', 'uWrinkle', 'uFaceIdx',
-  'uTexel', 'uFaceA', 'uFaceB', 'uFaceC', 'uFaceD', 'uFaceH',
+  'uTexel', 'uFaceA', 'uFaceB', 'uFaceC', 'uFaceD', 'uFaceH', 'uFaceI',
 ];
 const BLEND_UNIFORMS = [
   'uPrev', 'uBlur', 'uBlurWide', 'uMask', 'uUnder', 'uWrinkle', 'uFaceIdx',
   'uMakeup', 'uDetail', 'uScene', 'uStereo',
   'uTexel', 'uClothesSmooth', 'uBodySkinSmooth', 'uHairGlossGlobal',
-  'uFaceB', 'uFaceE', 'uFaceF', 'uFaceG', 'uFaceH', 'uLipPalette', 'uBlushPalette',
+  'uFaceB', 'uFaceE', 'uFaceF', 'uFaceG', 'uFaceH', 'uFaceI', 'uLipPalette', 'uBlushPalette',
 ];
 const FINAL_UNIFORMS = [
   'uPrev', 'uBlur', 'uBlurWide', 'uMask', 'uSrc', 'uScene', 'uNoise',
   'uTexel', 'uSize', 'uSplit', 'uShowOrig', 'uSeed',
-  'uExposure', 'uContrast', 'uHighlights', 'uShadows', 'uTemp', 'uTint', 'uSat',
+  'uExposure', 'uContrast', 'uHighlights', 'uShadows',
+  'uWhites', 'uBlacks', 'uDehaze', 'uVibrance', 'uTextureAmt',
+  'uTemp', 'uTint', 'uSat',
   'uClarity', 'uVignette', 'uGrain',
   'uBgBlur', 'uBgDim', 'uBgClean', 'uStudioLight', 'uStudioDir',
   'uGlow', 'uLensBlur', 'uStudioBlendMode',
@@ -151,6 +153,7 @@ function emptyFaceUniforms() {
     f: new Float32Array(MAX_FACES * 4),
     g: new Float32Array(MAX_FACES * 4),
     h: new Float32Array(MAX_FACES * 4),
+    i: new Float32Array(MAX_FACES * 4),
   };
 }
 
@@ -203,6 +206,10 @@ export function buildFaceUniforms(faceParamsList = []) {
     out.h[i * 4 + 1] = n(p.hairSeam);
     out.h[i * 4 + 2] = n(p.neckRefine);
     out.h[i * 4 + 3] = idx(p.makeupBlendMode, 5);
+    out.i[i * 4 + 0] = Math.max(-1, Math.min(1, (Number(p.skinTemp) || 0) / 50));
+    out.i[i * 4 + 1] = n(p.skinGlow);
+    out.i[i * 4 + 2] = n(p.redEyeRemove);
+    out.i[i * 4 + 3] = 0;
   }
   return out;
 }
@@ -528,6 +535,7 @@ export class XynxPixRenderer {
       if (u.uFaceC) gl.uniform4fv(u.uFaceC, this.faceUniforms.c);
       if (u.uFaceD) gl.uniform4fv(u.uFaceD, this.faceUniforms.d);
       if (u.uFaceH) gl.uniform4fv(u.uFaceH, this.faceUniforms.h);
+      if (u.uFaceI) gl.uniform4fv(u.uFaceI, this.faceUniforms.i);
       this._drawQuad(p);
     }
 
@@ -558,6 +566,7 @@ export class XynxPixRenderer {
       if (u.uFaceF) gl.uniform4fv(u.uFaceF, this.faceUniforms.f);
       if (u.uFaceG) gl.uniform4fv(u.uFaceG, this.faceUniforms.g);
       if (u.uFaceH) gl.uniform4fv(u.uFaceH, this.faceUniforms.h);
+      if (u.uFaceI) gl.uniform4fv(u.uFaceI, this.faceUniforms.i);
       if (u.uLipPalette) gl.uniform3fv(u.uLipPalette, this.lipPalette);
       if (u.uBlushPalette) gl.uniform3fv(u.uBlushPalette, this.blushPalette);
       this._drawQuad(p);
@@ -645,6 +654,11 @@ export function buildUniforms(params = {}) {
     contrast: n(params.contrast),
     highlights: n(params.highlights),
     shadows: n(params.shadows),
+    whites: n(params.whites),
+    blacks: n(params.blacks),
+    dehaze: n(params.dehaze),
+    vibrance: n(params.vibrance),
+    textureAmt: n(params.texture),
     temp: n(params.temperature),
     tint: n(params.tint),
     sat: n(params.saturation),
