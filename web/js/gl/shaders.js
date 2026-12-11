@@ -200,15 +200,15 @@ void main(){
     }
   }
 
-  // 3b. Grease (specular shine suppression, T-zone weighted via uDetail.a)
+  // 3b. Grease (calibrated specular shine suppression, T-zone weighted via uDetail.a)
   float greaseAmt = clamp(Dp.w, 0.0, 1.0) * skin;
   if (greaseAmt > 0.001) {
-    float tzone = 0.75 + 0.35 * clamp(texture(uDetail, uv).a, 0.0, 1.0);
+    float tzone = 0.78 + 0.32 * clamp(texture(uDetail, uv).a, 0.0, 1.0);
     float lum = lumaOf(res);
     float maxC = max(res.r, max(res.g, res.b));
     float minC = min(res.r, min(res.g, res.b));
     float sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0.0;
-    float spec = smoothstep(0.64, 0.92, lum) * (1.0 - smoothstep(0.08, 0.34, sat));
+    float spec = smoothstep(0.56, 0.88, lum) * (1.0 - smoothstep(0.06, 0.38, sat));
     float pull = clamp(spec * greaseAmt * tzone * 0.85, 0.0, 0.92);
     vec3 diffuse = mix(wide, vec3(lumaOf(wide)), 0.12);
     res = applyLayerBlend(3, res, min(diffuse, res), pull);
@@ -246,6 +246,7 @@ uniform vec4 uFaceB[6];
 uniform vec4 uFaceC[6];
 uniform vec4 uFaceD[6];
 uniform vec4 uFaceH[6];
+uniform vec4 uFaceI[6];
 
 ${COMMON_HELPERS}
 
@@ -278,11 +279,11 @@ void main(){
   float code = texture(uFaceIdx, uv).r;
   float hasFace = step(0.001, code);
   int fi = int(clamp(code * 16.0 + 0.5, 1.0, 6.0)) - 1;
-  vec4 A = vec4(0.0), Bp = vec4(0.0), Cp = vec4(0.0), Dp = vec4(0.0), Hp = vec4(0.0);
+  vec4 A = vec4(0.0), Bp = vec4(0.0), Cp = vec4(0.0), Dp = vec4(0.0), Hp = vec4(0.0), Ip = vec4(0.0);
   for (int i = 0; i < 6; i++) {
-    if (i == fi) { A = uFaceA[i]; Bp = uFaceB[i]; Cp = uFaceC[i]; Dp = uFaceD[i]; Hp = uFaceH[i]; }
+    if (i == fi) { A = uFaceA[i]; Bp = uFaceB[i]; Cp = uFaceC[i]; Dp = uFaceD[i]; Hp = uFaceH[i]; Ip = uFaceI[i]; }
   }
-  A *= hasFace; Bp *= hasFace; Cp *= hasFace; Dp *= hasFace; Hp *= hasFace;
+  A *= hasFace; Bp *= hasFace; Cp *= hasFace; Dp *= hasFace; Hp *= hasFace; Ip *= hasFace;
 
   float flatW = 1.0 - smoothstep(0.035, 0.11, length(lo - wide));
   float skinR = skin * flatW;
@@ -313,7 +314,10 @@ void main(){
       float meanVar = (v.r + v.g + v.b) / 3.0;
       float wf = mix(1.0, 1.0 - meanVar / (meanVar + 0.1), 0.9);
       float w = wf * p * retDeg;
-      ref = mix(ref, newBase, w) + resHigh * clamp(A.y, 0.0, 1.0);
+      // Exact frequency separation: blend toward smooth low-freq + scaled high-freq pores
+      // so small skinSmooth never over-sharpens pores.
+      vec3 smoothTarget = newBase + resHigh * (clamp(A.y, 0.0, 1.0) * 0.72);
+      ref = mix(ref, smoothTarget, w);
     }
     vec3 diff = clamp(ref - src, HL_DIFF_MIN, HL_DIFF_MAX);
     res = mix(src, src + diff, skinR);
@@ -337,7 +341,21 @@ void main(){
     res = fOut;
   }
 
-  res = mix(res, lo, A.z * 0.22 * skinR);
+  res = mix(res, lo, A.z * 0.24 * skinR);
+  // Skin-only temperature & porcelain skin glow (Ip.x = skinTemp -1..1, Ip.y = skinGlow 0..1)
+  if (abs(Ip.x) > 0.001 && skin > 0.001) {
+    float sTemp = clamp(Ip.x, -1.0, 1.0) * skin;
+    res.r += sTemp * 0.085;
+    res.b -= sTemp * 0.085;
+    res.g += sTemp * 0.015;
+  }
+  if (Ip.y > 0.001 && skin > 0.001) {
+    float sg = clamp(Ip.y, 0.0, 1.0) * skin;
+    float sl = lumaOf(res);
+    float protect = 1.0 - smoothstep(0.75, 0.96, sl);
+    vec3 glowSkin = clamp(res * 1.12 + vec3(0.04, 0.036, 0.032), 0.0, 1.0);
+    res = applyLayerBlend(2, res, glowSkin, sg * 0.28 * protect);
+  }
 
   // Redness reduction
   float red = max(0.0, res.r - 0.5 * (res.g + res.b));
@@ -362,13 +380,16 @@ void main(){
     res += hCrease * neckAmt * 0.012;
   }
 
-  // 4d. Under-eye & under-chin shadows
+  // 4d. Under-eye (calibrated for bright studio & dim photos) & under-chin shadows
   vec4 und = texture(uUnder, uv);
   float lum0 = lumaOf(res);
   float ue = clamp(und.r, 0.0, 1.0) * Bp.x;
   if (ue > 0.001) {
-    res += (1.0 - smoothstep(0.0, 0.5, lum0)) * ue * 0.22;
-    res.b -= ue * 0.03;
+    float localDip = max(0.0, lumaOf(wide) - lum0);
+    float shadowGate = 1.0 - smoothstep(0.15, 0.85, lum0);
+    res = mix(res, max(res, wide), clamp(localDip * 6.0, 0.0, 0.75) * ue * 0.65);
+    res += (shadowGate * 0.14 + localDip * 0.45) * ue;
+    res.b -= ue * 0.022;
   }
   float chinMask = clamp(und.g, 0.0, 1.0) * Dp.x;
   if (chinMask > 0.001) {
@@ -408,6 +429,7 @@ uniform vec4 uFaceE[6];
 uniform vec4 uFaceF[6];
 uniform vec4 uFaceG[6];
 uniform vec4 uFaceH[6];
+uniform vec4 uFaceI[6];
 uniform vec3 uLipPalette[6];
 uniform vec3 uBlushPalette[4];
 
@@ -429,11 +451,11 @@ void main(){
   float code = texture(uFaceIdx, uv).r;
   float hasFace = step(0.001, code);
   int fi = int(clamp(code * 16.0 + 0.5, 1.0, 6.0)) - 1;
-  vec4 Bp = vec4(0.0), Ep = vec4(0.0), Fp = vec4(0.0), Gp = vec4(0.0), Hp = vec4(0.0);
+  vec4 Bp = vec4(0.0), Ep = vec4(0.0), Fp = vec4(0.0), Gp = vec4(0.0), Hp = vec4(0.0), Ip = vec4(0.0);
   for (int i = 0; i < 6; i++) {
-    if (i == fi) { Bp = uFaceB[i]; Ep = uFaceE[i]; Fp = uFaceF[i]; Gp = uFaceG[i]; Hp = uFaceH[i]; }
+    if (i == fi) { Bp = uFaceB[i]; Ep = uFaceE[i]; Fp = uFaceF[i]; Gp = uFaceG[i]; Hp = uFaceH[i]; Ip = uFaceI[i]; }
   }
-  Bp *= hasFace; Ep *= hasFace; Fp *= hasFace; Gp *= hasFace; Hp *= hasFace;
+  Bp *= hasFace; Ep *= hasFace; Fp *= hasFace; Gp *= hasFace; Hp *= hasFace; Ip *= hasFace;
 
   int mkMode = int(clamp(Hp.w + 0.5, 0.0, 5.0));
   int mulMode = (mkMode == 0) ? 1 : (mkMode - 1);
@@ -513,6 +535,15 @@ void main(){
     }
     float w = clamp(max(eyeMask * max(Bp.y, Bp.z) * 1.25, irisMask * irisAmt), 0.0, 1.0);
     res = mix(res, clamp(eyeC, 0.0, 1.0), w);
+  }
+
+  // 5d2. Red-eye flash removal (Ip.z, iris/pupil mask und.b)
+  float redEyeAmt = clamp(Ip.z, 0.0, 1.0) * irisMask;
+  if (redEyeAmt > 0.001) {
+    float redEx = max(0.0, res.r - 0.55 * (res.g + res.b));
+    float isRed = smoothstep(0.05, 0.22, redEx);
+    float neutralPupil = min(res.g, res.b) * 0.72;
+    res = mix(res, vec3(neutralPupil), isRed * redEyeAmt * 0.92);
   }
 
   // 5e. Teeth whitening & TeethRefine (inter-tooth gap softening)
@@ -605,6 +636,7 @@ uniform float uShowOrig;
 uniform float uSeed;
 
 uniform float uExposure, uContrast, uHighlights, uShadows;
+uniform float uWhites, uBlacks, uDehaze, uVibrance, uTextureAmt;
 uniform float uTemp, uTint, uSat, uClarity, uVignette, uGrain;
 uniform float uBgBlur, uBgDim, uBgClean, uStudioLight, uStudioDir;
 uniform float uGlow, uLensBlur, uStudioBlendMode;
@@ -656,20 +688,39 @@ void main(){
   float hairMask = clamp(sc.g, 0.0, 1.0);
   float personW = smoothstep(0.30, 0.62, max(personMask, hairMask * 0.92));
 
-  // 6a. White balance & global grade
+  // 6a. White balance & pro colour grade
   col.r += uTemp * 0.16;
   col.b -= uTemp * 0.16;
   col.g += uTint * 0.10;
   col.r -= uTint * 0.05;
   col.b -= uTint * 0.05;
   col *= exp2(uExposure);
+  if (abs(uDehaze) > 0.001) {
+    float darkC = min(col.r, min(col.g, col.b));
+    float haze = smoothstep(0.15, 0.95, darkC);
+    col = (col - haze * uDehaze * 0.14) * (1.0 + uDehaze * 0.22);
+  }
+  if (abs(uVibrance) > 0.001) {
+    float mxV = max(col.r, max(col.g, col.b));
+    float mnV = min(col.r, min(col.g, col.b));
+    float curSat = mxV > 1e-4 ? (mxV - mnV) / mxV : 0.0;
+    float lv = lumaOf(col);
+    float vibW = (1.0 - curSat) * (1.0 - 0.55 * skin);
+    col = mix(vec3(lv), col, clamp(1.0 + uVibrance * 0.85 * vibW, 0.0, 2.0));
+  }
   float lg = lumaOf(col);
   col = mix(vec3(lg), col, clamp(1.0 + uSat, 0.0, 2.0));
   col = (col - 0.42) * (1.0 + uContrast * 0.65) + 0.42;
   float lg2 = lumaOf(col);
   col += uHighlights * smoothstep(0.5, 1.0, lg2) * 0.28;
   col += uShadows * (1.0 - smoothstep(0.0, 0.5, lg2)) * 0.22;
+  col += uWhites * smoothstep(0.72, 1.0, lg2) * 0.24;
+  col += uBlacks * (1.0 - smoothstep(0.0, 0.28, lg2)) * 0.20;
   col += (col - lo) * uClarity * 0.9 * (1.0 - 0.55 * skin);
+  if (abs(uTextureAmt) > 0.001) {
+    vec3 fineHi = col - mix(lo, col, 0.5);
+    col += fineHi * uTextureAmt * 1.15 * (1.0 - 0.35 * skin);
+  }
   col = clamp(col, 0.0, 1.0);
 
   // 6b. Background: 16-tap Vogel disc-kernel LensBlur bokeh + dim + clean
