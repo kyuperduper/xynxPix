@@ -33,6 +33,9 @@ import {
   buildHealedCanvas, normalizeSpot, DEFAULT_SPOT_RADIUS, MIN_SPOT_RADIUS, MAX_SPOT_RADIUS,
 } from './core/heal.js';
 import { buildAutoPyramidCanvas } from './core/pyramid_inpaint.js';
+import { AILabWorkspace } from './ui/ailab_ui.js';
+import { autoEyeLevelAngle, applyCropToCanvas, defaultCrop } from './core/crop_transform.js';
+import { matchColorLook } from './core/ailab_compositor.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -61,6 +64,7 @@ const state = {
 };
 
 let renderer = null;
+let aiLab = null;
 let controls = [];
 let rafHandle = 0;
 let seq = 0;
@@ -1294,6 +1298,55 @@ function bindEvents() {
   holder.addEventListener('pointerleave', (e) => { if (!dragging) endPointer(e); });
   holder.addEventListener('contextmenu', (e) => e.preventDefault());
 
+  // AI Lab, AI Auto, AI Auto Eye-Level, AI Color Match
+  $('btnAILab')?.addEventListener('click', () => {
+    aiLab?.open(activePhoto());
+  });
+  $('btnAIAuto')?.addEventListener('click', () => {
+    applyPreset('auto');
+  });
+  $('btnAutoLevel')?.addEventListener('click', () => {
+    const photo = activePhoto();
+    if (!photo || !photo.faces?.length) { toast('얼굴이 검출된 사진에서 눈 수평을 맞출 수 있습니다.'); return; }
+    const deg = autoEyeLevelAngle(photo.faces, photo.sourceCanvas.width, photo.sourceCanvas.height);
+    if (Math.abs(deg) < 0.2) { toast('이미 눈 수평이 맞습니다.'); return; }
+    const crop = { ...defaultCrop(), rotationDegrees: deg };
+    const leveled = applyCropToCanvas(photo.sourceCanvas, crop);
+    photo.sourceCanvas = leveled;
+    photo.width = leveled.width;
+    photo.height = leveled.height;
+    photo.thumb = makeThumb(leveled);
+    photo.stats = analyzeImage(leveled);
+    photo.healCanvas = null;
+    renderer.setSource(leveled);
+    queueDetection(photo);
+    scheduleRender();
+    toast(`AI 눈 수평 자동 회전 적용 (${deg > 0 ? '+' : ''}${deg}°)`);
+  });
+  $('btnColorMatch')?.addEventListener('click', () => {
+    if (!activePhoto()) { toast('먼저 사진을 열어 주세요.'); return; }
+    $('colorRefInput')?.click();
+  });
+  $('colorRefInput')?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    const photo = activePhoto();
+    if (!file || !photo) return;
+    const refCanvas = await loadImageBitmap(file);
+    const sample96 = (cnv) => {
+      const c = document.createElement('canvas');
+      c.width = 96; c.height = 96;
+      c.getContext('2d').drawImage(cnv, 0, 0, 96, 96);
+      return c.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, 96, 96).data;
+    };
+    const matched = matchColorLook(sample96(photo.sourceCanvas), sample96(refCanvas), 0.85);
+    photo.params = normalizeParams({ ...photo.params, ...matched });
+    commitDoc(photo);
+    syncControls();
+    scheduleRender();
+    toast(`AI 컬러 매칭 적용 · ${file.name}`);
+  });
+
   // drag & drop
   const overlay = $('dropOverlay');
   let dragDepth = 0;
@@ -1370,6 +1423,24 @@ function boot() {
     new Controls({ tabsEl: $('panelTabs'), bodyEl: $('panelBody'), actions: deskActions }),
     new Controls({ tabsEl: $('sheetTabs'), bodyEl: $('sheetBody'), actions: deskActions, compact: true }),
   ];
+
+  aiLab = new AILabWorkspace({
+    onToast: toast,
+    onApply: (bakedCanvas, label) => {
+      const photo = activePhoto();
+      if (!photo || !bakedCanvas) return;
+      photo.sourceCanvas = bakedCanvas;
+      photo.width = bakedCanvas.width;
+      photo.height = bakedCanvas.height;
+      photo.thumb = makeThumb(bakedCanvas);
+      photo.stats = analyzeImage(bakedCanvas);
+      photo.healCanvas = null;
+      renderer.setSource(bakedCanvas);
+      queueDetection(photo);
+      scheduleRender();
+      toast(`AI Lab 배경 혼합 적용 완료 · ${label}`);
+    },
+  });
 
   bindEvents();
   updateEmpty();

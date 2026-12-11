@@ -10,7 +10,7 @@ import {
   FACE_KEYS, DEFAULT_PARAMS, pickFaceParams, mergeFaceParams, clampValue,
 } from './adjustments.js';
 
-export const MAX_FACES = 6;
+export const MAX_FACES = 32;
 
 /** How many parameter slots a photo needs (always at least one). */
 export function faceSlots(faceCount) {

@@ -40,6 +40,40 @@ vec3 applyLayerBlend(int mode, vec3 base, vec3 top, float alpha){
   else if (mode == 4) b = max(base, top);
   return clamp(mix(base, b, a), 0.0, 1.0);
 }
+
+int faceIndexFromCode(float code, out float hasFace){
+  hasFace = step(0.014, code);
+  return int(clamp(floor((code * 255.0 + 3.5) / 7.0), 1.0, 32.0)) - 1;
+}
+
+vec3 rgb2hsl(vec3 c){
+  float mx = max(c.r, max(c.g, c.b));
+  float mn = min(c.r, min(c.g, c.b));
+  float l = 0.5 * (mx + mn);
+  float d = mx - mn;
+  if (d < 1e-5) return vec3(0.0, 0.0, l);
+  float s = l > 0.5 ? d / max(1e-5, 2.0 - mx - mn) : d / max(1e-5, mx + mn);
+  float h = 0.0;
+  if (mx == c.r)      h = (c.g - c.b) / d + (c.g < c.b ? 6.0 : 0.0);
+  else if (mx == c.g) h = (c.b - c.r) / d + 2.0;
+  else                h = (c.r - c.g) / d + 4.0;
+  return vec3(fract(h / 6.0), clamp(s, 0.0, 1.0), clamp(l, 0.0, 1.0));
+}
+
+float hue2rgb(float p, float q, float t){
+  float tt = fract(t);
+  if (tt < 1.0/6.0) return p + (q - p) * 6.0 * tt;
+  if (tt < 0.5)     return q;
+  if (tt < 2.0/3.0) return p + (q - p) * (2.0/3.0 - tt) * 6.0;
+  return p;
+}
+
+vec3 hsl2rgb(vec3 hsl){
+  if (hsl.y < 1e-5) return vec3(hsl.z);
+  float q = hsl.z < 0.5 ? hsl.z * (1.0 + hsl.y) : hsl.z + hsl.y - hsl.z * hsl.y;
+  float p = 2.0 * hsl.z - q;
+  return vec3(hue2rgb(p, q, hsl.x + 1.0/3.0), hue2rgb(p, q, hsl.x), hue2rgb(p, q, hsl.x - 1.0/3.0));
+}
 `;
 
 export const FULLSCREEN_VERT = `#version 300 es
@@ -139,8 +173,8 @@ uniform sampler2D uDetail;
 
 uniform vec2 uTexel;
 uniform vec2 uSize;
-uniform vec4 uFaceC[6];
-uniform vec4 uFaceD[6];
+uniform vec4 uFaceC[32];
+uniform vec4 uFaceD[32];
 
 ${COMMON_HELPERS}
 
@@ -158,13 +192,10 @@ void main(){
   float skin = clamp(texture(uMask, uv).r, 0.0, 1.0);
 
   float code = texture(uFaceIdx, uv).r;
-  float hasFace = step(0.001, code);
-  int fi = int(clamp(code * 16.0 + 0.5, 1.0, 6.0)) - 1;
-  vec4 Cp = vec4(0.0), Dp = vec4(0.0);
-  for (int i = 0; i < 6; i++) {
-    if (i == fi) { Cp = uFaceC[i]; Dp = uFaceD[i]; }
-  }
-  Cp *= hasFace; Dp *= hasFace;
+  float hasFace = 0.0;
+  int fi = faceIndexFromCode(code, hasFace);
+  vec4 Cp = uFaceC[fi] * hasFace;
+  vec4 Dp = uFaceD[fi] * hasFace;
 
   float flatW = 1.0 - smoothstep(0.035, 0.11, length(lo - wide));
   float skinR = skin * flatW;
@@ -241,12 +272,12 @@ uniform sampler2D uWrinkle;
 uniform sampler2D uFaceIdx;
 
 uniform vec2 uTexel;
-uniform vec4 uFaceA[6];
-uniform vec4 uFaceB[6];
-uniform vec4 uFaceC[6];
-uniform vec4 uFaceD[6];
-uniform vec4 uFaceH[6];
-uniform vec4 uFaceI[6];
+uniform vec4 uFaceA[32];
+uniform vec4 uFaceB[32];
+uniform vec4 uFaceC[32];
+uniform vec4 uFaceD[32];
+uniform vec4 uFaceH[32];
+uniform vec4 uFaceI[32];
 
 ${COMMON_HELPERS}
 
@@ -277,13 +308,14 @@ void main(){
   float skin = clamp(texture(uMask, uv).r, 0.0, 1.0);
 
   float code = texture(uFaceIdx, uv).r;
-  float hasFace = step(0.001, code);
-  int fi = int(clamp(code * 16.0 + 0.5, 1.0, 6.0)) - 1;
-  vec4 A = vec4(0.0), Bp = vec4(0.0), Cp = vec4(0.0), Dp = vec4(0.0), Hp = vec4(0.0), Ip = vec4(0.0);
-  for (int i = 0; i < 6; i++) {
-    if (i == fi) { A = uFaceA[i]; Bp = uFaceB[i]; Cp = uFaceC[i]; Dp = uFaceD[i]; Hp = uFaceH[i]; Ip = uFaceI[i]; }
-  }
-  A *= hasFace; Bp *= hasFace; Cp *= hasFace; Dp *= hasFace; Hp *= hasFace; Ip *= hasFace;
+  float hasFace = 0.0;
+  int fi = faceIndexFromCode(code, hasFace);
+  vec4 A  = uFaceA[fi] * hasFace;
+  vec4 Bp = uFaceB[fi] * hasFace;
+  vec4 Cp = uFaceC[fi] * hasFace;
+  vec4 Dp = uFaceD[fi] * hasFace;
+  vec4 Hp = uFaceH[fi] * hasFace;
+  vec4 Ip = uFaceI[fi] * hasFace;
 
   float flatW = 1.0 - smoothstep(0.035, 0.11, length(lo - wide));
   float skinR = skin * flatW;
@@ -424,12 +456,12 @@ uniform float uClothesSmooth;
 uniform float uBodySkinSmooth;
 uniform float uHairGlossGlobal;
 
-uniform vec4 uFaceB[6];
-uniform vec4 uFaceE[6];
-uniform vec4 uFaceF[6];
-uniform vec4 uFaceG[6];
-uniform vec4 uFaceH[6];
-uniform vec4 uFaceI[6];
+uniform vec4 uFaceB[32];
+uniform vec4 uFaceE[32];
+uniform vec4 uFaceF[32];
+uniform vec4 uFaceG[32];
+uniform vec4 uFaceH[32];
+uniform vec4 uFaceI[32];
 uniform vec3 uLipPalette[6];
 uniform vec3 uBlushPalette[4];
 
@@ -449,13 +481,14 @@ void main(){
   vec4 st = texture(uStereo, uv);
 
   float code = texture(uFaceIdx, uv).r;
-  float hasFace = step(0.001, code);
-  int fi = int(clamp(code * 16.0 + 0.5, 1.0, 6.0)) - 1;
-  vec4 Bp = vec4(0.0), Ep = vec4(0.0), Fp = vec4(0.0), Gp = vec4(0.0), Hp = vec4(0.0), Ip = vec4(0.0);
-  for (int i = 0; i < 6; i++) {
-    if (i == fi) { Bp = uFaceB[i]; Ep = uFaceE[i]; Fp = uFaceF[i]; Gp = uFaceG[i]; Hp = uFaceH[i]; Ip = uFaceI[i]; }
-  }
-  Bp *= hasFace; Ep *= hasFace; Fp *= hasFace; Gp *= hasFace; Hp *= hasFace; Ip *= hasFace;
+  float hasFace = 0.0;
+  int fi = faceIndexFromCode(code, hasFace);
+  vec4 Bp = uFaceB[fi] * hasFace;
+  vec4 Ep = uFaceE[fi] * hasFace;
+  vec4 Fp = uFaceF[fi] * hasFace;
+  vec4 Gp = uFaceG[fi] * hasFace;
+  vec4 Hp = uFaceH[fi] * hasFace;
+  vec4 Ip = uFaceI[fi] * hasFace;
 
   int mkMode = int(clamp(Hp.w + 0.5, 0.0, 5.0));
   int mulMode = (mkMode == 0) ? 1 : (mkMode - 1);
@@ -640,6 +673,9 @@ uniform float uWhites, uBlacks, uDehaze, uVibrance, uTextureAmt;
 uniform float uTemp, uTint, uSat, uClarity, uVignette, uGrain;
 uniform float uBgBlur, uBgDim, uBgClean, uStudioLight, uStudioDir;
 uniform float uGlow, uLensBlur, uStudioBlendMode;
+uniform vec3 uHslBand[8];
+uniform float uBgReplaceMode, uBgEdgeFeather;
+uniform vec3 uBgColor1, uBgColor2;
 
 ${COMMON_HELPERS}
 
@@ -723,7 +759,46 @@ void main(){
   }
   col = clamp(col, 0.0, 1.0);
 
-  // 6b. Background: 16-tap Vogel disc-kernel LensBlur bokeh + dim + clean
+  // 6a2. 8-Band HSL Color Mixer (Red, Orange, Yellow, Green, Aqua, Blue, Purple, Magenta)
+  float hslEnergy = 0.0;
+  for (int k = 0; k < 8; k++) {
+    hslEnergy += abs(uHslBand[k].x) + abs(uHslBand[k].y) + abs(uHslBand[k].z);
+  }
+  if (hslEnergy > 0.001) {
+    vec3 hsl = rgb2hsl(col);
+    float satGate = smoothstep(0.03, 0.14, hsl.y);
+    if (satGate > 0.001) {
+      float centers[8] = float[8](0.0, 0.0833, 0.1667, 0.3333, 0.5000, 0.6667, 0.7778, 0.8889);
+      float widths[8]  = float[8](0.095, 0.085, 0.11, 0.14, 0.14, 0.12, 0.11, 0.11);
+      float dH = 0.0, dS = 0.0, dL = 0.0;
+      for (int k = 0; k < 8; k++) {
+        float dist = abs(hsl.x - centers[k]);
+        dist = min(dist, 1.0 - dist);
+        float w = max(0.0, 1.0 - dist / widths[k]);
+        w = w * w * (3.0 - 2.0 * w);
+        dH += uHslBand[k].x * w;
+        dS += uHslBand[k].y * w;
+        dL += uHslBand[k].z * w;
+      }
+      hsl.x = fract(hsl.x + dH * 0.085 * satGate);
+      hsl.y = clamp(hsl.y * (1.0 + dS * 0.90 * satGate), 0.0, 1.0);
+      hsl.z = clamp(hsl.z + dL * 0.25 * satGate * (1.0 - abs(2.0 * hsl.z - 1.0)), 0.0, 1.0);
+      col = hsl2rgb(hsl);
+    }
+  }
+
+  // 6b. Background: Solid/Gradient Replacement OR 16-tap Vogel disc-kernel LensBlur bokeh + dim + clean
+  int bgMode = int(clamp(uBgReplaceMode + 0.5, 0.0, 2.0));
+  if (bgMode > 0 && personW < 0.995) {
+    vec3 newBg = uBgColor1;
+    if (bgMode == 2) {
+      float rad = clamp(length((uv - vec2(0.5, 0.38)) * vec2(1.15, 1.0)) * 1.25, 0.0, 1.0);
+      newBg = mix(uBgColor1, uBgColor2, smoothstep(0.0, 1.0, rad));
+    }
+    float edgeBand = personW * (1.0 - personW) * 4.0;
+    vec3 fgClean = mix(col, mix(col, newBg, 0.12), edgeBand * (0.3 + 0.5 * clamp(uBgEdgeFeather, 0.0, 1.0)));
+    col = mix(newBg, fgClean, personW);
+  } else {
   float bokehAmt = max(clamp(uBgBlur, 0.0, 1.0), clamp(uLensBlur, 0.0, 1.0));
   if (bokehAmt + uBgDim + uBgClean > 0.001) {
     vec3 bg = col;
@@ -753,6 +828,7 @@ void main(){
     vec3 neutral = vec3(lumaOf(bg)) * 0.95 + 0.015;
     bg = mix(bg, neutral, clamp(uBgClean, 0.0, 1.0) * 0.75);
     col = mix(bg, col, personW);
+  }
   }
 
   // 6c. Studio key & rim light (highlight-protected Screen/Normal/Lighten)
