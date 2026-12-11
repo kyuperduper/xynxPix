@@ -8,7 +8,7 @@ const WASM_DIR = new URL('../../vendor/mediapipe/wasm', import.meta.url).href;
 const MODEL_URL = new URL('../../vendor/models/face_landmarker.task', import.meta.url).href;
 
 export class FaceDetector {
-  constructor({ maxFaces = 6, maxSide = 1100 } = {}) {
+  constructor({ maxFaces = 32, maxSide = 1280 } = {}) {
     this.maxFaces = maxFaces;
     this.maxSide = maxSide;
     this.landmarker = null;
@@ -80,6 +80,27 @@ export class FaceDetector {
    * @returns {Promise<{faces: Array<Array<{x:number,y:number,z:number}>>, ms:number}>}
    */
   async detect(source) {
+    // Prefer native C++ ONNX Runtime (DirectML / CUDA / CPU) when running inside hybrid desktop
+    if (typeof window !== 'undefined' && typeof window.xynxPixNative?.detectFaces === 'function') {
+      try {
+        const t0 = performance.now();
+        const input = this._prepare(source);
+        const ctx = input.getContext('2d', { willReadFrequently: true });
+        const imgData = ctx.getImageData(0, 0, input.width, input.height);
+        const res = await window.xynxPixNative.detectFaces({
+          rgba: new Uint8Array(imgData.data.buffer),
+          width: input.width,
+          height: input.height,
+          maxFaces: this.maxFaces,
+        });
+        if (res && res.ok && Array.isArray(res.faces)) {
+          this.lastDetectMs = Math.round(performance.now() - t0);
+          return { faces: res.faces, ms: this.lastDetectMs, delegate: res.provider || 'ONNX-Native' };
+        }
+      } catch {
+        // Fall back to MediaPipe WASM/WebGL transparently
+      }
+    }
     if (this.status === 'idle') await this.init();
     if (this.status !== 'ready' || !this.landmarker) return { faces: [], ms: 0, error: this.error };
     const t0 = performance.now();

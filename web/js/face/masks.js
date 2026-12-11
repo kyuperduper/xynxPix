@@ -17,7 +17,7 @@ import {
 import { skinScore, rgbToHsv } from '../core/retouch.js';
 
 export const MASK_SIZE = 512;
-export const FACE_INDEX_STEPS = 16;
+export const FACE_INDEX_STEPS = 7;
 
 function canvas(size) {
   const c = document.createElement('canvas');
@@ -299,12 +299,14 @@ export function renderMaskCanvas(faces, size = MASK_SIZE, sourceCanvas = null, p
     applyFaceParsingRefinement(out, parsings, size);
   }
 
-  // per-person index
+  // per-person index (32 faces max, step=7: codes 7, 14, ..., 224; no antialias blur)
   const indexCanvas = canvas(size);
   const ictx = indexCanvas.getContext('2d', { willReadFrequently: true });
+  ictx.imageSmoothingEnabled = false;
   ictx.fillStyle = '#000';
   ictx.fillRect(0, 0, size, size);
   const fillFaceValue = (i, draw) => {
+    if (i >= 32) return;
     const value = Math.min(255, (i + 1) * FACE_INDEX_STEPS);
     ictx.fillStyle = `rgb(${value},${value},${value})`;
     draw();

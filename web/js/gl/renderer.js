@@ -69,12 +69,12 @@ function makeZeroTexture(gl) {
   return t;
 }
 
-function makeTarget(gl, w, h) {
+function makeTarget(gl, w, h, filter = gl.LINEAR) {
   const tex = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, tex);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   gl.bindTexture(gl.TEXTURE_2D, null);
@@ -139,9 +139,10 @@ const FINAL_UNIFORMS = [
   'uClarity', 'uVignette', 'uGrain',
   'uBgBlur', 'uBgDim', 'uBgClean', 'uStudioLight', 'uStudioDir',
   'uGlow', 'uLensBlur', 'uStudioBlendMode',
+  'uHslBand', 'uBgReplaceMode', 'uBgEdgeFeather', 'uBgColor1', 'uBgColor2',
 ];
 
-export const MAX_FACES = 6;
+export const MAX_FACES = 32;
 
 function emptyFaceUniforms() {
   return {
@@ -239,7 +240,7 @@ export class XynxPixRenderer {
     this.makeupTex = makeTexture(gl);
     this.detailTex = makeTexture(gl);
     this.sceneTex = makeTexture(gl);
-    this.faceIdxTex = makeTexture(gl);
+    this.faceIdxTex = makeTexture(gl, gl.NEAREST);
     this.stereoTex = makeTexture(gl);
     this.noiseTex = makeNoiseTexture(gl);
 
@@ -357,7 +358,8 @@ export class XynxPixRenderer {
     }
     this.warpedMasks = [];
     for (let i = 0; i < 8; i++) {
-      this.warpedMasks.push(makeTarget(gl, this._maskSize, this._maskSize));
+      // Mask index 3 is faceIdxTex — must stay NEAREST so 32-face discrete codes never blur
+      this.warpedMasks.push(makeTarget(gl, this._maskSize, this._maskSize, i === 3 ? gl.NEAREST : gl.LINEAR));
     }
   }
 
@@ -592,9 +594,13 @@ export class XynxPixRenderer {
       gl.uniform1f(u.uShowOrig, showOriginal ? 1 : 0);
       gl.uniform1f(u.uSeed, seed);
       for (const [key, value] of Object.entries(uniforms)) {
+        if (typeof value !== 'number') continue;
         const loc = u[`u${key[0].toUpperCase()}${key.slice(1)}`];
         if (loc) gl.uniform1f(loc, value);
       }
+      if (u.uHslBand && uniforms.hslBand) gl.uniform3fv(u.uHslBand, uniforms.hslBand);
+      if (u.uBgColor1 && uniforms.bgColor1) gl.uniform3fv(u.uBgColor1, uniforms.bgColor1);
+      if (u.uBgColor2 && uniforms.bgColor2) gl.uniform3fv(u.uBgColor2, uniforms.bgColor2);
       this._drawQuad(p);
     }
 
@@ -676,5 +682,22 @@ export function buildUniforms(params = {}) {
     bodySkinSmooth: Math.max(0, n(params.bodySkinSmooth)),
     hairGlossGlobal: Math.max(0, n(params.hairGlossGlobal)),
     studioBlendMode: Math.max(0, Math.min(2, Math.round(Number(params.studioBlendMode) || 0))),
+    bgReplaceMode: Math.max(0, Math.min(2, Math.round(Number(params.bgReplaceMode) || 0))),
+    bgEdgeFeather: Math.max(0, Math.min(1, (Number(params.bgEdgeFeather ?? 50)) / 100)),
+    bgColor1: new Float32Array([
+      Number(params.bgColorR ?? 0.96), Number(params.bgColorG ?? 0.96), Number(params.bgColorB ?? 0.97),
+    ]),
+    bgColor2: new Float32Array([
+      Number(params.bgColor2R ?? 0.84), Number(params.bgColor2G ?? 0.86), Number(params.bgColor2B ?? 0.90),
+    ]),
+    hslBand: (() => {
+      const arr = new Float32Array(24);
+      for (let b = 0; b < 8; b++) {
+        arr[b * 3 + 0] = n(params[`hsl_${b}_h`]);
+        arr[b * 3 + 1] = n(params[`hsl_${b}_s`]);
+        arr[b * 3 + 2] = n(params[`hsl_${b}_l`]);
+      }
+      return arr;
+    })(),
   };
 }

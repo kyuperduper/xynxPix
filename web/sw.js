@@ -1,5 +1,5 @@
 /* XynxPix service worker — offline app shell + locally bundled AI models */
-const VERSION = 'xynxpix-v5';
+const VERSION = 'xynxpix-v6';
 const SHELL_CACHE = `${VERSION}-shell`;
 const RUNTIME_CACHE = `${VERSION}-runtime`;
 const VENDOR_CACHE = `${VERSION}-vendor`;
@@ -19,6 +19,8 @@ const SHELL = [
   './js/core/face_state.js',
   './js/core/heal.js',
   './js/core/pyramid_inpaint.js',
+  './js/core/crop_transform.js',
+  './js/core/ailab_compositor.js',
   './js/core/history.js',
   './js/core/mask_shapes.js',
   './js/core/presets.js',
@@ -30,6 +32,7 @@ const SHELL = [
   './js/face/segmenter.js',
   './js/face/masks.js',
   './js/ui/controls.js',
+  './js/ui/ailab_ui.js',
   './icons/icon-192.png',
   './icons/icon-512.png',
   './icons/icon-maskable-512.png',
