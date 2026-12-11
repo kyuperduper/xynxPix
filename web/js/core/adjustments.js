@@ -213,6 +213,20 @@ export const SLIDER_GROUPS = [
       { key: 'grain', label: '필름 그레인', min: 0, max: 100, def: 0 },
     ],
   },
+  {
+    id: 'hsl',
+    tab: 'grade',
+    title: 'HSL 컬러 믹서 (8밴드)',
+    hint: '8개 색상 대역의 색조, 채도, 휘도를 개별 미세 조정합니다',
+    kind: 'hsl',
+    sliders: [
+      '레드', '오렌지', '옐로우', '그린', '아쿠아', '블루', '퍼플', '마젠타',
+    ].flatMap((band, i) => [
+      { key: `hsl_${i}_h`, label: `${band} 색조`, min: -100, max: 100, def: 0, hslBand: i, hslAxis: 'h' },
+      { key: `hsl_${i}_s`, label: `${band} 채도`, min: -100, max: 100, def: 0, hslBand: i, hslAxis: 's' },
+      { key: `hsl_${i}_l`, label: `${band} 휘도`, min: -100, max: 100, def: 0, hslBand: i, hslAxis: 'l' },
+    ]),
+  },
 ];
 
 export const ALL_SLIDERS = SLIDER_GROUPS.flatMap((g) => g.sliders.map((s) => ({ ...s, group: g.id, tab: g.tab })));

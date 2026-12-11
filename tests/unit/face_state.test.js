@@ -17,10 +17,11 @@ const twoFaces = () => {
   return [left, right];
 };
 
-test('face slot count is clamped to 1..6', () => {
+test('face slot count is clamped to 1..32', () => {
+  assert.equal(MAX_FACES, 32);
   assert.equal(faceSlots(0), 1);
   assert.equal(faceSlots(1), 1);
-  assert.equal(faceSlots(3), 3);
+  assert.equal(faceSlots(20), 20);
   assert.equal(faceSlots(99), MAX_FACES);
   assert.equal(faceSlots(undefined), 1);
 });

@@ -43,6 +43,8 @@ export class Controls {
     this.warpEnabled = false;
     this.caps = { face: false, pose: false, matte: false };
     this.collapsed = new Set();
+    this.selectedHslBand = 0;
+    this.presetCategory = '전체';
     this._tabButtons = new Map();
     this._rows = new Map();
     this._buildTabs();
@@ -82,7 +84,18 @@ export class Controls {
         return;
       }
       const preset = e.target.closest('[data-preset]');
-      if (preset) this.actions.onPreset?.(preset.dataset.preset);
+      if (preset) { this.actions.onPreset?.(preset.dataset.preset); return; }
+      const hslBtn = e.target.closest('[data-hsl-band]');
+      if (hslBtn) {
+        this.selectedHslBand = Number(hslBtn.dataset.hslBand);
+        if (this.photo) this.render(this.photo, this.caps);
+        return;
+      }
+      const pcat = e.target.closest('[data-preset-cat]');
+      if (pcat) {
+        this.presetCategory = pcat.dataset.presetCat;
+        if (this.photo) this.render(this.photo, this.caps);
+      }
     });
     this.bodyEl.addEventListener('input', (e) => {
       const spotSize = e.target.closest('input[data-spot-size]');
@@ -229,11 +242,31 @@ export class Controls {
       body.appendChild(hint);
     }
     const disabledNeeds = new Set(['face', 'pose', 'matte'].filter((k) => !caps[k]));
-    for (const slider of group.sliders) {
-      const row = slider.kind === 'choice'
-        ? this._makeChoice(slider, photo, disabledNeeds.has(slider.needs))
-        : this._makeSlider(slider, photo, disabledNeeds.has(slider.needs));
-      body.appendChild(row);
+    if (group.kind === 'hsl') {
+      const colors = ['#e74c3c', '#e67e22', '#f1c40f', '#2ecc71', '#1abc9c', '#3498db', '#9b59b6', '#e84393'];
+      const names = ['레드', '오렌지', '옐로우', '그린', '아쿠아', '블루', '퍼플', '마젠타'];
+      const dots = document.createElement('div');
+      dots.className = 'hsl-dots';
+      colors.forEach((hex, idx) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'hsl-dot' + (idx === this.selectedHslBand ? ' active' : '');
+        b.dataset.hslBand = String(idx);
+        b.style.background = hex;
+        b.title = names[idx];
+        dots.appendChild(b);
+      });
+      body.appendChild(dots);
+      for (const slider of group.sliders.filter((s) => s.hslBand === this.selectedHslBand)) {
+        body.appendChild(this._makeSlider(slider, photo, false));
+      }
+    } else {
+      for (const slider of group.sliders) {
+        const row = slider.kind === 'choice'
+          ? this._makeChoice(slider, photo, disabledNeeds.has(slider.needs))
+          : this._makeSlider(slider, photo, disabledNeeds.has(slider.needs));
+        body.appendChild(row);
+      }
     }
     section.appendChild(body);
     return section;
@@ -459,8 +492,25 @@ export class Controls {
 
   _renderPresets(photo, hasFace) {
     const wrap = document.createElement('div');
-    wrap.style.padding = '14px 16px 18px';
-    const list = presetsFor(hasFace);
+    wrap.style.padding = '12px 14px 18px';
+    const rawList = presetsFor(hasFace);
+    if (hasFace) {
+      const cats = ['전체', '스튜디오', '웨딩', '증명·프로필', '뷰티·화보', '패션·룩북', '야외·필름'];
+      const catRow = document.createElement('div');
+      catRow.className = 'preset-cats';
+      for (const c of cats) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'preset-cat' + (this.presetCategory === c ? ' active' : '');
+        b.dataset.presetCat = c;
+        b.textContent = c;
+        catRow.appendChild(b);
+      }
+      wrap.appendChild(catRow);
+    }
+    const list = (hasFace && this.presetCategory !== '전체')
+      ? rawList.filter((p) => p.category === this.presetCategory || p.auto)
+      : rawList;
     const grid = document.createElement('div');
     grid.className = 'preset-grid';
     for (const preset of list) {

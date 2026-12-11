@@ -1,17 +1,17 @@
-/* XynxPix — dark professional studio UI */
+/* XynxPix — Pro Dark Studio UI */
 :root {
-  --bg: #0b0d12;
-  --bg-soft: #0e1118;
-  --panel: #10131a;
-  --elev: #151924;
-  --elev-2: #1b2130;
-  --line: #222836;
-  --line-soft: #1a202b;
-  --text: #e9eef8;
-  --text-dim: #b9c2d4;
-  --muted: #7f8899;
-  --accent: #5ad1a5;
-  --accent-2: #6ea8fe;
+  --bg: #000000;
+  --bg-soft: #0c0d10;
+  --panel: #16171c;
+  --elev: #1e2027;
+  --elev-2: #272a34;
+  --line: rgba(255, 255, 255, 0.085);
+  --line-soft: rgba(255, 255, 255, 0.05);
+  --text: #f0f2f7;
+  --text-dim: #c3c8d4;
+  --muted: #8a90a0;
+  --accent: #f5d429;
+  --accent-2: #57a6fa;
   --warn: #f2b45c;
   --danger: #ff7a7a;
   --radius: 12px;
@@ -820,3 +820,151 @@ input[type="range"]:disabled { opacity: .4; cursor: not-allowed; }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
 }
+
+
+/* ---------------- Pro Dark Studio AI Lab, HSL & Preset Categories ---------------- */
+.btn-ailab {
+  background: linear-gradient(90deg, #212c46, #322449);
+  border: 1px solid rgba(110, 168, 254, 0.55);
+  color: #fff;
+  font-weight: 700;
+}
+.btn-ailab:hover { filter: brightness(1.14); }
+
+.hsl-dots { display: flex; gap: 8px; margin: 4px 0 12px; }
+.hsl-dot {
+  width: 20px; height: 20px; border-radius: 50%; border: 1.5px solid rgba(255,255,255,0.22);
+  cursor: pointer; padding: 0;
+}
+.hsl-dot.active { border-color: #fff; transform: scale(1.14); box-shadow: 0 0 0 2px rgba(255,255,255,0.25); }
+
+.preset-cats { display: flex; gap: 5px; overflow-x: auto; padding-bottom: 10px; scrollbar-width: none; }
+.preset-cats::-webkit-scrollbar { display: none; }
+.preset-cat {
+  flex: 0 0 auto; font-size: 11px; padding: 4px 9px; border-radius: 7px;
+  border: 1px solid var(--line); background: var(--elev); color: var(--muted); cursor: pointer;
+}
+.preset-cat.active { background: #fff; color: #000; font-weight: 700; border-color: #fff; }
+
+.ailab-overlay {
+  position: fixed; inset: 0; z-index: 90; background: #000;
+  display: grid; grid-template-rows: 44px minmax(0, 1fr);
+}
+.ailab-overlay[hidden] { display: none; }
+.ailab-header {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 0 14px; background: #141519; border-bottom: 1px solid var(--line);
+}
+.ailab-header-spacer { width: 64px; }
+.ailab-header strong { font-size: 14.5px; color: #fff; }
+.ailab-body {
+  display: grid; grid-template-columns: minmax(0, 1fr) 316px 44px; min-height: 0;
+}
+.ailab-stage {
+  display: flex; flex-direction: column; align-items: center; justify-content: space-between;
+  padding: 16px; min-height: 0; gap: 10px; background: #000;
+}
+.ailab-canvas-wrap {
+  position: relative; flex: 1 1 auto; width: 100%; min-height: 0;
+  display: flex; align-items: center; justify-content: center; touch-action: none;
+}
+.ailab-canvas {
+  max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 4px;
+  user-select: none; pointer-events: none;
+}
+.ailab-box {
+  position: absolute; border: 1.5px solid #57a6fa; pointer-events: none;
+}
+.ailab-h {
+  position: absolute; width: 11px; height: 11px; border-radius: 50%;
+  background: #fff; border: 1.5px solid #57a6fa; pointer-events: auto; cursor: nwse-resize;
+}
+.ailab-h.tl { left: -6px; top: -6px; }
+.ailab-h.tr { right: -6px; top: -6px; cursor: nesw-resize; }
+.ailab-h.bl { left: -6px; bottom: -6px; cursor: nesw-resize; }
+.ailab-h.br { right: -6px; bottom: -6px; }
+.ailab-brush-bar, .ailab-floatbar {
+  display: flex; align-items: center; gap: 8px; padding: 7px 12px;
+  background: #181a20; border: 1px solid var(--line); border-radius: 10px;
+}
+.ailab-select {
+  background: #22252e; color: #fff; border: 1px solid var(--line);
+  border-radius: 6px; padding: 5px 10px; font-size: 12px;
+}
+.ailab-brush-size { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted); }
+.ailab-panel {
+  display: flex; flex-direction: column; min-height: 0;
+  background: #16171c; border-left: 1px solid var(--line);
+}
+.ailab-panel-inner {
+  flex: 1 1 auto; overflow-y: auto; padding: 12px; min-height: 0;
+}
+.ailab-panel-head {
+  display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px;
+}
+.ailab-seg {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 4px;
+  padding: 3px; background: #101116; border-radius: 7px; margin-bottom: 10px;
+}
+.ailab-seg button {
+  border: none; background: transparent; color: var(--muted);
+  padding: 6px; border-radius: 5px; font-size: 12px; cursor: pointer;
+}
+.ailab-seg button.active { background: #262933; color: #fff; font-weight: 600; }
+.ailab-cats {
+  display: flex; gap: 5px; overflow-x: auto; padding-bottom: 10px; scrollbar-width: none;
+}
+.ailab-cats button {
+  flex: 0 0 auto; font-size: 11px; padding: 4px 8px; border-radius: 6px;
+  border: 1px solid var(--line); background: #22252e; color: var(--muted); cursor: pointer;
+}
+.ailab-cats button.active { background: #fff; color: #000; font-weight: 700; }
+.ailab-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.ailab-scene-card {
+  position: relative; height: 114px; border-radius: 8px; overflow: hidden;
+  border: 1.5px solid var(--line); padding: 0; background: #20232b; cursor: pointer;
+}
+.ailab-scene-card.active { border-color: #f5d429; box-shadow: 0 0 0 1px #f5d429; }
+.ailab-scene-card img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.ailab-scene-card span {
+  position: absolute; left: 0; right: 0; bottom: 0; padding: 16px 7px 6px;
+  font-size: 11px; font-weight: 600; color: #fff; text-align: left;
+  background: linear-gradient(180deg, transparent, rgba(0,0,0,0.84));
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.ailab-save-preset {
+  width: 100%; display: flex; flex-direction: column; align-items: center; gap: 3px;
+  padding: 12px; margin-bottom: 12px; border-radius: 8px;
+  background: #22252e; border: 1px solid var(--line); color: #fff; cursor: pointer;
+}
+.ailab-save-preset:disabled { opacity: 0.45; cursor: not-allowed; }
+.ailab-save-preset span { font-size: 11px; color: var(--muted); }
+.ailab-empty-note { grid-column: 1 / -1; text-align: center; font-size: 12px; color: var(--muted); padding: 28px 10px; }
+.ailab-sliders {
+  padding: 10px 12px; border-top: 1px solid var(--line); background: #121318;
+  display: flex; flex-direction: column; gap: 6px;
+}
+.ailab-sl-head { display: flex; justify-content: space-between; font-size: 11.5px; font-weight: 600; }
+.link-btn { background: none; border: none; color: var(--muted); font-size: 11px; cursor: pointer; }
+.ailab-sliders label {
+  display: grid; grid-template-columns: 80px 1fr 26px; align-items: center; gap: 6px; font-size: 11px; color: var(--muted);
+}
+.ailab-sliders b { text-align: right; color: #fff; font-weight: 500; }
+.ailab-actions {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 10px; padding: 12px;
+  background: #121318; border-top: 1px solid var(--line);
+}
+.ailab-btn-exit { justify-content: center; border-radius: 999px; }
+.ailab-btn-apply {
+  justify-content: center; border-radius: 999px; color: #000; font-weight: 700;
+  background: linear-gradient(90deg, #f5d429, #69c2ff);
+}
+.ailab-rail {
+  display: flex; flex-direction: column; align-items: center; gap: 10px; padding-top: 12px;
+  background: #101116; border-left: 1px solid var(--line);
+}
+.ailab-rail-btn {
+  width: 32px; height: 32px; border-radius: 7px; border: none;
+  background: transparent; color: var(--muted); font-size: 16px; cursor: pointer;
+}
+.ailab-rail-btn.active { background: #262933; color: #fff; }
