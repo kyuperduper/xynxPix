@@ -4,6 +4,7 @@
 const { app, BrowserWindow, ipcMain, dialog, protocol } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
+const { NativeOnnxFaceEngine } = require('./native_onnx.cjs');
 
 // The page-origin fetch() API does not support arbitrary custom
 // schemes; without supportFetchAPI, MediaPipe's WASM loader fails
@@ -109,6 +110,7 @@ function registerIpc() {
   function resolveOpenModelsDir() {
     const candidates = [
       modelsDir(),
+      process.resourcesPath ? path.join(process.resourcesPath, 'models') : null,
       path.join(__dirname, '..', 'Resources', 'models'),
     ].filter(Boolean);
     for (const dir of candidates) {
@@ -116,6 +118,18 @@ function registerIpc() {
     }
     return null;
   }
+
+  const nativeOnnx = new NativeOnnxFaceEngine(resolveOpenModelsDir);
+
+  ipcMain.handle('onnx:status', async () => nativeOnnx.status());
+
+  ipcMain.handle('onnx:detect-faces', async (_event, payload) => {
+    try {
+      return await nativeOnnx.detectFaces(payload);
+    } catch (err) {
+      return { ok: false, reason: String(err && err.message || err) };
+    }
+  });
 
   ipcMain.handle('model:list-open', async () => {
     const dir = resolveOpenModelsDir();
@@ -146,10 +160,16 @@ function registerIpc() {
 }
 
 function createWindow() {
+  const iconFile = process.platform === 'win32' ? 'icon.ico' : 'icon.png';
+  const iconPath = path.join(__dirname, iconFile);
   const win = new BrowserWindow({
     width: 1440,
     height: 900,
+    minWidth: 1080,
+    minHeight: 700,
     title: 'XynxPixGo',
+    backgroundColor: '#0f1014',
+    icon: fs.existsSync(iconPath) ? iconPath : undefined,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,

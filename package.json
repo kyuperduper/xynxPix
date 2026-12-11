@@ -10,12 +10,19 @@
     "start:go": "electron electron/main.cjs",
     "start:web": "node server.js",
     "dev": "electron electron/main.cjs",
+    "dist:win": "electron-builder --win nsis portable --x64",
+    "dist:win:dir": "electron-builder --win dir --x64",
+    "dist:mac": "electron-builder --mac dmg",
+    "dist:linux": "electron-builder --linux AppImage",
     "test": "node --test --test-concurrency=1 tests/unit/*.test.js",
     "test:unit": "node --test --test-concurrency=1 tests/unit/*.test.js",
     "test:e2e": "python3 tests/e2e_retouch.py"
   },
   "engines": {
     "node": ">=20"
+  },
+  "optionalDependencies": {
+    "onnxruntime-node": "^1.20.1"
   },
   "devDependencies": {
     "electron": "^33.2.0",
@@ -24,6 +31,10 @@
   "build": {
     "appId": "app.xynxpix.go",
     "productName": "XynxPixGo",
+    "asar": true,
+    "asarUnpack": [
+      "node_modules/onnxruntime-node/**"
+    ],
     "files": [
       "electron/**",
       "web/**",
@@ -32,10 +43,46 @@
     "directories": {
       "output": "dist-electron"
     },
+    "win": {
+      "icon": "electron/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "artifactName": "XynxPixGo-Setup-${version}-${arch}.exe"
+    },
+    "portable": {
+      "artifactName": "XynxPixGo-Portable-${version}-${arch}.exe"
+    },
     "mac": {
       "category": "public.app-category.graphics-design",
+      "icon": "electron/icon.png",
       "target": [
-        "dir"
+        "dmg"
+      ]
+    },
+    "linux": {
+      "category": "Graphics",
+      "icon": "electron/icon.png",
+      "target": [
+        "AppImage"
       ]
     }
   }

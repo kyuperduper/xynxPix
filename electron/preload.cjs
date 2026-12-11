@@ -9,4 +9,6 @@ contextBridge.exposeInMainWorld('xynxPixNative', {
   pickModelsDir: () => ipcRenderer.invoke('dialog:pick-models-dir'),
   listOpenModels: () => ipcRenderer.invoke('model:list-open'),
   readOpenModel: (fileName) => ipcRenderer.invoke('model:read-open', fileName),
+  onnxStatus: () => ipcRenderer.invoke('onnx:status'),
+  detectFaces: (payload) => ipcRenderer.invoke('onnx:detect-faces', payload),
 });

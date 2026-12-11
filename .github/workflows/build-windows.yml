@@ -1,0 +1,41 @@
+name: Build Windows Installer (XynxPixGo)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - hybrid
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Windows x64 (NSIS + Portable)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout hybrid branch
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies (including optional onnxruntime-node DirectML)
+        run: npm install
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build Windows NSIS Setup & Portable .exe
+        run: npm run dist:win
+
+      - name: Upload Windows .exe artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: XynxPixGo-Windows-x64
+          path: |
+            dist-electron/XynxPixGo-Setup-*.exe
+            dist-electron/XynxPixGo-Portable-*.exe
+          if-no-files-found: error

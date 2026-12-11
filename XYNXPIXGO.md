@@ -1,34 +1,43 @@
-# XynxPixGo (hybrid 브랜치)
+# XynxPixGo (hybrid 브랜치 — Windows & 크로스플랫폼 데스크톱)
 
-웹 UI(`web/`)를 Electron 셸로 감싼 데스크톱 형태다.
-브라우저 PWA와 같은 화면·로직을 공유하고, 로컬 모델 조회만
-네이티브 브리지로 위임한다.
+웹 스튜디오 엔진(`web/`)을 Electron 데스크톱 셸로 감싸고, Windows DirectML, CUDA, CoreML 네이티브 C++ ONNX Runtime 32인 얼굴 감지 브릿지와 `.exe` 설치 패키지(NSIS 및 Portable)를 제공하는 배포 브랜치입니다.
 
-## 실행
+## 실행 및 빌드
 
 ```bash
-npm install        # electron 개발 의존성 포함
-npm start          # Electron 셸 실행
-npm run start:web  # 순수 웹 서버로도 실행 가능
+npm install          # Electron 및 optionalDependencies(onnxruntime-node DirectML) 설치
+npm start            # XynxPixGo 데스크톱 앱 실행
+npm run start:web    # 순수 웹 서버로 실행
+npm test             # 전체 단위 테스트 실행
 ```
 
-## 네이티브 브리지
+### Windows `.exe` 설치 파일 빌드
 
-`window.xynxPixNative` (preload가 노출):
+Windows PC 또는 GitHub Actions(`.github/workflows/build-windows.yml`)에서 아래 명령을 실행하면 `dist-electron/` 아래에 NSIS 설치 파일과 포터블 `.exe`가 함께 생성됩니다.
 
-- `lookupModel(hashId)` — 로컬 모델 디렉터리의
-  `manifest.tsv`에서 hashId 멤버 경로를 조회해 반환
-- `pickModelsDir()` — 모델 디렉터리 선택 다이얼로그
-- `listOpenModels()` — 선택된 모델 디렉터리 또는 `Resources/models/`에서
-  허용된 오픈소스 ONNX 모델(`face_parsing.onnx`, `portrait_matting.onnx` 등) 목록 조회
-- `readOpenModel(fileName)` — 허용 목록 내 오픈소스 ONNX 모델 바이트 로드
-- 모델 디렉터리는 환경변수 `XYNXPIX_MODELS_DIR`로도 지정 가능
+```bash
+npm run dist:win
+# 출력:
+#   dist-electron/XynxPixGo-Setup-1.2.0-x64.exe
+#   dist-electron/XynxPixGo-Portable-1.2.0-x64.exe
+```
 
-모델 바이너리는 저장소에 포함하지 않는다.
+GitHub 저장소에 `hybrid` 브랜치를 푸시하거나 Actions 탭에서 `Build Windows Installer (XynxPixGo)` 워크플로우를 수동 실행하면 Mac에서도 자동으로 Windows `.exe` 아티팩트를 받을 수 있습니다.
 
-## 상태
+## 네이티브 브리지 (`window.xynxPixNative`)
 
-- Electron 셸 + 커스텀 프로토콜(`xynxpix://`, `.onnx` MIME 포함) 서빙 구현 완료
-- web 브랜치 v5 다패스 WebGL2 파이프라인(`RetouchFoggy`, `LayerBlend` 5모드,
-  피라미드 PatchMatch 인페인터, `bodySkin` 및 Face Parsing 정제 훅, P3 스튜디오 기능) 동기화 완료
-- 모델 조회 및 오픈소스 ONNX 자산 브리지 IPC 구현 완료
+- `detectFaces({ rgba, width, height, maxFaces })` — C++ `onnxruntime-node` 네이티브 32인 얼굴 및 478점 랜드마크 감지. Windows에서는 **DirectML(`dml`)**, CUDA(`cuda`), CPU 순으로 가속하며, 모델이나 런타임이 없을 경우 내장 MediaPipe로 자동 폴백합니다.
+- `onnxStatus()` — 네이티브 ONNX 런타임 및 오픈 모델 준비 상태와 활성 실행 프로바이더 조회
+- `lookupModel(hashId)` — 로컬 모델 디렉터리의 `manifest.tsv` 멤버 경로 조회
+- `pickModelsDir()` — 로컬 모델 폴더 선택 다이얼로그
+- `listOpenModels()` / `readOpenModel(fileName)` — `XYNXPIX_MODELS_DIR`, 사용자 선택 폴더, `Resources/models/` 내 오픈소스 ONNX 모델(`face_detector.onnx`, `face_mesh.onnx`, `face_parsing.onnx`, `portrait_matting.onnx`, `selfie_multiclass.onnx`) 로드
+
+모델 바이너리는 저장소에 포함하지 않습니다.
+
+## 주요 기능 패리티 (`local` XynxPixPro 동등)
+
+- 최대 **32인 동시 인식** 및 인물별 개별 보정(WebGL2 `MAX_FACES = 32` 다패스 파이프라인 + 네이티브 DirectML ONNX 브릿지)
+- **Pro Dark Studio** 인터페이스, 24종 카테고리 스튜디오 프리셋, 8밴드 HSL 컬러 믹서, 배경 단색 및 그라데이션 교체
+- **CropTransform**(8종 화면 비율, 자동 눈 수평 보정, 포트레이트 자동 프레이밍) 및 **AI 컬러 룩 전송**
+- 풀스크린 **AI Lab(`AI 배경 혼합`)** 워크스페이스(20종 프로시저럴 씬, 사용자 배경 불러오기, 연결 요소 미세 노이즈 제거, 실시간 마스크 브러시 복원 및 지우개, 조명 및 가장자리 조화)
+- 프로 광학 조리개 멀티 해상도 Windows `.ico`(16~256px) 및 `.png` 앱 아이콘 적용
