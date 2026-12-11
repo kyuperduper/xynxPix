@@ -235,6 +235,7 @@ struct PhotoItem: Identifiable {
     let id = UUID()
     var url: URL?
     var fileName: String
+    var originalSourceImage: CGImage
     var sourceImage: CGImage
     var previewSource: CGImage
     var thumbnail: CGImage
@@ -318,10 +319,46 @@ final class AppModel: ObservableObject {
 
     // Presets
     @Published var presetTab: Int = 0             // 0 = 추천, 1 = 내 프리셋
+    @Published var presetCategory: PresetCategory = .all
     @Published var presetSearch: String = ""
     @Published var customPresets: [StudioPreset] = []
+    @Published var presetThumbnails: [String: CGImage] = [:]
+    @Published var defaultSamplePortrait: CGImage? = nil
     @Published var showSavePresetSheet = false
     @Published var newPresetName = ""
+
+    // AI Lab full-window dedicated workspace (`AI 배경 혼합` — cutout, transform, mask brush, scenes, presets)
+    @Published var aiLabModeOpen = false
+    @Published var aiLabRightTab: Int = 0           // 0 = AI 배경 혼합, 1 = 프리셋
+    @Published var aiLabBgSourceTab: Int = 0        // 0 = 추천, 1 = 커스텀
+    @Published var aiLabCategory: AILabCategory = .all
+    @Published var aiLabCutoutMode: AILabCutoutMode = .subjectOnly
+    @Published var aiLabSelectedSceneID: String? = nil
+    @Published var aiLabCustomScenes: [AILabScene] = []
+    @Published var aiLabScenePresets: [AILabScenePreset] = []
+    @Published var aiLabTransform: AILabSubjectTransform = AILabSubjectTransform()
+    @Published var aiLabHarmonize: Double = 45
+    @Published var aiLabEdgeFeather: Double = 35
+    @Published var aiLabShadow: Double = 28
+    @Published var aiLabMask: AILabEditableMask? = nil
+    @Published var aiLabMaskBrushOn = false
+    @Published var aiLabMaskErase = false
+    @Published var aiLabMaskBrushRadius: Double = 0.045
+    @Published var aiLabCropSubjectOn = false
+    @Published var aiLabCompositePreview: CGImage? = nil
+    @Published var aiLabIsGrid = false
+    @Published var aiLabZoomScale: Double = 1.0
+    @Published var aiLabZoomLabel: String = "맞춤"
+    @Published var aiLabRendering = false
+    @Published var aiLabSubjectBox: CGRect = CGRect(x: 0.12, y: 0.08, width: 0.76, height: 0.84)
+
+    // Right-rail local AI quick tool state
+    @Published var aiColorRefImage: CGImage? = nil
+    @Published var aiColorRefName: String = ""
+    @Published var aiColorStrength: Double = 85
+    @Published var aiBlemishLevel: Int = 1        // 0=약하게, 1=표준, 2=강하게
+    @Published var aiRelightStyle: Int = 0        // 0=정면 소프트박스, 1=좌측 렘브란트, 2=우측 키라이트, 3=하이키 글로우
+    @Published var aiIDCropOn: Bool = false
 
     // Export options sheet
     @Published var showExportSheet = false
@@ -335,7 +372,12 @@ final class AppModel: ObservableObject {
     private let onnxDetector: OnnxDetector?
     #endif
     private let queue = DispatchQueue(label: "pro.xynxpix.render", qos: .userInitiated)
+    private let thumbQueue = DispatchQueue(label: "pro.xynxpix.presetthumbs", qos: .utility)
     private var generation = 0
+    private var presetThumbGen = 0
+    private var aiLabGen = 0
+    private var defaultSampleCache: FaceROICache? = nil
+    private var defaultSampleStats: ImageToneStats = ImageToneStats()
     private let pipeline: Pipeline?
 
     init() {
@@ -344,9 +386,18 @@ final class AppModel: ObservableObject {
         onnxDetector = try? OnnxDetector()
         #endif
         customPresets = Presets.loadCustomPresets()
+        aiLabCustomScenes = AILabCompositor.loadCustomScenes()
+        aiLabScenePresets = AILabCompositor.loadScenePresets()
+        if let sample = Presets.loadBundledSample(named: "portrait_female.jpg") {
+            let scaled = Self.downscale(sample, maxDim: 240)
+            defaultSamplePortrait = scaled
+            defaultSampleStats = Presets.analyzeStats(scaled)
+        }
         if pipeline == nil {
             isReady = false
             status = "Metal 초기화 실패 — 이 기기에서 렌더할 수 없습니다"
+        } else {
+            refreshPresetThumbnails()
         }
     }
 
@@ -393,11 +444,13 @@ final class AppModel: ObservableObject {
                 activeHistogram = .empty
                 lastRenderMs = 0
                 status = "사진을 열거나 창에 드래그해 시작하세요"
+                refreshPresetThumbnails()
             } else {
                 let nextIdx = min(idx, photos.count - 1)
                 activePhotoID = photos[nextIdx].id
                 updateStatus(for: photos[nextIdx])
                 if photos[nextIdx].renderedPreview == nil { scheduleRender() }
+                refreshPresetThumbnails()
             }
         }
     }
@@ -409,6 +462,8 @@ final class AppModel: ObservableObject {
         if let p = activePhoto {
             updateStatus(for: p)
             if p.renderedPreview == nil { scheduleRender() }
+            refreshPresetThumbnails()
+            if aiLabModeOpen { initAILabForActivePhoto() }
         }
     }
 
@@ -682,6 +737,7 @@ final class AppModel: ObservableObject {
         Presets.saveCustomPresets(customPresets)
         presetTab = 1
         status = "프리셋 저장됨 · \(title)"
+        refreshPresetThumbnails()
     }
 
     func deleteCustomPreset(_ id: String) {
@@ -814,6 +870,569 @@ final class AppModel: ObservableObject {
         Presets.saveCustomPresets(customPresets)
         presetTab = 1
         status = "프리셋 \(unique.count)개를 가져왔습니다"
+        refreshPresetThumbnails()
+    }
+
+    // MARK: Real GPU Preset Preview Thumbnails & Bundled Sample Loader
+
+    func loadBundledSample(named fileName: String) {
+        guard let url = Presets.bundledSampleURL(named: fileName) else {
+            status = "샘플 이미지를 찾을 수 없습니다: \(fileName)"
+            return
+        }
+        loadURLs([url])
+    }
+
+    /// Render real Metal GPU preview thumbnails for every built-in & custom preset.
+    /// Before any photo is loaded, uses the bundled studio portrait so cards look alive immediately;
+    /// once a photo is active, re-renders every preset card live on that photo.
+    func refreshPresetThumbnails() {
+        guard let pipeline else { return }
+        presetThumbGen += 1
+        let gen = presetThumbGen
+        let allPresets = Presets.builtIn + customPresets
+        let active = activePhoto
+        let baseImg: CGImage? = active.map { Self.downscale($0.previewSource, maxDim: 220) } ?? defaultSamplePortrait
+        guard let src = baseImg else { return }
+        let baseStats = active?.stats ?? defaultSampleStats
+        let existingCache: FaceROICache? = (active?.isAnalyzed == true) ? active?.roiCache : (active == nil ? defaultSampleCache : nil)
+        let isDefaultSample = (active == nil)
+        #if canImport(ORTShim)
+        let onnx = self.onnxDetector
+        #endif
+
+        thumbQueue.async {
+            var workingCache: FaceROICache
+            if let existing = existingCache {
+                workingCache = existing
+                workingCache.id = UUID() // isolate 220px session from 1600px preview cache
+            } else {
+                var detector: PortraitDetecting = NullDetector()
+                #if canImport(ORTShim)
+                if let onnx { detector = onnx }
+                #endif
+                #if canImport(Vision)
+                if detector is NullDetector { detector = VisionDetector() }
+                #endif
+                workingCache = (try? pipeline.prepareCache(src, detector: detector, detectorName: "thumb")) ?? FaceROICache()
+                if isDefaultSample {
+                    let saved = workingCache
+                    DispatchQueue.main.async { self.defaultSampleCache = saved }
+                }
+            }
+
+            let hasFace = !workingCache.faces.isEmpty
+            let faceSlots = max(1, workingCache.faces.count)
+            var rendered: [String: CGImage] = [:]
+            for preset in allPresets {
+                let res = Presets.resolve(preset, stats: baseStats, hasFace: hasFace)
+                var p = PipelineParams()
+                p.globals = res.globals
+                p.facesRetouch = Array(repeating: res.retouch, count: faceSlots)
+                p.facesWarp = Array(repeating: res.warp, count: faceSlots)
+                p.pyramidBlemish = 0 // keep thumbnail loop pure GPU (<1.5ms/preset)
+                if let hg = res.retouch["hairGloss"], hg > 0 {
+                    p.globals["hairGlossGlobal"] = max(p.globals["hairGlossGlobal"] ?? 0, hg)
+                }
+                if let out = try? pipeline.process(src, cache: workingCache, params: p, faceEnabled: hasFace) {
+                    rendered[preset.id] = out
+                }
+            }
+            pipeline.evictCache(workingCache.id)
+
+            DispatchQueue.main.async {
+                guard gen == self.presetThumbGen else { return }
+                self.presetThumbnails = rendered
+            }
+        }
+    }
+
+    // MARK: AI Lab Studio Workflows (8 Real Local AI Tools)
+
+    /// 1. AI Smart Portrait: auto WB + exposure + intelligent portrait skin/eye/symmetry polish.
+    func aiSmartPortrait() {
+        guard let idx = activeIndex else { return }
+        // First analyze WB & Exposure
+        let thumb = photos[idx].thumbnail
+        let st = photos[idx].stats
+        let range = max(0.05, st.p95 - st.p05)
+        func cl(_ v: Double, _ lo: Double, _ hi: Double) -> Double { min(hi, max(lo, v)).rounded() }
+        var wbTemp = 0.0, wbTint = 0.0
+        if let rgba = try? Pipeline.cgToRGBA(thumb), thumb.width * thumb.height > 0 {
+            let n = thumb.width * thumb.height
+            var sr = 0.0, sg = 0.0, sb = 0.0
+            for i in 0..<n {
+                let o = i * 4
+                sr += Double(rgba[o]); sg += Double(rgba[o + 1]); sb += Double(rgba[o + 2])
+            }
+            let mr = sr / Double(n), mg = sg / Double(n), mb = sb / Double(n)
+            let avg = max(1.0, (mr + mg + mb) / 3.0)
+            wbTemp = max(-24, min(24, ((mb - mr) / avg) * 36)).rounded()
+            wbTint = max(-18, min(18, ((avg - mg) / avg) * 42)).rounded()
+        }
+        photos[idx].globals["exposure"]   = cl((0.52 - st.meanLuma) * 110, -28, 32)
+        photos[idx].globals["contrast"]   = cl((0.62 - range) * 48, -12, 22)
+        photos[idx].globals["highlights"] = cl(-st.clipHigh * 240, -30, 8)
+        photos[idx].globals["shadows"]    = cl((0.06 - st.clipLow) * 140 + 8, -8, 28)
+        photos[idx].globals["temperature"] = wbTemp
+        photos[idx].globals["tint"]        = wbTint
+        photos[idx].globals["vibrance"]    = cl((0.18 - st.saturation) * 100, -10, 18)
+        photos[idx].globals["clarity"]     = 8
+
+        let count = max(1, photos[idx].faceCount)
+        if photos[idx].faceCount > 0 {
+            let retouch: [String: Double] = [
+                "skinSmooth": 40, "skinTexture": 58, "foggySmooth": 30, "skinDB": 32, "greaseRemove": 42,
+                "skinTone": 34, "skinGlow": 14, "redness": 24, "darkCircles": 32, "blemishRemove": 28,
+                "eyeBrighten": 16, "eyeClarity": 24, "eyeWhiten": 26, "irisEnhance": 24,
+                "teethWhite": 26, "faceStereo": 22, "hairGloss": 20, "strayHair": 28,
+            ]
+            let warp: [String: Double] = ["jawline": 8, "faceWidth": 4, "faceSymmetry": 18, "eyeSymmetry": 16, "smile": 4]
+            photos[idx].facesRetouch = Array(repeating: retouch, count: count)
+            photos[idx].facesWarp = Array(repeating: warp, count: count)
+            photos[idx].pyramidBlemish = 30
+        }
+        photos[idx].activePresetId = "auto"
+        photos[idx].disabledSections.removeAll()
+        pushHistory("AI 원클릭 풀 리터칭")
+        status = "AI 스마트 풀 리터칭 적용 완료 (얼굴 \(photos[idx].faceCount)명)"
+        scheduleRender()
+    }
+
+    /// 2. AI Color Look Transfer: pick any external reference image or filmstrip shot.
+    func pickReferenceForColorMatch() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.png, .jpeg, .heic, .tiff, .image]
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url,
+              let ref = Presets.loadOrientedImage(url: url) else { return }
+        aiColorRefImage = Self.downscale(ref, maxDim: 240)
+        aiColorRefName = url.lastPathComponent
+        applyAIColorMatch()
+    }
+
+    func selectFilmstripPhotoAsColorRef(_ id: UUID) {
+        guard let refPhoto = photos.first(where: { $0.id == id }) else { return }
+        aiColorRefImage = refPhoto.renderedPreview.map { Self.downscale($0, maxDim: 240) } ?? refPhoto.thumbnail
+        aiColorRefName = refPhoto.fileName
+        applyAIColorMatch()
+    }
+
+    func applyAIColorMatch() {
+        guard let idx = activeIndex, let ref = aiColorRefImage else { return }
+        let matched = Presets.matchColorLook(
+            source: photos[idx].thumbnail,
+            reference: ref,
+            strength: aiColorStrength / 100.0)
+        for (k, v) in matched {
+            photos[idx].globals[k] = v
+        }
+        pushHistory("AI 컬러 매칭 (\(aiColorRefName))")
+        status = "AI 컬러 매칭 적용 · 레퍼런스 '\(aiColorRefName)' (강도 \(Int(aiColorStrength))%)"
+        scheduleRender()
+    }
+
+    /// 3. AI Studio Backdrop & Optional ID/Passport Framing.
+    func applyAIStudioBackdrop(style: Int, idCrop: Bool = false) {
+        guard let idx = activeIndex else { return }
+        let label: String
+        switch style {
+        case 0: // 화이트 스튜디오
+            photos[idx].globals["bgReplaceMode"] = 2
+            photos[idx].globals["bgColorR"] = 0.98; photos[idx].globals["bgColorG"] = 0.98; photos[idx].globals["bgColorB"] = 0.99
+            photos[idx].globals["bgColor2R"] = 0.89; photos[idx].globals["bgColor2G"] = 0.90; photos[idx].globals["bgColor2B"] = 0.92
+            label = "화이트 스튜디오"
+        case 1: // 그레이 시클로라마
+            photos[idx].globals["bgReplaceMode"] = 2
+            photos[idx].globals["bgColorR"] = 0.56; photos[idx].globals["bgColorG"] = 0.57; photos[idx].globals["bgColorB"] = 0.60
+            photos[idx].globals["bgColor2R"] = 0.25; photos[idx].globals["bgColor2G"] = 0.26; photos[idx].globals["bgColor2B"] = 0.29
+            label = "그레이 시클로라마"
+        case 2: // 증명사진 스카이블루
+            photos[idx].globals["bgReplaceMode"] = 1
+            photos[idx].globals["bgColorR"] = 0.80; photos[idx].globals["bgColorG"] = 0.89; photos[idx].globals["bgColorB"] = 0.97
+            label = "증명 스카이블루"
+        case 3: // 웜 베이지 그라데이션
+            photos[idx].globals["bgReplaceMode"] = 2
+            photos[idx].globals["bgColorR"] = 0.95; photos[idx].globals["bgColorG"] = 0.90; photos[idx].globals["bgColorB"] = 0.83
+            photos[idx].globals["bgColor2R"] = 0.78; photos[idx].globals["bgColor2G"] = 0.69; photos[idx].globals["bgColor2B"] = 0.59
+            label = "웜 베이지"
+        default: // 다크 시네마
+            photos[idx].globals["bgReplaceMode"] = 2
+            photos[idx].globals["bgColorR"] = 0.22; photos[idx].globals["bgColorG"] = 0.24; photos[idx].globals["bgColorB"] = 0.30
+            photos[idx].globals["bgColor2R"] = 0.08; photos[idx].globals["bgColor2G"] = 0.09; photos[idx].globals["bgColor2B"] = 0.12
+            label = "다크 시네마"
+        }
+        photos[idx].globals["bgEdgeFeather"] = 55
+        if idCrop {
+            let src = photos[idx].previewSource
+            let deg = CropTransform.autoEyeLevelAngle(faces: photos[idx].roiCache.faces, imageWidth: src.width, imageHeight: src.height)
+            photos[idx].crop.rotationDegrees = (deg * 10).rounded() / 10
+            photos[idx].crop.aspect = .passport
+            photos[idx].crop.autoFramePortrait(faces: photos[idx].roiCache.faces, imageWidth: src.width, imageHeight: src.height, headshot: true)
+        }
+        pushHistory("AI 스튜디오 배경: \(label)")
+        status = idCrop ? "AI 배경 교체(\(label)) + 여권·증명 자동 프레이밍 적용" : "AI 스튜디오 배경 적용 · \(label)"
+        scheduleRender()
+    }
+
+    /// 4. AI Studio Relighting (4 studio lighting rigs).
+    func applyAIRelighting(style: Int) {
+        guard let idx = activeIndex else { return }
+        aiRelightStyle = style
+        let label: String
+        switch style {
+        case 0: // 정면 소프트박스
+            photos[idx].globals["studioLight"] = 42; photos[idx].globals["studioDir"] = 0
+            photos[idx].globals["studioBlendMode"] = 0; photos[idx].globals["glow"] = 12
+            photos[idx].globals["shadows"] = max(photos[idx].globals["shadows"] ?? 0, 14)
+            label = "정면 소프트박스"
+        case 1: // 좌측 렘브란트
+            photos[idx].globals["studioLight"] = 56; photos[idx].globals["studioDir"] = 1
+            photos[idx].globals["studioBlendMode"] = 0; photos[idx].globals["vignette"] = 18
+            label = "좌측 렘브란트"
+        case 2: // 우측 키라이트
+            photos[idx].globals["studioLight"] = 56; photos[idx].globals["studioDir"] = 2
+            photos[idx].globals["studioBlendMode"] = 0; photos[idx].globals["vignette"] = 18
+            label = "우측 키라이트"
+        default: // 하이키 글로우
+            photos[idx].globals["studioLight"] = 52; photos[idx].globals["studioDir"] = 0
+            photos[idx].globals["studioBlendMode"] = 2; photos[idx].globals["glow"] = 34
+            photos[idx].globals["exposure"] = max(photos[idx].globals["exposure"] ?? 0, 10)
+            label = "하이키 글로우"
+        }
+        if photos[idx].faceCount > 0 {
+            for f in 0..<photos[idx].facesRetouch.count {
+                photos[idx].facesRetouch[f]["faceStereo"] = max(photos[idx].facesRetouch[f]["faceStereo"] ?? 0, style == 0 ? 24 : 36)
+            }
+        }
+        pushHistory("AI 리라이팅: \(label)")
+        status = "AI 스튜디오 조명 리라이팅 적용 · \(label)"
+        scheduleRender()
+    }
+
+    /// 5. AI Auto Blemish & PatchMatch Scan (3 sensitivity levels).
+    func applyAIAutoBlemishScan(level: Int) {
+        guard let idx = activeIndex else { return }
+        aiBlemishLevel = level
+        let pyr: Double = (level == 0) ? 28 : (level == 1 ? 52 : 78)
+        let spot: Double = (level == 0) ? 28 : (level == 1 ? 48 : 70)
+        let grease: Double = (level == 0) ? 30 : (level == 1 ? 46 : 62)
+        let dc: Double = (level == 0) ? 22 : (level == 1 ? 36 : 52)
+        photos[idx].pyramidBlemish = pyr
+        photos[idx].removeMoles = (level >= 1)
+        for f in 0..<photos[idx].facesRetouch.count {
+            photos[idx].facesRetouch[f]["blemishRemove"] = spot
+            photos[idx].facesRetouch[f]["greaseRemove"] = grease
+            photos[idx].facesRetouch[f]["darkCircles"] = dc
+            photos[idx].facesRetouch[f]["skinDB"] = max(photos[idx].facesRetouch[f]["skinDB"] ?? 0, spot * 0.7)
+        }
+        let tag = (level == 0) ? "약하게" : (level == 1 ? "표준" : "강하게")
+        pushHistory("AI 잡티·점 자동 제거 (\(tag))")
+        status = "AI 멀티스케일 피라미드 잡티·점 탐지 적용 (\(tag))"
+        scheduleRender()
+    }
+
+    /// 6. AI Optical & Dental Cleanup (glasses glare, red-eye, sclera, iris, teeth).
+    func applyAIOpticalDentalCleanup() {
+        guard let idx = activeIndex else { return }
+        for f in 0..<photos[idx].facesRetouch.count {
+            photos[idx].facesRetouch[f]["glassesGlare"] = 70
+            photos[idx].facesRetouch[f]["redEyeRemove"] = 65
+            photos[idx].facesRetouch[f]["eyeWhiten"] = 36
+            photos[idx].facesRetouch[f]["eyeClarity"] = 32
+            photos[idx].facesRetouch[f]["irisEnhance"] = 32
+            photos[idx].facesRetouch[f]["teethWhite"] = 38
+            photos[idx].facesRetouch[f]["teethRefine"] = 32
+        }
+        pushHistory("AI 안경반사·눈·치아 클린업")
+        status = "AI 안경 반사·적목·공막·치아 원클릭 클린업 적용"
+        scheduleRender()
+    }
+
+    /// 7. AI Wardrobe & Hair Polish.
+    func applyAIWardrobeHairPolish() {
+        guard let idx = activeIndex else { return }
+        photos[idx].globals["clothesSmooth"] = 58
+        photos[idx].globals["clothesLint"] = 45
+        photos[idx].globals["clothesMoire"] = 35
+        photos[idx].globals["hairSmooth"] = 38
+        photos[idx].globals["bgClean"] = max(photos[idx].globals["bgClean"] ?? 0, 28)
+        for f in 0..<photos[idx].facesRetouch.count {
+            photos[idx].facesRetouch[f]["strayHair"] = 48
+            photos[idx].facesRetouch[f]["hairGloss"] = 34
+        }
+        for f in 0..<photos[idx].facesWarp.count {
+            photos[idx].facesWarp[f]["hairTopVolume"] = max(photos[idx].facesWarp[f]["hairTopVolume"] ?? 0, 22)
+        }
+        pushHistory("AI 의상·헤어 원클릭 정리")
+        status = "AI 의상 주름·보풀·모아레 및 헤어 볼륨 정리 적용"
+        scheduleRender()
+    }
+
+    /// 8. AI Batch Smart Sync: sync look to all photos while individually auto-matching each photo's Exposure & WB.
+    func applyAIBatchSmartSync() {
+        guard let src = activePhoto, photos.count > 1 else {
+            status = "스마트 일괄 동기화는 2장 이상의 사진이 필요합니다"
+            return
+        }
+        let refThumb = src.renderedPreview.map { Self.downscale($0, maxDim: 160) } ?? src.thumbnail
+        let baseRetouch = src.facesRetouch.first ?? ["skinTexture": 55]
+        let baseWarp = src.facesWarp.first ?? [:]
+        var synced = 0
+        for i in 0..<photos.count where photos[i].id != src.id {
+            var g = src.globals
+            // Individually re-balance exposure & WB toward the active reference shot
+            let match = Presets.matchColorLook(source: photos[i].thumbnail, reference: refThumb, strength: 0.72)
+            for k in ["exposure", "temperature", "tint", "shadows", "highlights"] {
+                if let mv = match[k] { g[k] = mv }
+            }
+            photos[i].globals = g
+            let c = max(1, photos[i].faceCount)
+            photos[i].facesRetouch = Array(repeating: baseRetouch, count: c)
+            photos[i].facesWarp = Array(repeating: baseWarp, count: c)
+            photos[i].pyramidBlemish = src.pyramidBlemish
+            photos[i].removeMoles = src.removeMoles
+            photos[i].masterStrength = src.masterStrength
+            photos[i].disabledSections = src.disabledSections
+            photos[i].activePresetId = src.activePresetId
+            photos[i].renderedPreview = nil
+            synced += 1
+        }
+        status = "AI 스마트 일괄 동기화 완료 · \(synced)장에 보정 + 개별 노출·색온도 균일화 적용"
+    }
+
+    // MARK: AI Lab Full Workspace (`AI 배경 혼합` — Cutout, Mask Brush, Transform, Scenes, Presets)
+
+    var aiLabAllScenes: [AILabScene] {
+        AILabCompositor.builtInScenes + aiLabCustomScenes
+    }
+
+    var aiLabSelectedScene: AILabScene? {
+        guard let id = aiLabSelectedSceneID else { return nil }
+        return aiLabAllScenes.first(where: { $0.id == id })
+    }
+
+    func openAILabWorkspace() {
+        aiLabModeOpen = true
+        aiLabRightTab = 0
+        aiLabMaskBrushOn = false
+        aiLabCropSubjectOn = false
+        aiLabZoomScale = 1.0
+        aiLabZoomLabel = "맞춤"
+        initAILabForActivePhoto()
+    }
+
+    func closeAILabWorkspace() {
+        aiLabModeOpen = false
+        aiLabMaskBrushOn = false
+        aiLabCropSubjectOn = false
+    }
+
+    func initAILabForActivePhoto() {
+        guard let p = activePhoto else {
+            aiLabMask = nil
+            aiLabCompositePreview = nil
+            return
+        }
+        aiLabTransform = AILabSubjectTransform()
+        aiLabSelectedSceneID = nil
+        aiLabCutoutMode = .subjectOnly
+        let mask = AILabEditableMask(from: p.roiCache.segmentation, mode: aiLabCutoutMode, size: 256)
+        aiLabMask = mask
+        aiLabSubjectBox = mask.subjectBounds()
+        refreshAILabPreview()
+    }
+
+    func aiLabSetCutoutMode(_ mode: AILabCutoutMode) {
+        aiLabCutoutMode = mode
+        guard let p = activePhoto else { return }
+        let mask = AILabEditableMask(from: p.roiCache.segmentation, mode: mode, size: 256)
+        aiLabMask = mask
+        aiLabSubjectBox = mask.subjectBounds()
+        refreshAILabPreview()
+    }
+
+    func aiLabSelectScene(_ id: String?) {
+        aiLabSelectedSceneID = (aiLabSelectedSceneID == id) ? nil : id
+        refreshAILabPreview()
+    }
+
+    func aiLabFlipH() {
+        aiLabTransform.flipH.toggle()
+        refreshAILabPreview()
+    }
+
+    func aiLabFlipV() {
+        aiLabTransform.flipV.toggle()
+        refreshAILabPreview()
+    }
+
+    func aiLabQuickSelect() {
+        guard var mask = aiLabMask else { return }
+        mask.quickRefine()
+        aiLabMask = mask
+        aiLabSubjectBox = mask.subjectBounds()
+        status = "AI Lab 빠른 선택 · 피사체 경계 정밀 정리 완료"
+        refreshAILabPreview()
+    }
+
+    func aiLabResetMask() {
+        guard var mask = aiLabMask else { return }
+        mask.reset()
+        aiLabMask = mask
+        aiLabSubjectBox = mask.subjectBounds()
+        refreshAILabPreview()
+    }
+
+    func aiLabResetTransform() {
+        aiLabTransform = AILabSubjectTransform()
+        refreshAILabPreview()
+    }
+
+    func aiLabPaintMask(canvasU: Double, canvasV: Double) {
+        guard var mask = aiLabMask else { return }
+        let invScale = 1.0 / max(0.25, aiLabTransform.scale)
+        var su = (canvasU - 0.5 - aiLabTransform.offsetX) * invScale + 0.5
+        var sv = (canvasV - 0.5 - aiLabTransform.offsetY) * invScale + 0.5
+        if aiLabTransform.flipH { su = 1.0 - su }
+        if aiLabTransform.flipV { sv = 1.0 - sv }
+        guard su >= 0 && su <= 1 && sv >= 0 && sv <= 1 else { return }
+        mask.paint(nx: su, ny: sv, radius: aiLabMaskBrushRadius * invScale, hardness: 0.5, erase: aiLabMaskErase)
+        aiLabMask = mask
+        refreshAILabPreview()
+    }
+
+    func refreshAILabPreview() {
+        guard let p = activePhoto, let mask = aiLabMask else { return }
+        aiLabGen += 1
+        let gen = aiLabGen
+        let src = p.previewSource
+        let xform = aiLabTransform
+        let scene = aiLabSelectedScene
+        let harm = aiLabHarmonize
+        let feather = aiLabEdgeFeather
+        let shadow = aiLabShadow
+        aiLabRendering = true
+        queue.async {
+            let out = AILabCompositor.composite(
+                source: src, mask: mask, transform: xform, scene: scene,
+                harmonizeStrength: harm, edgeFeather: feather, shadowStrength: shadow,
+                outputMaxDim: 780)
+            DispatchQueue.main.async {
+                guard gen == self.aiLabGen else { return }
+                self.aiLabRendering = false
+                if let out { self.aiLabCompositePreview = out }
+            }
+        }
+    }
+
+    func aiLabImportCustomBackground() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.png, .jpeg, .heic, .tiff, .image]
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url,
+              let scene = AILabCompositor.importCustomBackground(from: url) else { return }
+        aiLabCustomScenes.insert(scene, at: 0)
+        AILabCompositor.saveCustomScenes(aiLabCustomScenes)
+        aiLabRightTab = 0
+        aiLabBgSourceTab = 1
+        aiLabSelectedSceneID = scene.id
+        status = "커스텀 배경 추가됨 · \(scene.name)"
+        refreshAILabPreview()
+    }
+
+    func aiLabDeleteCustomScene(_ id: String) {
+        aiLabCustomScenes.removeAll { $0.id == id }
+        AILabCompositor.saveCustomScenes(aiLabCustomScenes)
+        if aiLabSelectedSceneID == id {
+            aiLabSelectedSceneID = nil
+            refreshAILabPreview()
+        }
+    }
+
+    func aiLabSaveCurrentAsPreset() {
+        guard let scene = aiLabSelectedScene else {
+            status = "프리셋으로 저장하기 전에 배경을 먼저 적용하세요"
+            return
+        }
+        let preset = AILabScenePreset(
+            id: "ailab_p_\(UUID().uuidString.prefix(8))",
+            name: "\(scene.name) 프리셋",
+            sceneID: scene.id,
+            cutoutMode: aiLabCutoutMode,
+            transform: aiLabTransform,
+            harmonizeStrength: aiLabHarmonize,
+            edgeFeather: aiLabEdgeFeather,
+            shadowStrength: aiLabShadow)
+        aiLabScenePresets.insert(preset, at: 0)
+        AILabCompositor.saveScenePresets(aiLabScenePresets)
+        aiLabRightTab = 1
+        status = "AI Lab 장면 프리셋 저장됨 · \(preset.name)"
+    }
+
+    func aiLabApplyScenePreset(_ preset: AILabScenePreset) {
+        aiLabSelectedSceneID = preset.sceneID
+        aiLabCutoutMode = preset.cutoutMode
+        aiLabTransform = preset.transform
+        aiLabHarmonize = preset.harmonizeStrength
+        aiLabEdgeFeather = preset.edgeFeather
+        aiLabShadow = preset.shadowStrength
+        if let p = activePhoto {
+            let mask = AILabEditableMask(from: p.roiCache.segmentation, mode: preset.cutoutMode, size: 256)
+            aiLabMask = mask
+            aiLabSubjectBox = mask.subjectBounds()
+        }
+        status = "AI Lab 프리셋 적용됨 · \(preset.name)"
+        refreshAILabPreview()
+    }
+
+    func aiLabDeleteScenePreset(_ id: String) {
+        aiLabScenePresets.removeAll { $0.id == id }
+        AILabCompositor.saveScenePresets(aiLabScenePresets)
+    }
+
+    /// Composite at full resolution, apply to active photo (preserving originalSourceImage),
+    /// re-run AI face analysis on the new composite so main Retouch sliders track moved/flipped faces,
+    /// and return cleanly to the main Retouch workspace.
+    func aiLabApplyToPhoto() {
+        guard let idx = activeIndex, let mask = aiLabMask else { return }
+        let targetID = photos[idx].id
+        let fullSrc = photos[idx].sourceImage
+        let xform = aiLabTransform
+        let scene = aiLabSelectedScene
+        let harm = aiLabHarmonize
+        let feather = aiLabEdgeFeather
+        let shadow = aiLabShadow
+        let sceneTitle = scene?.name ?? "컷아웃"
+        aiLabRendering = true
+        status = "AI Lab 고해상도 배경 혼합 적용 중…"
+        queue.async {
+            let maxDim = max(fullSrc.width, fullSrc.height)
+            let baked = AILabCompositor.composite(
+                source: fullSrc, mask: mask, transform: xform, scene: scene,
+                harmonizeStrength: harm, edgeFeather: feather, shadowStrength: shadow,
+                outputMaxDim: maxDim)
+            DispatchQueue.main.async {
+                self.aiLabRendering = false
+                guard let baked, let curIdx = self.photos.firstIndex(where: { $0.id == targetID }) else {
+                    self.status = "AI Lab 합성에 실패했습니다"
+                    return
+                }
+                self.pipeline?.evictCache(self.photos[curIdx].roiCache.id)
+                self.photos[curIdx].sourceImage = baked
+                self.photos[curIdx].previewSource = Self.downscale(baked, maxDim: 1600)
+                self.photos[curIdx].thumbnail = Self.downscale(baked, maxDim: 160)
+                self.photos[curIdx].stats = Presets.analyzeStats(self.photos[curIdx].thumbnail)
+                self.photos[curIdx].renderedPreview = nil
+                self.photos[curIdx].globals["bgReplaceMode"] = 0
+                self.aiLabModeOpen = false
+                self.pushHistory("AI Lab: \(sceneTitle)")
+                self.status = "AI Lab 배경 혼합 적용 완료 · \(sceneTitle)"
+                self.analyzePhoto(id: targetID)
+            }
+        }
     }
 
     // MARK: AI Color, HSL, Background Replacement & Crop/Rotate Actions
@@ -1017,6 +1636,16 @@ final class AppModel: ObservableObject {
 
     func resetAll() {
         guard let idx = activeIndex else { return }
+        // If AI Lab replaced the working image, restore original untouched image cleanly
+        if photos[idx].sourceImage !== photos[idx].originalSourceImage {
+            let orig = photos[idx].originalSourceImage
+            photos[idx].sourceImage = orig
+            photos[idx].previewSource = Self.downscale(orig, maxDim: 1600)
+            photos[idx].thumbnail = Self.downscale(orig, maxDim: 160)
+            photos[idx].stats = Presets.analyzeStats(photos[idx].thumbnail)
+            pipeline?.evictCache(photos[idx].roiCache.id)
+            analyzePhoto(id: photos[idx].id)
+        }
         let count = max(1, photos[idx].faceCount)
         photos[idx].globals.removeAll()
         photos[idx].facesRetouch = Array(repeating: ["skinTexture": 55], count: count)
@@ -1057,7 +1686,7 @@ final class AppModel: ObservableObject {
             let stats = Presets.analyzeStats(thumb)
             var item = PhotoItem(
                 url: url, fileName: url.lastPathComponent,
-                sourceImage: img, previewSource: prev, thumbnail: thumb,
+                originalSourceImage: img, sourceImage: img, previewSource: prev, thumbnail: thumb,
                 renderedPreview: nil, stats: stats)
             item.history = [makeSnapshot(for: item, label: "원본")]
             item.historyIndex = 0
@@ -1067,6 +1696,7 @@ final class AppModel: ObservableObject {
         guard let firstNew = addedIDs.first else { return }
         activePhotoID = firstNew
         resetZoom()
+        refreshPresetThumbnails()
         for id in addedIDs { analyzePhoto(id: id) }
     }
 
@@ -1121,6 +1751,8 @@ final class AppModel: ObservableObject {
                 if self.activePhotoID == id {
                     self.updateStatus(for: self.photos[curIdx])
                     self.scheduleRender()
+                    self.refreshPresetThumbnails()
+                    if self.aiLabModeOpen { self.initAILabForActivePhoto() }
                 }
             }
         }

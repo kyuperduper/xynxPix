@@ -25,6 +25,7 @@ __pycache__/
 dist/
 /dist-electron
 XynxPixPro.app/
+*.dmg
 
 # ONNX Runtime dylib (fetch via scripts/fetch-onnxruntime.sh)
 Vendor/onnxruntime/lib/*.dylib

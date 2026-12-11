@@ -37,6 +37,12 @@ cp "$ORT_DYLIB" "$APP/Contents/Frameworks/"
 mkdir -p "$APP/Contents/Resources/models"
 cp Resources/models/*.onnx "$APP/Contents/Resources/models/"
 
+# Bundled sample portraits → Resources/samples (used for preset preview cards & demo loading).
+if [ -d Resources/samples ]; then
+    mkdir -p "$APP/Contents/Resources/samples"
+    cp Resources/samples/*.jpg "$APP/Contents/Resources/samples/"
+fi
+
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"

@@ -43,31 +43,37 @@ struct ContentView: View {
     @State private var isDropTargeted = false
 
     var body: some View {
-        VStack(spacing: 0) {
-            TopStudioBar()
-            Divider().background(StudioTheme.border)
-
-            if model.workspaceMode == .library {
-                LibraryGridView()
+        Group {
+            if model.aiLabModeOpen {
+                AILabWorkspaceView()
             } else {
-                HStack(spacing: 0) {
-                    if model.leftPanelOpen {
-                        LeftSidebarView()
-                            .frame(width: 256)
-                        Divider().background(StudioTheme.border)
-                    }
-                    VStack(spacing: 0) {
-                        StudioCanvasViewport()
-                        Divider().background(StudioTheme.border)
-                        FilmstripBar()
-                            .frame(height: 112)
-                    }
+                VStack(spacing: 0) {
+                    TopStudioBar()
                     Divider().background(StudioTheme.border)
-                    RightInspectorView()
-                        .frame(width: 316)
-                    Divider().background(StudioTheme.border)
-                    RightIconRail()
-                        .frame(width: 44)
+
+                    if model.workspaceMode == .library {
+                        LibraryGridView()
+                    } else {
+                        HStack(spacing: 0) {
+                            if model.leftPanelOpen {
+                                LeftSidebarView()
+                                    .frame(width: 256)
+                                Divider().background(StudioTheme.border)
+                            }
+                            VStack(spacing: 0) {
+                                StudioCanvasViewport()
+                                Divider().background(StudioTheme.border)
+                                FilmstripBar()
+                                    .frame(height: 112)
+                            }
+                            Divider().background(StudioTheme.border)
+                            RightInspectorView()
+                                .frame(width: 316)
+                            Divider().background(StudioTheme.border)
+                            RightIconRail()
+                                .frame(width: 44)
+                        }
+                    }
                 }
             }
         }
@@ -153,26 +159,55 @@ private struct TopStudioBar: View {
                     model.toggleCompareSplit()
                 }
 
-                // AI Auto quick pill
+                // AI Lab full-window workspace pill (AI 배경 혼합 · 컷아웃 · 마스크 브러시)
                 Button {
-                    if let auto = Presets.builtIn.first(where: { $0.isAuto }) {
-                        model.applyPreset(auto)
+                    model.openAILabWorkspace()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "wand.and.stars.inverse")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(
+                                LinearGradient(colors: [Color(red: 0.45, green: 0.80, blue: 1.0),
+                                                        Color(red: 0.72, green: 0.56, blue: 1.0)],
+                                               startPoint: .topLeading, endPoint: .bottomTrailing))
+                        Text("AI Lab")
+                            .font(.system(size: 11.5, weight: .bold))
+                            .foregroundStyle(.white)
                     }
+                    .padding(.horizontal, 10).padding(.vertical, 4.5)
+                    .background(
+                        LinearGradient(colors: [Color(red: 0.14, green: 0.18, blue: 0.28),
+                                                Color(red: 0.19, green: 0.14, blue: 0.28)],
+                                       startPoint: .leading, endPoint: .trailing),
+                        in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(LinearGradient(colors: [StudioTheme.accentBlue.opacity(0.65),
+                                                            Color.purple.opacity(0.55)],
+                                                   startPoint: .leading, endPoint: .trailing), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .help("AI Lab 스튜디오 열기 (컬러 매칭 · 배경 · 리라이팅 · 원클릭 보정)")
+
+                // Quick 1-click AI Auto pill
+                Button {
+                    model.aiSmartPortrait()
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "sparkles")
                             .font(.caption.bold())
-                            .foregroundStyle(StudioTheme.accentBlue)
+                            .foregroundStyle(StudioTheme.accentGold)
                         Text("AI 자동")
                             .font(.caption.bold())
                             .foregroundStyle(StudioTheme.textPrimary)
                     }
-                    .padding(.horizontal, 9).padding(.vertical, 4)
+                    .padding(.horizontal, 8).padding(.vertical, 4)
                     .background(StudioTheme.cardBg, in: RoundedRectangle(cornerRadius: 6))
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(StudioTheme.accentBlue.opacity(0.45), lineWidth: 1))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(StudioTheme.border, lineWidth: 1))
                 }
                 .buttonStyle(.plain)
                 .disabled(model.activePhoto == nil)
+                .help("사진 톤·화이트밸런스·인물 원클릭 스마트 보정")
             }
 
             Spacer()
@@ -351,11 +386,46 @@ private struct PresetsSidebarContent: View {
 
             // Segmented: 추천 / 내 프리셋
             HStack(spacing: 4) {
-                segPill("추천", active: model.presetTab == 0) { model.presetTab = 0 }
+                segPill("추천 (\(Presets.builtIn.count))", active: model.presetTab == 0) { model.presetTab = 0 }
                 segPill("내 프리셋 (\(model.customPresets.count))", active: model.presetTab == 1) { model.presetTab = 1 }
             }
             .padding(.horizontal, 10)
             .padding(.bottom, 6)
+
+            // Category filter dropdown (when viewing 추천 presets)
+            if model.presetTab == 0 {
+                Menu {
+                    ForEach(PresetCategory.allCases) { cat in
+                        Button {
+                            model.presetCategory = cat
+                        } label: {
+                            HStack {
+                                Text(cat.rawValue)
+                                if model.presetCategory == cat { Image(systemName: "checkmark") }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "line.3.horizontal.decrease.circle")
+                            .font(.caption2)
+                            .foregroundStyle(StudioTheme.accentGold)
+                        Text(model.presetCategory.rawValue)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(StudioTheme.textPrimary)
+                        Spacer()
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(StudioTheme.textMuted)
+                    }
+                    .padding(.horizontal, 8).padding(.vertical, 5)
+                    .background(StudioTheme.cardBg, in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(StudioTheme.border, lineWidth: 1))
+                }
+                .menuStyle(.borderlessButton)
+                .padding(.horizontal, 10)
+                .padding(.bottom, 6)
+            }
 
             // Search bar
             HStack(spacing: 5) {
@@ -378,15 +448,21 @@ private struct PresetsSidebarContent: View {
 
             // Preset 2-col grid
             ScrollView {
-                let rawList = model.presetTab == 0 ? Presets.builtIn : model.customPresets
+                let baseList: [StudioPreset] = {
+                    if model.presetTab == 1 { return model.customPresets }
+                    if model.presetCategory == .all { return Presets.builtIn }
+                    return Presets.builtIn.filter { $0.category == model.presetCategory || $0.isAuto }
+                }()
                 let q = model.presetSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                let list = q.isEmpty ? rawList : rawList.filter {
-                    $0.name.lowercased().contains(q) || $0.desc.lowercased().contains(q)
+                let list = q.isEmpty ? baseList : baseList.filter {
+                    $0.name.lowercased().contains(q) || $0.desc.lowercased().contains(q) || $0.category.rawValue.lowercased().contains(q)
                 }
                 if list.isEmpty {
                     VStack(spacing: 8) {
                         Image(systemName: "bookmark.slash").font(.title3).foregroundStyle(StudioTheme.textMuted)
-                        Text("저장된 프리셋이 없습니다.\n우측 하단 '현재 프리셋 저장'을 눌러 추가하세요.")
+                        Text(model.presetTab == 1
+                             ? "저장된 프리셋이 없습니다.\n우측 하단 '현재 프리셋 저장'을 눌러 추가하세요."
+                             : "검색 조건에 맞는 프리셋이 없습니다.")
                             .font(.caption2)
                             .multilineTextAlignment(.center)
                             .foregroundStyle(StudioTheme.textMuted)
@@ -398,7 +474,9 @@ private struct PresetsSidebarContent: View {
                         ForEach(list) { preset in
                             PresetCard(preset: preset,
                                        isSelected: model.activePhoto?.activePresetId == preset.id,
-                                       thumb: model.activePhoto?.thumbnail)
+                                       renderedThumb: model.presetThumbnails[preset.id]
+                                           ?? model.activePhoto?.thumbnail
+                                           ?? model.defaultSamplePortrait)
                         }
                     }
                     .padding(.horizontal, 10)
@@ -439,43 +517,61 @@ private struct PresetCard: View {
     @EnvironmentObject var model: AppModel
     let preset: StudioPreset
     let isSelected: Bool
-    let thumb: CGImage?
+    let renderedThumb: CGImage?
 
     var body: some View {
         Button {
-            model.applyPreset(preset)
+            if model.activePhoto != nil {
+                model.applyPreset(preset)
+            } else {
+                model.status = "사진을 열거나 샘플 인물을 선택해 '\(preset.name)' 프리셋을 적용하세요"
+            }
         } label: {
             ZStack(alignment: .bottomLeading) {
-                ZStack {
-                    LinearGradient(
-                        colors: [StudioTheme.color(hex: preset.swatchHexA), StudioTheme.color(hex: preset.swatchHexB)],
-                        startPoint: .topLeading, endPoint: .bottomTrailing)
-                    if let thumb {
-                        Image(decorative: thumb, scale: 1)
-                            .resizable()
-                            .scaledToFill()
-                            .opacity(preset.id == "bw_portrait" ? 0.85 : 0.72)
-                            .saturation(preset.id == "bw_portrait" ? 0 : 1)
-                            .blendMode(.luminosity)
+                GeometryReader { geo in
+                    ZStack {
+                        LinearGradient(
+                            colors: [StudioTheme.color(hex: preset.swatchHexA), StudioTheme.color(hex: preset.swatchHexB)],
+                            startPoint: .topLeading, endPoint: .bottomTrailing)
+                        if let renderedThumb {
+                            Image(decorative: renderedThumb, scale: 1)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: geo.size.width, height: geo.size.height)
+                                .clipped()
+                        }
+                        LinearGradient(
+                            colors: [.clear, .black.opacity(0.18), .black.opacity(0.84)],
+                            startPoint: .top, endPoint: .bottom)
                     }
-                    LinearGradient(colors: [.clear, .black.opacity(0.82)], startPoint: .center, endPoint: .bottom)
                 }
-                .frame(height: 82)
+                .frame(height: 88)
                 .clipped()
 
-                HStack {
-                    Text(preset.name)
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                    Spacer(minLength: 2)
-                    if preset.isAuto {
-                        Image(systemName: "sparkles").font(.system(size: 9)).foregroundStyle(StudioTheme.accentGold)
+                VStack {
+                    HStack {
+                        Spacer()
+                        if preset.isAuto {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.black)
+                                .padding(4)
+                                .background(StudioTheme.accentGold, in: Circle())
+                        }
                     }
+                    Spacer()
                 }
-                .padding(.horizontal, 6)
-                .padding(.bottom, 5)
+                .padding(5)
+
+                Text(preset.name)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .shadow(color: .black.opacity(0.75), radius: 2, y: 1)
+                    .padding(.horizontal, 6)
+                    .padding(.bottom, 5)
             }
+            .frame(height: 88)
             .clipShape(RoundedRectangle(cornerRadius: 7))
             .overlay(
                 RoundedRectangle(cornerRadius: 7)
@@ -488,8 +584,7 @@ private struct PresetCard: View {
             }
         }
         .buttonStyle(.plain)
-        .disabled(model.activePhoto == nil)
-        .help(preset.desc)
+        .help("\(preset.name) · \(preset.desc)")
     }
 }
 
@@ -725,21 +820,60 @@ private struct StudioCanvasViewport: View {
                 }
                 .clipped()
             } else {
-                VStack(spacing: 14) {
-                    Image(systemName: "photo.on.rectangle.angled")
-                        .font(.system(size: 54))
-                        .foregroundStyle(Color.white.opacity(0.18))
-                    Text("사진을 열거나 여기로 드래그하세요")
-                        .font(.callout)
-                        .foregroundStyle(StudioTheme.textMuted)
-                    Button { model.openImages() } label: {
-                        Text("사진 열기 (다중 선택)")
-                            .font(.caption.bold())
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 16).padding(.vertical, 8)
-                            .background(StudioTheme.accentGold, in: RoundedRectangle(cornerRadius: 8))
+                VStack(spacing: 16) {
+                    if let sample = model.defaultSamplePortrait {
+                        Image(decorative: sample, scale: 1)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 112, height: 112)
+                            .clipShape(Circle())
+                            .overlay(Circle().stroke(StudioTheme.accentGold.opacity(0.55), lineWidth: 2))
+                            .shadow(color: .black.opacity(0.6), radius: 14)
+                    } else {
+                        Image(systemName: "photo.on.rectangle.angled")
+                            .font(.system(size: 54))
+                            .foregroundStyle(Color.white.opacity(0.18))
                     }
-                    .buttonStyle(.plain)
+                    VStack(spacing: 4) {
+                        Text("사진을 열거나 여기로 드래그하세요")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(StudioTheme.textPrimary)
+                        Text("최대 32인 동시 인식 · 100% 로컬 Metal GPU · 워터마크 없음")
+                            .font(.caption)
+                            .foregroundStyle(StudioTheme.textMuted)
+                    }
+                    HStack(spacing: 10) {
+                        Button { model.openImages() } label: {
+                            Label("사진 열기 (다중 선택)", systemImage: "folder.badge.plus")
+                                .font(.caption.bold())
+                                .foregroundStyle(.black)
+                                .padding(.horizontal, 16).padding(.vertical, 8)
+                                .background(StudioTheme.accentGold, in: RoundedRectangle(cornerRadius: 8))
+                        }
+                        .buttonStyle(.plain)
+
+                        Button { model.openAILabWorkspace() } label: {
+                            Label("AI Lab (배경 혼합)", systemImage: "wand.and.stars")
+                                .font(.caption.bold())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14).padding(.vertical, 8)
+                                .background(StudioTheme.cardBg, in: RoundedRectangle(cornerRadius: 8))
+                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(StudioTheme.accentBlue.opacity(0.55), lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    VStack(spacing: 6) {
+                        Text("또는 내장 샘플 인물로 바로 테스트")
+                            .font(.caption2)
+                            .foregroundStyle(StudioTheme.textMuted)
+                        HStack(spacing: 8) {
+                            sampleChip("여성 스튜디오", file: "portrait_female.jpg")
+                            sampleChip("남성 스튜디오", file: "portrait_male.jpg")
+                            sampleChip("단체 사진 (다인물)", file: "group_sample.jpg")
+                        }
+                    }
+                    .padding(.top, 4)
                 }
             }
 
@@ -824,6 +958,25 @@ private struct StudioCanvasViewport: View {
             }
             .padding(12)
         }
+    }
+
+    private func sampleChip(_ title: String, file: String) -> some View {
+        Button {
+            model.loadBundledSample(named: file)
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "person.crop.rectangle")
+                    .font(.system(size: 10))
+                    .foregroundStyle(StudioTheme.accentGold)
+                Text(title)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(StudioTheme.textPrimary)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 5)
+            .background(StudioTheme.cardBg, in: Capsule())
+            .overlay(Capsule().stroke(StudioTheme.border, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
     }
 
     private func fitRect(imgW: CGFloat, imgH: CGFloat, in container: CGSize, inset: CGFloat) -> CGRect {
@@ -1325,10 +1478,34 @@ private struct RightInspectorView: View {
 
     private var aiLabSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            studioBox("AI 엔진 상태") {
+            Button {
+                model.openAILabWorkspace()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkerboard.rectangle")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.white)
+                    Text("AI Lab 열기 (피사체 컷아웃 · 배경 혼합)")
+                        .font(.caption.bold())
+                        .foregroundStyle(.white)
+                    Spacer()
+                    Image(systemName: "arrow.up.right.square")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.8))
+                }
+                .padding(.horizontal, 10).padding(.vertical, 9)
+                .background(
+                    LinearGradient(colors: [Color(red: 0.22, green: 0.34, blue: 0.72),
+                                            Color(red: 0.42, green: 0.24, blue: 0.68)],
+                                   startPoint: .leading, endPoint: .trailing),
+                    in: RoundedRectangle(cornerRadius: 8))
+            }
+            .buttonStyle(.plain)
+
+            studioBox("AI 엔진 상태 (100% 로컬)") {
                 if let p = model.activePhoto {
                     infoRow("검출 엔진", p.roiCache.detectorName)
-                    infoRow("검출된 얼굴", "\(p.faceCount)명 (478 랜드마크)")
+                    infoRow("검출된 얼굴", "\(p.faceCount)명 (최대 32인)")
                     infoRow("인물 매트", p.hasSegmentation ? "활성 ✓" : "미검출")
                     infoRow("바디 피부", p.hasBodySkin ? "활성 ✓" : "미검출")
                     infoRow("FaceParsing", p.hasFaceParsing ? "19-class 활성 ✓" : "랜드마크 폴백")
@@ -1336,21 +1513,141 @@ private struct RightInspectorView: View {
                     Text("사진을 열면 AI 분석 상태가 표시됩니다.").font(.caption).foregroundStyle(StudioTheme.textMuted)
                 }
             }
-            studioBox("원클릭 AI 보정") {
+
+            studioBox("1. AI 원클릭 풀 리터칭") {
                 Button {
-                    if let auto = Presets.builtIn.first(where: { $0.isAuto }) { model.applyPreset(auto) }
+                    model.aiSmartPortrait()
                 } label: {
-                    Label("사진 톤·인물 원클릭 자동 보정", systemImage: "sparkles")
+                    Label("톤 · 화이트밸런스 · 피부 · 대칭 자동", systemImage: "sparkles")
                         .font(.caption.bold())
                         .foregroundStyle(.black)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
+                        .padding(.vertical, 7)
                         .background(StudioTheme.accentGold, in: RoundedRectangle(cornerRadius: 7))
                 }
                 .buttonStyle(.plain)
                 .disabled(model.activePhoto == nil)
             }
+
+            studioBox("2. AI 컬러 매칭 (레퍼런스 룩)") {
+                if let ref = model.aiColorRefImage {
+                    HStack(spacing: 8) {
+                        Image(decorative: ref, scale: 1)
+                            .resizable().scaledToFill()
+                            .frame(width: 42, height: 42)
+                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(model.aiColorRefName).font(.caption2.weight(.semibold)).lineLimit(1)
+                            Text("강도 \(Int(model.aiColorStrength))%").font(.caption2).foregroundStyle(StudioTheme.textMuted)
+                        }
+                        Spacer()
+                        Button("재적용") { model.applyAIColorMatch() }
+                            .font(.caption2.bold())
+                            .buttonStyle(.borderedProminent)
+                            .tint(StudioTheme.accentBlue)
+                            .disabled(model.activePhoto == nil)
+                    }
+                }
+                HStack(spacing: 6) {
+                    Text("매칭 강도").font(.caption2).foregroundStyle(StudioTheme.textMuted)
+                    Slider(value: $model.aiColorStrength, in: 15...100)
+                        .tint(StudioTheme.accentBlue)
+                        .onChange(of: model.aiColorStrength) { _, _ in
+                            if model.aiColorRefImage != nil && model.activePhoto != nil { model.applyAIColorMatch() }
+                        }
+                }
+                Button { model.pickReferenceForColorMatch() } label: {
+                    Label("레퍼런스 사진 불러오기…", systemImage: "photo.badge.arrow.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(StudioTheme.textPrimary)
+                        .frame(maxWidth: .infinity).padding(.vertical, 6)
+                        .background(StudioTheme.barBg, in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(StudioTheme.border, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(model.activePhoto == nil)
+            }
+
+            studioBox("3. AI 스튜디오 배경 · 증명사진") {
+                Toggle("여권·증명 자동 수평·크롭 포함", isOn: $model.aiIDCropOn)
+                    .toggleStyle(.switch).controlSize(.mini)
+                    .font(.caption2).foregroundStyle(StudioTheme.textMuted)
+                HStack(spacing: 6) {
+                    aiBgDot("화이트", hex: "#f5f6f8", style: 0)
+                    aiBgDot("그레이", hex: "#7c8087", style: 1)
+                    aiBgDot("증명블루", hex: "#cce3f7", style: 2)
+                    aiBgDot("베이지", hex: "#ebdcca", style: 3)
+                    aiBgDot("시네마", hex: "#232836", style: 4)
+                }
+            }
+
+            studioBox("4. AI 스튜디오 조명 리라이팅") {
+                HStack(spacing: 4) {
+                    aiMiniBtn("소프트박스", active: model.aiRelightStyle == 0) { model.applyAIRelighting(style: 0) }
+                    aiMiniBtn("좌측 렘브란트", active: model.aiRelightStyle == 1) { model.applyAIRelighting(style: 1) }
+                }
+                HStack(spacing: 4) {
+                    aiMiniBtn("우측 키라이트", active: model.aiRelightStyle == 2) { model.applyAIRelighting(style: 2) }
+                    aiMiniBtn("하이키 글로우", active: model.aiRelightStyle == 3) { model.applyAIRelighting(style: 3) }
+                }
+            }
+
+            studioBox("5. AI 원클릭 전문 클린업") {
+                HStack(spacing: 4) {
+                    aiMiniBtn("잡티(약)", active: model.aiBlemishLevel == 0) { model.applyAIAutoBlemishScan(level: 0) }
+                    aiMiniBtn("잡티(표준)", active: model.aiBlemishLevel == 1) { model.applyAIAutoBlemishScan(level: 1) }
+                    aiMiniBtn("잡티(강)", active: model.aiBlemishLevel == 2) { model.applyAIAutoBlemishScan(level: 2) }
+                }
+                HStack(spacing: 4) {
+                    aiMiniBtn("안경·적목·치아", active: false) { model.applyAIOpticalDentalCleanup() }
+                    aiMiniBtn("의상·헤어 정리", active: false) { model.applyAIWardrobeHairPolish() }
+                }
+                Button { model.applyAIBatchSmartSync() } label: {
+                    Label("AI 스마트 일괄 동기화 (노출·WB 개별 보정)", systemImage: "rectangle.stack.badge.play")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(StudioTheme.textPrimary)
+                        .frame(maxWidth: .infinity).padding(.vertical, 6)
+                        .background(StudioTheme.barBg, in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(StudioTheme.accentGold.opacity(0.4), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(model.photos.count < 2)
+            }
         }
+    }
+
+    private func aiBgDot(_ name: String, hex: String, style: Int) -> some View {
+        Button {
+            model.applyAIStudioBackdrop(style: style, idCrop: model.aiIDCropOn)
+        } label: {
+            VStack(spacing: 3) {
+                Circle()
+                    .fill(StudioTheme.color(hex: hex))
+                    .frame(width: 24, height: 24)
+                    .overlay(Circle().stroke(Color.white.opacity(0.28), lineWidth: 1))
+                Text(name)
+                    .font(.system(size: 8.5))
+                    .foregroundStyle(StudioTheme.textMuted)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.plain)
+        .disabled(model.activePhoto == nil)
+    }
+
+    private func aiMiniBtn(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption2.weight(active ? .bold : .medium))
+                .foregroundStyle(active ? .black : StudioTheme.textPrimary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 5.5)
+                .background(active ? StudioTheme.accentGold : StudioTheme.barBg, in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(StudioTheme.border, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .disabled(model.activePhoto == nil)
     }
 
     private var colorSection: some View {
@@ -2129,4 +2426,5 @@ private struct ExportOptionsSheet: View {
         .frame(width: 400)
     }
 }
+
 #endif

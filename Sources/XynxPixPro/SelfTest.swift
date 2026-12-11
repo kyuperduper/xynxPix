@@ -178,6 +178,41 @@ enum SelfTest {
         let grow = Warp.buildWarpSplats(lm, params: .uniform(["headSize": 50]))
         check(shrink.count == 1 && shrink[0].scale < 0, "headSize=-50 emits negative radial scale splat")
         check(grow.count == 1 && grow[0].scale > 0, "headSize=+50 emits positive radial scale splat")
+
+        // 24 categorized presets + unique IDs + AI Color Look Transfer
+        let ids = Set(Presets.builtIn.map { $0.id })
+        check(Presets.builtIn.count >= 24 && ids.count == Presets.builtIn.count, "24+ unique curated presets")
+        let cats = Set(Presets.builtIn.map { $0.category })
+        check(cats.contains(.studio) && cats.contains(.wedding) && cats.contains(.profile)
+              && cats.contains(.beauty) && cats.contains(.fashion) && cats.contains(.film),
+              "presets span all 6 studio categories")
+        var warmRgba = [UInt8](repeating: 255, count: 32 * 32 * 4)
+        var coolRgba = [UInt8](repeating: 255, count: 32 * 32 * 4)
+        for i in 0..<(32 * 32) {
+            let o = i * 4
+            warmRgba[o] = 235; warmRgba[o+1] = 195; warmRgba[o+2] = 140
+            coolRgba[o] = 75;  coolRgba[o+1] = 95;  coolRgba[o+2] = 145
+        }
+        let warmImg = try! Pipeline.rgbaToCG(warmRgba, width: 32, height: 32)
+        let coolImg = try! Pipeline.rgbaToCG(coolRgba, width: 32, height: 32)
+        let transfer = Presets.matchColorLook(source: coolImg, reference: warmImg, strength: 1.0)
+        check((transfer["exposure"] ?? 0) > 10 && (transfer["temperature"] ?? 0) > 15,
+              "AI Color Look Transfer lifts exposure & warmth toward warm bright reference")
+
+        // AI Lab Compositor: 20 unique scenes + mask brush paint/erase + harmonized scene compositing
+        let sceneIds = Set(AILabCompositor.builtInScenes.map { $0.id })
+        check(AILabCompositor.builtInScenes.count >= 20 && sceneIds.count == AILabCompositor.builtInScenes.count,
+              "AI Lab provides 20+ unique procedural scenes")
+        var mask = AILabEditableMask(from: nil, mode: .keepOriginal, size: 64)
+        mask.paint(nx: 0.5, ny: 0.5, radius: 0.25, hardness: 0.8, erase: true)
+        let afterErase = mask.sample(u: 0.5, v: 0.5)
+        mask.paint(nx: 0.5, ny: 0.5, radius: 0.25, hardness: 0.8, erase: false)
+        let afterRestore = mask.sample(u: 0.5, v: 0.5)
+        check(afterErase < 0.3 && afterRestore > 0.7, "AI Lab mask brush erases and restores alpha accurately")
+        let beach = AILabCompositor.builtInScenes.first(where: { $0.id == "sunset_beach" })!
+        let compChecker = AILabCompositor.composite(source: coolImg, mask: mask, transform: AILabSubjectTransform(), scene: nil, outputMaxDim: 64)
+        let compBeach = AILabCompositor.composite(source: coolImg, mask: mask, transform: AILabSubjectTransform(), scene: beach, harmonizeStrength: 70, outputMaxDim: 64)
+        check(compChecker != nil && compBeach != nil, "AI Lab composites checkerboard and harmonized scene cleanly")
         #endif
     }
 
