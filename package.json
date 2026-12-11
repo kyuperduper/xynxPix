@@ -14,8 +14,8 @@
     "dist:win:dir": "electron-builder --win dir --x64",
     "dist:mac": "electron-builder --mac dmg",
     "dist:linux": "electron-builder --linux AppImage",
-    "test": "node --test --test-concurrency=1 tests/unit/*.test.js",
-    "test:unit": "node --test --test-concurrency=1 tests/unit/*.test.js",
+    "test": "node --test --test-concurrency=1 tests/unit",
+    "test:unit": "node --test --test-concurrency=1 tests/unit",
     "test:e2e": "python3 tests/e2e_retouch.py"
   },
   "engines": {
