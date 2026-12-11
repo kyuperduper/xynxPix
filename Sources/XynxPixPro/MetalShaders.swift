@@ -30,6 +30,7 @@ enum MetalShaders {
         using namespace metal;
 
         constexpr sampler SMP(address::clamp_to_edge, filter::linear);
+        constexpr sampler SMP_NEAREST(address::clamp_to_edge, filter::nearest);
         constexpr sampler SMP_REPEAT(address::repeat, filter::linear);
 
         constant float LUMA_R = 0.2126;
@@ -68,21 +69,58 @@ enum MetalShaders {
             float exposure, contrast, highlights, shadows, temp, tint, sat, clarity, vignette, grain;
             float bgBlur, bgDim, bgClean, studioLight, studioDir, clothesSmooth;
             float glow, lensBlur, bodySkinSmooth, hairGlossGlobal, studioBlendMode;
+            float whites, blacks, dehaze, vibrance, textureAmt;
+            float clothesLint, clothesMoire;
+            float bgReplaceMode, bgColorR, bgColorG, bgColorB, bgColor2R, bgColor2G, bgColor2B, bgEdgeFeather;
+            float hairSmooth, grayHairRemove, handVeins;
         };
 
-        // 8 vec4 blocks × 6 faces = 192 floats
+        // 10 vec4 blocks × 32 faces = 1280 floats (5120 bytes in MTLBuffer)
         struct Faces {
-            float4 a[6]; // skinSmooth, skinTexture, skinTone, redness
-            float4 b[6]; // darkCircles, eyeBrighten, eyeClarity, teethWhite
-            float4 c[6]; // blemishRemove, nasolabial, eyeWrinkles, neckWrinkles
-            float4 d[6]; // doubleChin, foggySmooth, skinDB, greaseRemove
-            float4 e[6]; // lipColor, lipMakeup, blush, blushTone
-            float4 f[6]; // eyeMakeup, lashLine, strayHair, glassesGlare
-            float4 g[6]; // faceStereo, eyeWhiten, irisEnhance, teethRefine
-            float4 h[6]; // hairGloss, hairSeam, neckRefine, makeupBlendMode
+            float4 a[32]; // skinSmooth, skinTexture, skinTone, redness
+            float4 b[32]; // darkCircles, eyeBrighten, eyeClarity, teethWhite
+            float4 c[32]; // blemishRemove, nasolabial, eyeWrinkles, neckWrinkles
+            float4 d[32]; // doubleChin, foggySmooth, skinDB, greaseRemove
+            float4 e[32]; // lipColor, lipMakeup, blush, blushTone
+            float4 f[32]; // eyeMakeup, lashLine, strayHair, glassesGlare
+            float4 g[32]; // faceStereo, eyeWhiten, irisEnhance, teethRefine
+            float4 h[32]; // hairGloss, hairSeam, neckRefine, makeupBlendMode
+            float4 i[32]; // foreheadWrinkles, eyeBags, lipWrinkles, protectBeard
+            float4 j[32]; // redEyeRemove, eyebrowEnhance, skinTemp(-1..1), skinGlow
         };
 
         struct Pal { float4 lip[6]; float4 blush[4]; };
+        struct HSL { float4 band[8]; }; // Red, Orange, Yellow, Green, Aqua, Blue, Purple, Magenta (H,S,L,0)
+
+        inline float3 rgb2hsl(float3 c) {
+            float mx = max(c.r, max(c.g, c.b));
+            float mn = min(c.r, min(c.g, c.b));
+            float l = 0.5 * (mx + mn);
+            float d = mx - mn;
+            if (d < 1e-5) return float3(0.0, 0.0, l);
+            float s = d / (1.0 - abs(2.0 * l - 1.0) + 1e-5);
+            float h;
+            if (mx == c.r)      h = fmod((c.g - c.b) / d + 6.0, 6.0);
+            else if (mx == c.g) h = (c.b - c.r) / d + 2.0;
+            else                h = (c.r - c.g) / d + 4.0;
+            return float3(h / 6.0, clamp(s, 0.0, 1.0), clamp(l, 0.0, 1.0));
+        }
+
+        inline float3 hsl2rgb(float3 hsl) {
+            float h = fract(hsl.x) * 6.0;
+            float s = clamp(hsl.y, 0.0, 1.0);
+            float l = clamp(hsl.z, 0.0, 1.0);
+            float c = (1.0 - abs(2.0 * l - 1.0)) * s;
+            float x = c * (1.0 - abs(fmod(h, 2.0) - 1.0));
+            float3 rgb;
+            if      (h < 1.0) rgb = float3(c, x, 0.0);
+            else if (h < 2.0) rgb = float3(x, c, 0.0);
+            else if (h < 3.0) rgb = float3(0.0, c, x);
+            else if (h < 4.0) rgb = float3(0.0, x, c);
+            else if (h < 5.0) rgb = float3(x, 0.0, c);
+            else              rgb = float3(c, 0.0, x);
+            return clamp(rgb + (l - 0.5 * c), 0.0, 1.0);
+        }
 
         inline float lumaOf(float3 c) { return dot(c, LUMA); }
 
@@ -111,8 +149,8 @@ enum MetalShaders {
         }
 
         inline int faceIndexFromCode(float code, thread float& hasFace) {
-            hasFace = step(0.001, code);
-            return int(clamp(code * 16.0 + 0.5, 1.0, 6.0)) - 1;
+            hasFace = step(0.013, code);
+            return int(clamp(code * (255.0 / 7.0) + 0.5, 1.0, 32.0)) - 1;
         }
 
         // ======================= vertex =======================
@@ -239,12 +277,19 @@ enum MetalShaders {
             float skin = clamp(uMask.sample(SMP, uv).r, 0.0, 1.0);
 
             float hasFace = 0.0;
-            int fi = faceIndexFromCode(uFaceIdx.sample(SMP, uv).r, hasFace);
+            int fi = faceIndexFromCode(uFaceIdx.sample(SMP_NEAREST, uv).r, hasFace);
             float4 Cp = FP.c[fi] * hasFace;
             float4 Dp = FP.d[fi] * hasFace;
+            float4 Ip = FP.i[fi] * hasFace;
 
             float flat = 1.0 - smoothstep(0.035, 0.11, length(lo - wide));
-            float skinR = skin * flat;
+            // Optional beard protection: preserve dark, high-texture facial hair follicles
+            float beardGuard = 1.0;
+            if (Ip.w > 0.5) {
+                float darkHair = (1.0 - smoothstep(0.12, 0.36, lumaOf(c))) * smoothstep(0.025, 0.09, length(c - lo));
+                beardGuard = 1.0 - darkHair * 0.92;
+            }
+            float skinR = skin * flat * beardGuard;
             float3 res = c;
 
             // 3a. Directional Spotless + 8-direction isotropy guard
@@ -277,15 +322,15 @@ enum MetalShaders {
                 }
             }
 
-            // 3b. Grease (specular shine suppression on skin, boosted slightly in T-zone uDetail.a)
+            // 3b. Grease (calibrated specular shine suppression on skin, boosted in T-zone uDetail.a)
             float greaseAmt = clamp(Dp.w, 0.0, 1.0) * skin;
             if (greaseAmt > 0.001) {
-                float tzone = 0.75 + 0.35 * clamp(uDetail.sample(SMP, uv).a, 0.0, 1.0);
+                float tzone = 0.78 + 0.32 * clamp(uDetail.sample(SMP, uv).a, 0.0, 1.0);
                 float lum = lumaOf(res);
                 float maxC = max(res.r, max(res.g, res.b));
                 float minC = min(res.r, min(res.g, res.b));
                 float sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0.0;
-                float spec = smoothstep(0.64, 0.92, lum) * (1.0 - smoothstep(0.08, 0.34, sat));
+                float spec = smoothstep(0.56, 0.88, lum) * (1.0 - smoothstep(0.06, 0.38, sat));
                 float pull = clamp(spec * greaseAmt * tzone * 0.85, 0.0, 0.92);
                 float3 diffuse = mix(wide, float3(lumaOf(wide)), 0.12);
                 float3 matte = min(diffuse, res);
@@ -314,6 +359,8 @@ enum MetalShaders {
             texture2d<float> uUnder    [[texture(5)]],
             texture2d<float> uWrinkle  [[texture(6)]],
             texture2d<float> uFaceIdx  [[texture(7)]],
+            texture2d<float> uMakeup   [[texture(8)]],
+            texture2d<float> uStereo   [[texture(9)]],
             constant CompU& U          [[buffer(0)]],
             constant Faces& FP         [[buffer(1)]]) {
 
@@ -328,18 +375,27 @@ enum MetalShaders {
             float3 wide = uBlurWide.sample(SMP, uv).rgb;
             float3 med = uMedian.sample(SMP, uv).rgb;
             float4 m = uMask.sample(SMP, uv);
+            float4 mk = uMakeup.sample(SMP, uv);
+            float4 st = uStereo.sample(SMP, uv);
             float skin = clamp(m.r, 0.0, 1.0);
 
             float hasFace = 0.0;
-            int fi = faceIndexFromCode(uFaceIdx.sample(SMP, uv).r, hasFace);
+            int fi = faceIndexFromCode(uFaceIdx.sample(SMP_NEAREST, uv).r, hasFace);
             float4 A  = FP.a[fi] * hasFace;
             float4 Bp = FP.b[fi] * hasFace;
             float4 Cp = FP.c[fi] * hasFace;
             float4 Dp = FP.d[fi] * hasFace;
             float4 Hp = FP.h[fi] * hasFace;
+            float4 Ip = FP.i[fi] * hasFace;
+            float4 Jp = FP.j[fi] * hasFace;
 
             float flat = 1.0 - smoothstep(0.035, 0.11, length(lo - wide));
-            float skinR = skin * flat;
+            float beardGuard = 1.0;
+            if (Ip.w > 0.5) {
+                float darkHair = (1.0 - smoothstep(0.12, 0.36, lumaOf(res))) * smoothstep(0.025, 0.09, length(res - lo));
+                beardGuard = 1.0 - darkHair * 0.92;
+            }
+            float skinR = skin * flat * beardGuard;
 
             // 4a. High/low frequency skin retouch (RetouchHLFreqProcessSimple)
             if (skinR > 0.001) {
@@ -367,7 +423,10 @@ enum MetalShaders {
                     float meanVar = (v.r + v.g + v.b) / 3.0;
                     float wf = mix(1.0, 1.0 - meanVar / (meanVar + 0.1), 0.9);
                     float w = wf * p * retDeg;
-                    ref = mix(ref, newBase, w) + resHigh * clamp(A.y, 0.0, 1.0);
+                    // Exact frequency separation: blend toward smooth low-freq + scaled high-freq pores
+                    // so small skinSmooth never over-sharpens pores.
+                    float3 smoothTarget = newBase + resHigh * (clamp(A.y, 0.0, 1.0) * 0.72);
+                    ref = mix(ref, smoothTarget, w);
                 }
                 float3 diff = clamp(ref - src, HL_DIFF_MIN, HL_DIFF_MAX);
                 res = mix(src, src + diff, skinR);
@@ -391,8 +450,21 @@ enum MetalShaders {
                 res = fOut;
             }
 
-            // Skin tone uniformity
-            res = mix(res, lo, A.z * 0.22 * skinR);
+            // Skin tone uniformity, skin-only temperature & porcelain skin glow
+            res = mix(res, lo, A.z * 0.24 * skinR);
+            if (abs(Jp.z) > 0.001 && skin > 0.001) {
+                float sTemp = clamp(Jp.z, -1.0, 1.0) * skin;
+                res.r += sTemp * 0.085;
+                res.b -= sTemp * 0.085;
+                res.g += sTemp * 0.015;
+            }
+            if (Jp.w > 0.001 && skin > 0.001) {
+                float sg = clamp(Jp.w, 0.0, 1.0) * skin;
+                float sl = lumaOf(res);
+                float protect = 1.0 - smoothstep(0.75, 0.96, sl);
+                float3 glowSkin = clamp(res * 1.12 + float3(0.04, 0.036, 0.032), 0.0, 1.0);
+                res = applyLayerBlend(2, res, glowSkin, sg * 0.28 * protect);
+            }
 
             // Redness reduction
             float red = max(0.0, res.r - 0.5 * (res.g + res.b));
@@ -420,13 +492,41 @@ enum MetalShaders {
                 res += hCrease * neckAmt * 0.012;
             }
 
-            // 4d. Under-eye & under-chin shadows
+            // 4d. Under-eye (calibrated for both bright studio & dim photos), eye-bags, forehead & lip wrinkles
             float4 und = uUnder.sample(SMP, uv);
             float lum0 = lumaOf(res);
             float ue = clamp(und.r, 0.0, 1.0) * Bp.x;
             if (ue > 0.001) {
-                res += (1.0 - smoothstep(0.0, 0.5, lum0)) * ue * 0.22;
-                res.b -= ue * 0.03;
+                float localDip = max(0.0, lumaOf(wide) - lum0);
+                float shadowGate = 1.0 - smoothstep(0.15, 0.85, lum0);
+                res = mix(res, max(res, wide), clamp(localDip * 6.0, 0.0, 0.75) * ue * 0.65);
+                res += (shadowGate * 0.14 + localDip * 0.45) * ue;
+                res.b -= ue * 0.022;
+            }
+            // Eye bags (lower trough below aegyo-sal, stereo.a)
+            float bagAmt = clamp(st.a, 0.0, 1.0) * clamp(Ip.y, 0.0, 1.0);
+            if (bagAmt > 0.001) {
+                float localDipB = max(0.0, lumaOf(wide) - lum0);
+                float trough = smoothstep(0.0, 0.030, localDipB);
+                res = mix(res, wide, trough * bagAmt * 0.72);
+                res += (1.0 - smoothstep(0.12, 0.82, lum0)) * bagAmt * 0.11;
+            }
+            // Forehead & glabella horizontal creases (makeup.a)
+            float fhWrAmt = clamp(mk.a, 0.0, 1.0) * clamp(Ip.x, 0.0, 1.0) * skin;
+            if (fhWrAmt > 0.001) {
+                float3 upF = uPrev.sample(SMP, uv + float2(0.0, -uTexel.y * 3.5)).rgb;
+                float3 dnF = uPrev.sample(SMP, uv + float2(0.0,  uTexel.y * 3.5)).rgb;
+                float3 vRef = 0.5 * (upF + dnF);
+                float hLine = smoothstep(0.004, 0.028, lumaOf(vRef - res));
+                res = mix(res, mix(wide, vRef, 0.6), hLine * fhWrAmt * 0.85);
+                res += hLine * fhWrAmt * 0.012;
+            }
+            // Lip vertical creases & dry flakes (makeup.r)
+            float lipWrAmt = clamp(mk.r, 0.0, 1.0) * clamp(Ip.z, 0.0, 1.0);
+            if (lipWrAmt > 0.001) {
+                float3 smoothLip = mix(res, lo, lipWrAmt * 0.55);
+                float flake = smoothstep(0.03, 0.14, abs(lumaOf(res - lo)));
+                res = mix(smoothLip, lo, flake * lipWrAmt * 0.45);
             }
             float chinMask = clamp(und.g, 0.0, 1.0) * Dp.x;
             if (chinMask > 0.001) {
@@ -470,12 +570,13 @@ enum MetalShaders {
             float4 st = uStereo.sample(SMP, uv);
 
             float hasFace = 0.0;
-            int fi = faceIndexFromCode(uFaceIdx.sample(SMP, uv).r, hasFace);
+            int fi = faceIndexFromCode(uFaceIdx.sample(SMP_NEAREST, uv).r, hasFace);
             float4 Bp = FP.b[fi] * hasFace;
             float4 Ep = FP.e[fi] * hasFace;
             float4 Fp = FP.f[fi] * hasFace;
             float4 Gp = FP.g[fi] * hasFace;
             float4 Hp = FP.h[fi] * hasFace;
+            float4 Jp = FP.j[fi] * hasFace;
 
             int mkMode = int(clamp(Hp.w + 0.5, 0.0, 5.0)); // 0=auto, 1=Normal, 2=Multiply, 3=Screen, 4=Darken, 5=Lighten
             int mulMode = (mkMode == 0) ? 1 : (mkMode - 1);
@@ -528,6 +629,15 @@ enum MetalShaders {
                 res = applyLayerBlend(3, res, darkLash, lashAmt * 0.36); // Darken
             }
 
+            // 5b2. Eyebrow richness & definition (brow mask packed in uFaceIdx.g, sampled smoothly)
+            float browMask = clamp(uFaceIdx.sample(SMP, uv).g, 0.0, 1.0);
+            float browAmt = clamp(Jp.y, 0.0, 1.0) * browMask;
+            if (browAmt > 0.001) {
+                float hairTone = 1.0 - smoothstep(0.35, 0.78, lumaOf(res));
+                float3 richBrow = mix(res * 0.62, float3(0.16, 0.13, 0.12), 0.35);
+                res = applyLayerBlend(1, res, richBrow, browAmt * (0.28 + 0.30 * hairTone)); // Multiply
+            }
+
             // 5c. EyeWhiten (sclera mask m.a: remove yellow/red veins and brighten gently)
             float eyeWhitenAmt = clamp(Gp.y, 0.0, 1.0) * clamp(m.a, 0.0, 1.0);
             if (eyeWhitenAmt > 0.001) {
@@ -562,6 +672,15 @@ enum MetalShaders {
                 }
                 float w = clamp(max(eyeMask * max(Bp.y, Bp.z) * 1.25, irisMask * irisAmt), 0.0, 1.0);
                 res = mix(res, clamp(eyeC, 0.0, 1.0), w);
+            }
+
+            // 5d2. Red-eye flash removal (pupil/iris mask und.b)
+            float redEyeAmt = clamp(Jp.x, 0.0, 1.0) * irisMask;
+            if (redEyeAmt > 0.001) {
+                float redEx = max(0.0, res.r - 0.55 * (res.g + res.b));
+                float isRed = smoothstep(0.05, 0.22, redEx);
+                float neutralPupil = min(res.g, res.b) * 0.72;
+                res = mix(res, float3(neutralPupil), isRed * redEyeAmt * 0.92);
             }
 
             // 5e. Teeth whitening & TeethRefine (inter-tooth gap softening via horizontal neighbors)
@@ -599,8 +718,21 @@ enum MetalShaders {
                 res = mix(res, lo, stray * strand * 0.55);
             }
 
-            // 5h. HairGloss (Screen sheen on hair mid-highlights) & HairSeam (crown parting fill)
+            // 5h. HairGloss, HairSmooth, GrayHairRemove & HairSeam
             float hairMask = clamp(sc.g, 0.0, 1.0);
+            float hairSmoothAmt = clamp(U.hairSmooth, 0.0, 1.0) * hairMask;
+            if (hairSmoothAmt > 0.001) {
+                float hEdge = 1.0 - smoothstep(0.06, 0.18, length(res - wide));
+                res = mix(res, lo, hairSmoothAmt * 0.48 * hEdge);
+            }
+            float grayHairAmt = clamp(U.grayHairRemove, 0.0, 1.0) * hairMask;
+            if (grayHairAmt > 0.001) {
+                float hlG = lumaOf(res);
+                float satG = (max(res.r, max(res.g, res.b)) - min(res.r, min(res.g, res.b)));
+                float silverStrand = smoothstep(0.06, 0.22, hlG - lumaOf(wide)) * (1.0 - smoothstep(0.08, 0.24, satG));
+                float3 darkHairTarget = min(wide, lo) * 0.82;
+                res = applyLayerBlend(3, res, darkHairTarget, silverStrand * grayHairAmt * 0.88);
+            }
             float hairGlossAmt = clamp(max(Hp.x, U.hairGlossGlobal), 0.0, 1.0) * hairMask;
             if (hairGlossAmt > 0.001) {
                 float hl = lumaOf(res);
@@ -617,7 +749,7 @@ enum MetalShaders {
                 res = applyLayerBlend(3, res, darkHair, scalp * hairSeamAmt * 0.78); // Darken
             }
 
-            // 5i. Hand / Body skin retouching (bodySkin channel sc.a, excluding face mask)
+            // 5i. Hand / Body skin retouching + Hand vein softening (bodySkin channel sc.a, excluding face mask)
             float bodySkin = clamp(sc.a, 0.0, 1.0) * (1.0 - clamp(m.r, 0.0, 1.0));
             float bodyAmt = clamp(U.bodySkinSmooth, 0.0, 1.0) * bodySkin;
             if (bodyAmt > 0.001) {
@@ -626,19 +758,41 @@ enum MetalShaders {
                 float3 bEven = mix(bSmooth, wide, bodyAmt * 0.16 * bFlat);
                 res = bEven;
             }
+            float veinAmt = clamp(U.handVeins, 0.0, 1.0) * bodySkin;
+            if (veinAmt > 0.001) {
+                // Veins appear as darker blue-green troughs relative to surrounding hand skin
+                float dipV = smoothstep(0.01, 0.06, lumaOf(wide - res));
+                float coolTint = smoothstep(-0.02, 0.06, (res.b + res.g) * 0.5 - res.r + 0.12);
+                res = mix(res, wide, dipV * (0.55 + 0.45 * coolTint) * veinAmt * 0.78);
+            }
 
-            // 5j. Clothes wrinkle smoothing
-            float clothes = clamp(sc.b, 0.0, 1.0) * clamp(U.clothesSmooth, 0.0, 1.0);
+            // 5j. Clothes wrinkle smoothing, lint/dust removal, and chroma-only moire suppression
+            float clothesMask = clamp(sc.b, 0.0, 1.0);
+            float clothes = clothesMask * clamp(U.clothesSmooth, 0.0, 1.0);
             if (clothes > 0.001) {
                 float3 smoothC = mix(res, wide, 0.55);
                 smoothC += (res - lo) * 0.32;
                 res = mix(res, smoothC, clothes);
             }
+            float lintAmt = clothesMask * clamp(U.clothesLint, 0.0, 1.0);
+            if (lintAmt > 0.001) {
+                // Suppress bright/dark small speck outliers (lint/dust/hair on garments)
+                float speck = smoothstep(0.06, 0.20, length(res - lo));
+                res = mix(res, lo, speck * lintAmt * 0.88);
+            }
+            float moireAmt = clothesMask * clamp(U.clothesMoire, 0.0, 1.0);
+            if (moireAmt > 0.001) {
+                // Chroma-only smoothing preserves sharp fabric weave luminance while killing rainbow moire
+                float lCur = lumaOf(res);
+                float lWide = max(lumaOf(wide), 1e-4);
+                float3 chromaSmooth = clamp(wide * (lCur / lWide), 0.0, 1.0);
+                res = mix(res, chromaSmooth, moireAmt * 0.85);
+            }
 
             return float4(clamp(res, 0.0, 1.0), 1.0);
         }
 
-        // ======================= Pass 6: LensBlur Bokeh, Studio Light, Glow, Grade, RealGrain =======================
+        // ======================= Pass 6: LensBlur Bokeh, BgReplace, Studio Light, Glow, Pro Grade, HSL, RealGrain =======================
         fragment float4 fs_pass_final(VOut in [[stage_in]],
             texture2d<float> uPrev     [[texture(0)]],
             texture2d<float> uBlur     [[texture(1)]],
@@ -647,7 +801,9 @@ enum MetalShaders {
             texture2d<float> uSrc      [[texture(4)]],
             texture2d<float> uScene    [[texture(5)]],
             texture2d<float> uNoise    [[texture(6)]],
-            constant CompU& U          [[buffer(0)]]) {
+            texture2d<float> uBgTex    [[texture(7)]],
+            constant CompU& U          [[buffer(0)]],
+            constant HSL& H            [[buffer(1)]]) {
 
             float2 uv = in.uv;
             float2 uTexel = float2(U.texelx, U.texely);
@@ -664,59 +820,129 @@ enum MetalShaders {
             float4 sc = uScene.sample(SMP, uv);
             float personMask = clamp(sc.r, 0.0, 1.0);
             float hairMask = clamp(sc.g, 0.0, 1.0);
-            float personW = smoothstep(0.30, 0.62, max(personMask, hairMask * 0.92));
+            float feather = clamp(U.bgEdgeFeather, 0.0, 1.0);
+            float pLo = mix(0.28, 0.42, feather);
+            float pHi = mix(0.62, 0.72, feather);
+            float personW = smoothstep(pLo, pHi, max(personMask, hairMask * 0.92));
 
-            // 6a. White balance & global colour grade
+            // 6a. White balance & pro colour grade (Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Dehaze, Vibrance, Texture, Clarity)
             col.r += U.temp * 0.16;
             col.b -= U.temp * 0.16;
             col.g += U.tint * 0.10;
             col.r -= U.tint * 0.05;
             col.b -= U.tint * 0.05;
             col *= exp2(U.exposure);
+
+            // Dehaze (dark-channel atmospheric contrast & saturation recovery)
+            if (abs(U.dehaze) > 0.001) {
+                float darkC = min(col.r, min(col.g, col.b));
+                float haze = smoothstep(0.15, 0.95, darkC);
+                col = (col - haze * U.dehaze * 0.14) * (1.0 + U.dehaze * 0.22);
+            }
+
+            // Vibrance (skin-protected smart saturation boost for muted colors)
+            if (abs(U.vibrance) > 0.001) {
+                float mxV = max(col.r, max(col.g, col.b));
+                float mnV = min(col.r, min(col.g, col.b));
+                float curSat = mxV > 1e-4 ? (mxV - mnV) / mxV : 0.0;
+                float lv = lumaOf(col);
+                float vibW = (1.0 - curSat) * (1.0 - 0.55 * skin);
+                col = mix(float3(lv), col, clamp(1.0 + U.vibrance * 0.85 * vibW, 0.0, 2.0));
+            }
+
             float lg = lumaOf(col);
             col = mix(float3(lg), col, clamp(1.0 + U.sat, 0.0, 2.0));
             col = (col - 0.42) * (1.0 + U.contrast * 0.65) + 0.42;
             float lg2 = lumaOf(col);
             col += U.highlights * smoothstep(0.5, 1.0, lg2) * 0.28;
             col += U.shadows * (1.0 - smoothstep(0.0, 0.5, lg2)) * 0.22;
+            col += U.whites * smoothstep(0.72, 1.0, lg2) * 0.24;
+            col += U.blacks * (1.0 - smoothstep(0.0, 0.28, lg2)) * 0.20;
             col += (col - lo) * U.clarity * 0.9 * (1.0 - 0.55 * skin);
+            if (abs(U.textureAmt) > 0.001) {
+                float3 fineHi = col - mix(lo, col, 0.5);
+                col += fineHi * U.textureAmt * 1.15 * (1.0 - 0.35 * skin);
+            }
             col = clamp(col, 0.0, 1.0);
 
-            // 6b. Background: Disc-kernel LensBlur bokeh + dim + neutral clean
-            float bokehAmt = max(clamp(U.bgBlur, 0.0, 1.0), clamp(U.lensBlur, 0.0, 1.0));
-            if (bokehAmt + U.bgDim + U.bgClean > 0.001) {
-                float3 bg = col;
-                if (bokehAmt > 0.001 && personW < 0.995) {
-                    // 16-tap Vogel disc kernel with foreground bleed rejection
-                    float maxRadPx = (4.0 + 18.0 * bokehAmt) * (max(uSize.x, uSize.y) / 1200.0);
-                    float2 radUV = float2(maxRadPx * uTexel.x, maxRadPx * uTexel.y);
-                    float3 acc = float3(0.0);
-                    float wSum = 0.0;
-                    for (int k = 0; k < 16; k++) {
-                        float fk = float(k) + 0.5;
-                        float r = sqrt(fk / 16.0);
-                        float theta = fk * 2.39996323; // golden angle
-                        float2 off = float2(cos(theta), sin(theta)) * r * radUV;
-                        float2 suv = clamp(uv + off, 0.0, 1.0);
-                        float sp = uScene.sample(SMP, suv).r;
-                        // Reject samples that land inside the foreground subject
-                        float bgWeight = 1.0 - smoothstep(0.25, 0.60, sp);
-                        float3 scCol = uPrev.sample(SMP, suv).rgb;
-                        // Preserve bokeh highlight discs slightly when lensBlur is active
-                        float hiBoost = 1.0 + clamp(U.lensBlur, 0.0, 1.0) * smoothstep(0.72, 0.96, lumaOf(scCol)) * 0.65;
-                        float w = bgWeight * hiBoost;
-                        acc += scCol * w;
-                        wSum += w;
+            // 6a2. 8-Band HSL Color Mixer (Red, Orange, Yellow, Green, Aqua, Blue, Purple, Magenta)
+            float hslEnergy = 0.0;
+            for (int k = 0; k < 8; k++) {
+                hslEnergy += abs(H.band[k].x) + abs(H.band[k].y) + abs(H.band[k].z);
+            }
+            if (hslEnergy > 0.001) {
+                float3 hsl = rgb2hsl(col);
+                float satGate = smoothstep(0.03, 0.14, hsl.y);
+                if (satGate > 0.001) {
+                    const float centers[8] = { 0.0, 0.0833, 0.1667, 0.3333, 0.5000, 0.6667, 0.7778, 0.8889 };
+                    const float widths[8]  = { 0.095, 0.085, 0.11,   0.14,   0.14,   0.12,   0.11,   0.11 };
+                    float dH = 0.0, dS = 0.0, dL = 0.0;
+                    for (int k = 0; k < 8; k++) {
+                        float dist = abs(hsl.x - centers[k]);
+                        dist = min(dist, 1.0 - dist);
+                        float w = max(0.0, 1.0 - dist / widths[k]);
+                        w = w * w * (3.0 - 2.0 * w);
+                        dH += H.band[k].x * w;
+                        dS += H.band[k].y * w;
+                        dL += H.band[k].z * w;
                     }
-                    float3 discBg = (wSum > 0.05) ? (acc / wSum) : wide;
-                    // Blend smooth wide blur underneath so strong bokeh has zero ringing
-                    float3 bokehBg = mix(discBg, wide, 0.25 * clamp(U.bgBlur, 0.0, 1.0));
-                    bg = mix(col, bokehBg, bokehAmt * 0.94);
+                    hsl.x = fract(hsl.x + dH * 0.085 * satGate);
+                    hsl.y = clamp(hsl.y * (1.0 + dS * 0.90 * satGate), 0.0, 1.0);
+                    hsl.z = clamp(hsl.z + dL * 0.25 * satGate * (1.0 - abs(2.0 * hsl.z - 1.0)), 0.0, 1.0);
+                    col = hsl2rgb(hsl);
                 }
-                bg *= 1.0 - clamp(U.bgDim, 0.0, 1.0) * 0.55;
-                float3 neutral = float3(lumaOf(bg)) * 0.95 + 0.015;
-                bg = mix(bg, neutral, clamp(U.bgClean, 0.0, 1.0) * 0.75);
-                col = mix(bg, col, personW);
+            }
+
+            // 6b. Background Replacement (Solid / Studio Gradient / Custom Image) OR Bokeh / Dim / Clean
+            int bgMode = int(clamp(U.bgReplaceMode + 0.5, 0.0, 3.0));
+            if (bgMode > 0 && personW < 0.995) {
+                float3 newBg;
+                if (bgMode == 1) {
+                    newBg = float3(U.bgColorR, U.bgColorG, U.bgColorB);
+                } else if (bgMode == 2) {
+                    float rad = clamp(length((uv - float2(0.5, 0.38)) * float2(1.15, 1.0)) * 1.25, 0.0, 1.0);
+                    newBg = mix(float3(U.bgColorR, U.bgColorG, U.bgColorB),
+                                float3(U.bgColor2R, U.bgColor2G, U.bgColor2B), smoothstep(0.0, 1.0, rad));
+                } else {
+                    newBg = uBgTex.sample(SMP, uv).rgb;
+                }
+                // Subtle edge decontamination in hair/shoulder transition band
+                float edgeBand = personW * (1.0 - personW) * 4.0;
+                float3 fgClean = mix(col, mix(col, newBg, 0.12), edgeBand * (0.3 + 0.5 * feather));
+                col = mix(newBg, fgClean, personW);
+            } else {
+                float bokehAmt = max(clamp(U.bgBlur, 0.0, 1.0), clamp(U.lensBlur, 0.0, 1.0));
+                if (bokehAmt + U.bgDim + U.bgClean > 0.001) {
+                    float3 bg = col;
+                    if (bokehAmt > 0.001 && personW < 0.995) {
+                        // 16-tap Vogel disc kernel with foreground bleed rejection
+                        float maxRadPx = (4.0 + 18.0 * bokehAmt) * (max(uSize.x, uSize.y) / 1200.0);
+                        float2 radUV = float2(maxRadPx * uTexel.x, maxRadPx * uTexel.y);
+                        float3 acc = float3(0.0);
+                        float wSum = 0.0;
+                        for (int k = 0; k < 16; k++) {
+                            float fk = float(k) + 0.5;
+                            float r = sqrt(fk / 16.0);
+                            float theta = fk * 2.39996323; // golden angle
+                            float2 off = float2(cos(theta), sin(theta)) * r * radUV;
+                            float2 suv = clamp(uv + off, 0.0, 1.0);
+                            float sp = uScene.sample(SMP, suv).r;
+                            float bgWeight = 1.0 - smoothstep(0.25, 0.60, sp);
+                            float3 scCol = uPrev.sample(SMP, suv).rgb;
+                            float hiBoost = 1.0 + clamp(U.lensBlur, 0.0, 1.0) * smoothstep(0.72, 0.96, lumaOf(scCol)) * 0.65;
+                            float w = bgWeight * hiBoost;
+                            acc += scCol * w;
+                            wSum += w;
+                        }
+                        float3 discBg = (wSum > 0.05) ? (acc / wSum) : wide;
+                        float3 bokehBg = mix(discBg, wide, 0.25 * clamp(U.bgBlur, 0.0, 1.0));
+                        bg = mix(col, bokehBg, bokehAmt * 0.94);
+                    }
+                    bg *= 1.0 - clamp(U.bgDim, 0.0, 1.0) * 0.55;
+                    float3 neutral = float3(lumaOf(bg)) * 0.95 + 0.015;
+                    bg = mix(bg, neutral, clamp(U.bgClean, 0.0, 1.0) * 0.75);
+                    col = mix(bg, col, personW);
+                }
             }
 
             // 6c. Studio key & rim light (highlight-protected Screen/Normal/Lighten)

@@ -12,6 +12,9 @@
 #if canImport(ORTShim)
 import Foundation
 import CoreGraphics
+#if canImport(Vision)
+import Vision
+#endif
 
 final class OnnxDetector: PortraitDetecting, @unchecked Sendable {
     private let det: OrtSession        // face_detector  [1,128,128,3] -> reg[1,896,16], cls[1,896,1]
@@ -55,13 +58,67 @@ final class OnnxDetector: PortraitDetecting, @unchecked Sendable {
 
     func detectFaces(_ image: CGImage) throws -> [DetectedFace] {
         guard let img = RGBAImage(image) else { return [] }
-        let dets = try runDetector(img)
+        var dets = try runDetector(img)
+        #if canImport(Vision)
+        // Supplement 128x128 BlazeFace with full-res Apple Vision face rectangles so
+        // small / distant faces in large group photos (up to 32 people) are caught too.
+        let visionExtras = detectVisionSupplement(image, existing: dets)
+        if !visionExtras.isEmpty {
+            dets = weightedNMS(dets + visionExtras, iouThresh: 0.35)
+        }
+        #endif
         var faces: [DetectedFace] = []
         for d in dets.prefix(DetectConfig.maxFaces) {
             if let f = try meshFace(img, det: d) { faces.append(f) }
         }
         return Detection.sortedByArea(faces)
     }
+
+    #if canImport(Vision)
+    private func detectVisionSupplement(_ image: CGImage, existing: [FaceBox]) -> [FaceBox] {
+        let req = VNDetectFaceRectanglesRequest()
+        let handler = VNImageRequestHandler(cgImage: image, options: [:])
+        do {
+            try handler.perform([req])
+        } catch {
+            return []
+        }
+        guard let obs = req.results, !obs.isEmpty else { return [] }
+        var extras: [FaceBox] = []
+        for o in obs {
+            let bb = o.boundingBox // Vision: normalized bottom-left origin
+            let w = Float(bb.width)
+            let h = Float(bb.height)
+            guard w > 0.008 && h > 0.008 else { continue }
+            let cx = Float(bb.midX)
+            let cy = Float(1.0 - bb.midY) // convert to top-left origin
+            // Estimate horizontal eye line using roll angle if available
+            let roll = o.roll?.doubleValue ?? 0
+            let eyeDx = Float(cos(roll)) * w * 0.20
+            let eyeDy = Float(sin(roll)) * w * 0.20
+            let eyeY = cy - h * 0.14
+            let kp0 = (cx - eyeDx, eyeY - eyeDy)
+            let kp1 = (cx + eyeDx, eyeY + eyeDy)
+            let cand = FaceBox(
+                score: min(0.85, max(0.55, o.confidence)),
+                cx: cx, cy: cy, w: w, h: h,
+                kps: [kp0, kp1, (cx, cy), (cx, cy + h * 0.22), (cx - w * 0.45, eyeY), (cx + w * 0.45, eyeY)]
+            )
+            // Keep only faces not already covered by BlazeFace
+            let overlaps = existing.contains { ex in
+                let ax1 = ex.cx - ex.w/2, ay1 = ex.cy - ex.h/2, ax2 = ex.cx + ex.w/2, ay2 = ex.cy + ex.h/2
+                let bx1 = cand.cx - cand.w/2, by1 = cand.cy - cand.h/2, bx2 = cand.cx + cand.w/2, by2 = cand.cy + cand.h/2
+                let iw = max(0, min(ax2, bx2) - max(ax1, bx1))
+                let ih = max(0, min(ay2, by2) - max(ay1, by1))
+                let inter = iw * ih
+                let ua = ex.w * ex.h + cand.w * cand.h - inter
+                return ua > 0 && (inter / ua) > 0.30
+            }
+            if !overlaps { extras.append(cand) }
+        }
+        return extras
+    }
+    #endif
 
     func segment(_ image: CGImage) throws -> SegmentationMask? {
         guard let img = RGBAImage(image) else { return nil }

@@ -35,8 +35,11 @@ enum SelfTest {
         step("SkinDB + Grease") { testSkinDBAndGrease() }
         step("PyramidInpainter") { testPyramidInpainter() }
         step("Masks + FaceParsing") { testMasksAndFaceParsing() }
+        step("Presets + HeadSize Warp") { testPresetsAndHeadSize() }
+        step("EXIF + Histogram + Profiles") { testExifHistogramProfiles() }
+        step("Crop + Rotate + AutoLevel") { testCropTransform() }
         #if canImport(Metal)
-        step("Metal 6-pass GPU") { testMetalMultiPass() }
+        step("Metal 6-pass GPU + Cache") { testMetalMultiPass() }
         #endif
         print("selftest: passed=\(passed) failed=\(failed)")
         return failed == 0 ? 0 : 1
@@ -150,6 +153,117 @@ enum SelfTest {
         #endif
     }
 
+    private static func testPresetsAndHeadSize() {
+        #if canImport(Metal)
+        let img = makeTestImage(w: 128, h: 128)
+        let stats = Presets.analyzeStats(img)
+        check(stats.meanLuma > 0.2 && stats.meanLuma < 0.9, "Presets.analyzeStats computes bounded luma")
+
+        // Built-in studio_clean resolves portrait params when hasFace=true and strips them when hasFace=false
+        let clean = Presets.builtIn.first(where: { $0.id == "studio_clean" })!
+        let withFace = Presets.resolve(clean, stats: stats, hasFace: true)
+        let noFace = Presets.resolve(clean, stats: stats, hasFace: false)
+        check((withFace.retouch["skinSmooth"] ?? 0) > 0 && withFace.pyramid > 0, "studio_clean populates face retouch & pyramid")
+        check(noFace.retouch.isEmpty && noFace.warp.isEmpty && noFace.pyramid == 0, "hasFace=false strips face params")
+
+        // One-Click Auto resolves valid exposure/contrast/retouch
+        let auto = Presets.builtIn.first(where: { $0.isAuto })!
+        let autoRes = Presets.resolve(auto, stats: stats, hasFace: true)
+        check(autoRes.globals["exposure"] != nil && (autoRes.retouch["skinSmooth"] ?? 0) > 0, "One-Click Auto resolves globals + portrait")
+
+        // headSize warp produces radial scale splats with opposing sign for -50 / +50
+        let faces = (try? SyntheticDetector().detectFaces(img)) ?? []
+        let lm = Detection.facesForWarp(faces)
+        let shrink = Warp.buildWarpSplats(lm, params: .uniform(["headSize": -50]))
+        let grow = Warp.buildWarpSplats(lm, params: .uniform(["headSize": 50]))
+        check(shrink.count == 1 && shrink[0].scale < 0, "headSize=-50 emits negative radial scale splat")
+        check(grow.count == 1 && grow[0].scale > 0, "headSize=+50 emits positive radial scale splat")
+        #endif
+    }
+
+    private static func testExifHistogramProfiles() {
+        #if canImport(Metal)
+        // Build a 4x2 test image with bright red at visual top-left (x=0, y=0) and blue elsewhere
+        var rgba = [UInt8](repeating: 255, count: 4 * 2 * 4)
+        for y in 0..<2 {
+            for x in 0..<4 {
+                let i = (y * 4 + x) * 4
+                if x == 0 && y == 0 {
+                    rgba[i] = 250; rgba[i+1] = 10; rgba[i+2] = 10
+                } else {
+                    rgba[i] = 20; rgba[i+1] = 40; rgba[i+2] = 220
+                }
+            }
+        }
+        let img = try! Pipeline.rgbaToCG(rgba, width: 4, height: 2)
+
+        // Orientation 6 (90 CW): 4x2 -> 2x4, top-left (0,0) moves to top-right (1,0)
+        let rotCW = Presets.orientImage(img, orientation: 6)
+        check(rotCW.width == 2 && rotCW.height == 4, "EXIF orientation 6 swaps 4x2 -> 2x4")
+        let cwPx = try! Pipeline.cgToRGBA(rotCW)
+        let trIdx = (0 * 2 + 1) * 4
+        check(cwPx[trIdx] > 200 && cwPx[trIdx + 2] < 50, "EXIF orientation 6 maps top-left red to top-right")
+
+        // Orientation 8 (90 CCW): 4x2 -> 2x4, top-left (0,0) moves to bottom-left (0,3)
+        let rotCCW = Presets.orientImage(img, orientation: 8)
+        check(rotCCW.width == 2 && rotCCW.height == 4, "EXIF orientation 8 swaps 4x2 -> 2x4")
+        let ccwPx = try! Pipeline.cgToRGBA(rotCCW)
+        let blIdx = (3 * 2 + 0) * 4
+        check(ccwPx[blIdx] > 200 && ccwPx[blIdx + 2] < 50, "EXIF orientation 8 maps top-left red to bottom-left")
+
+        // Orientation 3 (180): 4x2 -> 4x2, top-left (0,0) moves to bottom-right (3,1)
+        let rot180 = Presets.orientImage(img, orientation: 3)
+        let px180 = try! Pipeline.cgToRGBA(rot180)
+        let brIdx = (1 * 4 + 3) * 4
+        check(px180[brIdx] > 200 && px180[brIdx + 2] < 50, "EXIF orientation 3 maps top-left red to bottom-right")
+
+        // Histogram computation
+        let hist = Presets.computeHistogram(makeTestImage(w: 128, h: 128))
+        check(hist.r.count == 64 && hist.luma.contains(where: { $0 > 0.5 }), "Presets.computeHistogram returns populated 64-bin curves")
+
+        // Subject profiles
+        let male = Presets.subjectProfileRecipe(.male)
+        let female = Presets.subjectProfileRecipe(.female)
+        let child = Presets.subjectProfileRecipe(.child)
+        check((male.retouch["skinTexture"] ?? 0) > (female.retouch["skinTexture"] ?? 0), "Male profile preserves stronger skinTexture than female")
+        check(child.warp.isEmpty, "Child profile applies zero facial warp")
+        #endif
+    }
+
+    private static func testCropTransform() {
+        #if canImport(Metal)
+        let img = makeTestImage(w: 200, h: 100)
+        // 1. Centered 1:1 square crop yields 100x100
+        var t = CropTransform()
+        t.applyCenteredAspect(.square, imageWidth: 200, imageHeight: 100)
+        let sq = CropTransform.apply(img, transform: t)
+        check(sq.width == 100 && sq.height == 100, "CropTransform 1:1 produces 100x100 (got \(sq.width)x\(sq.height))")
+
+        // 2. Passport 3.5:4.5 crop produces exact aspect ratio
+        var tp = CropTransform()
+        tp.applyCenteredAspect(.passport, imageWidth: 200, imageHeight: 100)
+        let pp = CropTransform.apply(img, transform: tp)
+        let ratio = Double(pp.width) / Double(max(1, pp.height))
+        check(abs(ratio - 3.5 / 4.5) < 0.03, String(format: "CropTransform passport aspect ~0.778 (got %.3f)", ratio))
+
+        // 3. 90-degree rotation swaps dimensions
+        var tr = CropTransform(); tr.quarterTurns = 1
+        let rot = CropTransform.apply(img, transform: tr)
+        check(rot.width == 100 && rot.height == 200, "CropTransform 90-deg turn swaps 200x100 -> 100x200")
+
+        // 4. Fine straighten rotation keeps dimensions & leaves no black corners
+        var ts = CropTransform(); ts.rotationDegrees = 12.0
+        let str = CropTransform.apply(img, transform: ts)
+        let strPx = try! Pipeline.cgToRGBA(str)
+        check(str.width == 200 && str.height == 100 && strPx[0] > 80, "Fine rotation fills corners with zero black wedges")
+
+        // 5. Auto eye-level angle returns near 0 for level synthetic face
+        let faces = (try? SyntheticDetector().detectFaces(img)) ?? []
+        let deg = CropTransform.autoEyeLevelAngle(faces: faces, imageWidth: 200, imageHeight: 100)
+        check(abs(deg) < 2.0, String(format: "autoEyeLevelAngle near 0 for level face (got %.2f)", deg))
+        #endif
+    }
+
     #if canImport(Metal)
     private static func makeTestImage(w: Int, h: Int) -> CGImage {
         var rgba = [UInt8](repeating: 255, count: w * h * 4)
@@ -197,6 +311,121 @@ enum SelfTest {
                 if abs(Int(origRGBA[i]) - Int(styledRGBA[i])) > 2 { changed += 1 }
             }
             check(changed > 100, "Metal 6-pass full studio suite applies measurable changes (changed=\(changed))")
+
+            // 3. HairGlossGlobal brightens hair pixels outside face bbox (faceIdx = 0, sc.g = 1)
+            let hairImg = makeTestImage(w: 128, h: 128)
+            let hairSeg = SegData(
+                width: 32, height: 32,
+                person: [Float](repeating: 1.0, count: 1024),
+                hair: [Float](repeating: 1.0, count: 1024),
+                clothes: [Float](repeating: 0.0, count: 1024),
+                bodySkin: [Float](repeating: 0.0, count: 1024))
+            let hairBmp = MaskRasterizer.build(faces: [], seg: hairSeg)
+            let hairCache = FaceROICache(faces: [], segmentation: nil, parsings: [], maskBitmaps: hairBmp, detectorName: "HairTest")
+            var pGloss = PipelineParams()
+            pGloss.globals = ["hairGlossGlobal": 90]
+            let glossOut = try pipeline.process(hairImg, cache: hairCache, params: pGloss)
+            let hairOrig = try Pipeline.cgToRGBA(hairImg)
+            let hairAfter = try Pipeline.cgToRGBA(glossOut)
+            var brighterHair = 0
+            for i in stride(from: 0, to: hairOrig.count, by: 4) {
+                if Int(hairAfter[i]) > Int(hairOrig[i]) + 1 { brighterHair += 1 }
+            }
+            check(brighterHair > 1000, "hairGlossGlobal brightens hair matte outside face bbox (brighter=\(brighterHair))")
+
+            // 4. Warm GPU session + TargetPool cache determinism & latency check (1024x1024)
+            let hiImg = makeTestImage(w: 1024, h: 1024)
+            let hiCache = try pipeline.prepareCache(hiImg, detector: SyntheticDetector(), detectorName: "Perf")
+            var pWarm = PipelineParams()
+            pWarm.facesRetouch = [["skinSmooth": 45, "foggySmooth": 40, "skinDB": 30, "greaseRemove": 35]]
+            pWarm.globals = ["exposure": 8, "contrast": 10, "glow": 20]
+            pWarm.pyramidBlemish = 35
+            let tCold0 = CFAbsoluteTimeGetCurrent()
+            let r1 = try pipeline.process(hiImg, cache: hiCache, params: pWarm)
+            let coldMs = (CFAbsoluteTimeGetCurrent() - tCold0) * 1000
+            let tWarm0 = CFAbsoluteTimeGetCurrent()
+            let r2 = try pipeline.process(hiImg, cache: hiCache, params: pWarm)
+            let warmMs = (CFAbsoluteTimeGetCurrent() - tWarm0) * 1000
+            let rgba1 = try Pipeline.cgToRGBA(r1)
+            let rgba2 = try Pipeline.cgToRGBA(r2)
+            check(rgba1 == rgba2, "Warm GPU/inpaint cache produces bit-identical frame")
+            check(warmMs < coldMs, String(format: "Warm GPU cache faster than cold (warm=%.1fms cold=%.1fms)", warmMs, coldMs))
+            print(String(format: "    [perf 1024x1024] cold=%.1f ms -> warm=%.1f ms (%.1fx speedup)", coldMs, warmMs, coldMs / max(0.1, warmMs)))
+
+            // 5. 32-face simultaneous uniform packing & faceIdx round-trip (step=7, 0..31)
+            var allRoundTrip = true
+            for idx in 0..<MetalRenderer.maxFaces {
+                let encoded = Float((idx + 1) * MaskRasterizer.faceIndexSteps) / 255.0
+                let hasFace = encoded >= 0.013
+                let decoded = Int(min(32.0, max(1.0, (encoded * (255.0 / 7.0) + 0.5).rounded(.down)))) - 1
+                if !hasFace || decoded != idx { allRoundTrip = false; break }
+            }
+            check(MetalRenderer.maxFaces == 32 && allRoundTrip, "All 32 faceIdx codes (0..31) round-trip without collision")
+
+            var thirtyTwo: [[String: Double]] = []
+            for i in 0..<32 {
+                thirtyTwo.append(["skinSmooth": Double(i * 3), "lipMakeup": Double((i + 1) * 2)])
+            }
+            let packed32 = MetalUniforms.buildFaceUniforms(thirtyTwo)
+            check(packed32.count == 1280, "32-face uniforms pack to 1280 floats (10 blocks A..J)")
+            check(approx(Double(packed32[31 * 4 + 0]), 93.0 / 100.0, 1e-3), "Face[31] skinSmooth packed at slot 31")
+
+            // 6. Calibration & Deep-Parity Checks:
+            // 6a. Exact frequency separation: skinSmooth=25, skinTexture=55 must smooth (never over-sharpen)
+            var noisy = [UInt8](repeating: 255, count: 128 * 128 * 4)
+            for y in 0..<128 {
+                for x in 0..<128 {
+                    let i = (y * 128 + x) * 4
+                    let pore = ((x + y) % 2 == 0) ? 10 : -10
+                    noisy[i] = UInt8(190 + pore); noisy[i+1] = UInt8(152 + pore); noisy[i+2] = UInt8(130 + pore)
+                }
+            }
+            let noisyImg = try Pipeline.rgbaToCG(noisy, width: 128, height: 128)
+            let noisyCache = try pipeline.prepareCache(noisyImg, detector: SyntheticDetector(), detectorName: "Calib")
+            var pFreq = PipelineParams()
+            pFreq.facesRetouch = [["skinSmooth": 35, "skinTexture": 55]]
+            let freqOut = try pipeline.process(noisyImg, cache: noisyCache, params: pFreq)
+            let freqPx = try Pipeline.cgToRGBA(freqOut)
+            var origVar = 0.0, afterVar = 0.0
+            for y in 48..<80 {
+                for x in 48..<80 {
+                    let i = (y * 128 + x) * 4
+                    origVar += abs(Double(noisy[i]) - 190.0)
+                    afterVar += abs(Double(freqPx[i]) - 190.0)
+                }
+            }
+            check(afterVar < origVar, String(format: "Calibrated FreqSep reduces micro-variance smoothly (orig=%.1f -> after=%.1f)", origVar, afterVar))
+
+            // 6b. New Evoto-parity warps: faceSymmetry, hairTopVolume, cheekbone, shoulderSlim
+            let symFaces = (try? SyntheticDetector().detectFaces(img)) ?? []
+            var asymLM = Detection.facesForWarp(symFaces)
+            if !asymLM.isEmpty && asymLM[0].count > 454 {
+                asymLM[0][234].x -= 0.035 // push left cheek out asymmetrically
+                let symSplats = Warp.buildWarpSplats(asymLM, params: .uniform([
+                    "faceSymmetry": 80, "hairTopVolume": 60, "cheekbone": 40, "shoulderSlim": 50
+                ]))
+                check(symSplats.count >= 8, "Deep parity warps emit symmetry/hair/cheek/shoulder splats (got \(symSplats.count))")
+            }
+
+            // 6c. Pro Grade (HSL 8-band, whites/blacks/dehaze/vibrance) + Solid Background Replacement
+            let bgSeg = SegData(
+                width: 32, height: 32,
+                person: (0..<1024).map { idx in
+                    let x = idx % 32, y = idx / 32
+                    return (x >= 10 && x <= 22 && y >= 10 && y <= 22) ? Float(1.0) : Float(0.0)
+                },
+                hair: nil, clothes: nil)
+            let bgBmp = MaskRasterizer.build(faces: [], seg: bgSeg)
+            let bgCache = FaceROICache(faces: [], segmentation: nil, parsings: [], maskBitmaps: bgBmp, detectorName: "BgTest")
+            var pBg = PipelineParams()
+            pBg.globals = [
+                "bgReplaceMode": 1, "bgColorR": 0.15, "bgColorG": 0.45, "bgColorB": 0.92,
+                "whites": 20, "blacks": -10, "dehaze": 25, "vibrance": 30, "hsl_0_s": 50,
+            ]
+            let bgOut = try pipeline.process(makeTestImage(w: 128, h: 128), cache: bgCache, params: pBg)
+            let bgPx = try Pipeline.cgToRGBA(bgOut)
+            // Corner pixel (background, person=0) must match replacement studio blue
+            check(bgPx[2] > 200 && bgPx[0] < 70, "BgReplace solid replaces background corner with studio blue (got \(bgPx[0]),\(bgPx[1]),\(bgPx[2]))")
         } catch {
             check(false, "Metal multi-pass threw error: \(error)")
         }

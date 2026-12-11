@@ -14,7 +14,7 @@ import CoreGraphics
 // MARK: - Config (matches the web detectors)
 
 enum DetectConfig {
-    static let maxFaces = 6
+    static let maxFaces = 32
     static let faceMinLandmarks = 400       // drop partial faces (<400 of 478)
     static let faceMaxSide = 1100
     static let poseMaxSide = 1100
@@ -87,12 +87,27 @@ struct FaceParsingMask {
 
 /// Cached per-photo analysis shared across live preview slider drags and full-res export.
 struct FaceROICache {
+    var id: UUID = UUID()
     var faces: [DetectedFace] = []
     var segmentation: SegmentationMask? = nil
     var parsings: [FaceParsingMask] = []
     var maskBitmaps: MaskBitmaps? = nil
     var detectorName: String = "none"
     var hasFaceParsing: Bool { !parsings.isEmpty }
+
+    /// Normalized (0..1) bounding box for each detected face (largest first).
+    func faceBounds() -> [CGRect] {
+        faces.map { face in
+            let bb = Warp.bbox(face.landmarks)
+            let padX = bb.w * 0.10
+            let padY = bb.h * 0.12
+            let x0 = max(0, bb.x0 - padX)
+            let y0 = max(0, bb.y0 - padY * 1.35)
+            let x1 = min(1, bb.x1 + padX)
+            let y1 = min(1, bb.y1 + padY * 0.75)
+            return CGRect(x: x0, y: y0, width: max(0.01, x1 - x0), height: max(0.01, y1 - y0))
+        }
+    }
 }
 
 /// Whole-body pose: 33 normalized landmarks (empty / present=false when none).

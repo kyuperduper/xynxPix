@@ -257,6 +257,141 @@ enum Warp {
                          -side * m.w * 0.075 * chinAmt, -m.h * 0.008 * chinAmt)
                 }
             }
+
+            // 8) head size (radial scale around head center, -50..50)
+            let headAmt = clamp((pms["headSize"] ?? 0) / 50, -1, 1)
+            if abs(headAmt) > 0.005 {
+                push(m.cx, m.cy - m.h * 0.06, m.w * 1.15, m.h * 0.95, 0, 0, headAmt * 0.18)
+            }
+
+            // 9) face size (radial scale limited to face oval, -50..50)
+            let faceSz = clamp((pms["faceSize"] ?? 0) / 50, -1, 1)
+            if abs(faceSz) > 0.005 {
+                push(m.cx, m.cy + m.h * 0.04, m.w * 0.62, m.h * 0.56, 0, 0, faceSz * 0.14)
+            }
+
+            // 10) cheekbone contour (-50..50: positive slims, negative widens)
+            let cheekAmt = clamp((pms["cheekbone"] ?? 0) / 50, -1, 1)
+            if abs(cheekAmt) > 0.005 {
+                let rx = m.w * 0.14, ry = m.h * 0.10
+                for i in [234, 454, 123, 352, 50, 280] {
+                    guard let pt = at(lm, i) else { continue }
+                    push(pt.x, pt.y, rx, ry, (m.cx - pt.x) * 0.12 * cheekAmt, 0)
+                }
+            }
+
+            // 11) temple contour (-50..50: positive fills outward, negative slims inward)
+            let templeAmt = clamp((pms["temple"] ?? 0) / 50, -1, 1)
+            if abs(templeAmt) > 0.005 {
+                let rx = m.w * 0.12, ry = m.h * 0.10
+                for i in [21, 54, 162, 251, 284, 389] {
+                    guard let pt = at(lm, i) else { continue }
+                    push(pt.x, pt.y, rx, ry, (pt.x - m.cx) * 0.11 * templeAmt, 0)
+                }
+            }
+
+            // 12) chin length (-50..50: positive lengthens down, negative shortens up)
+            let chinLen = clamp((pms["chinLength"] ?? 0) / 50, -1, 1)
+            if abs(chinLen) > 0.005, let chin = at(lm, LM.CHIN) {
+                push(chin.x, chin.y, m.w * 0.22, m.h * 0.14, 0, m.h * 0.045 * chinLen)
+            }
+
+            // 13) nose length (-50..50) & mouth width (-50..50)
+            let noseLen = clamp((pms["noseLength"] ?? 0) / 50, -1, 1)
+            if abs(noseLen) > 0.005, let tip = at(lm, 4) ?? at(lm, 1) {
+                push(tip.x, tip.y, m.w * 0.14, m.h * 0.11, 0, m.h * 0.035 * noseLen)
+            }
+            let mouthW = clamp((pms["mouthWidth"] ?? 0) / 50, -1, 1)
+            if abs(mouthW) > 0.005 {
+                let rad = m.w * 0.10
+                for i in LM.MOUTH_CORNERS {
+                    guard let pt = at(lm, i) else { continue }
+                    let s = pt.x >= m.cx ? 1.0 : -1.0
+                    push(pt.x, pt.y, rad, rad * 0.8, s * m.w * 0.055 * mouthW, 0)
+                }
+            }
+
+            // 14) bilateral face symmetry (0..100: pulls left/right contour pairs toward mirror midpoint)
+            let symAmt = p("faceSymmetry")
+            if symAmt > 0.005 {
+                let pairs: [(Int, Int)] = [
+                    (234, 454), (93, 323), (132, 361), (58, 288),
+                    (172, 397), (136, 365), (150, 379), (61, 291),
+                ]
+                let rx = m.w * 0.14, ry = m.h * 0.10
+                for (li, ri) in pairs {
+                    guard let pl = at(lm, li), let pr = at(lm, ri) else { continue }
+                    let avgDx = (abs(pl.x - m.cx) + abs(pr.x - m.cx)) * 0.5
+                    let avgY  = (pl.y + pr.y) * 0.5
+                    let sL = pl.x <= m.cx ? -1.0 : 1.0
+                    let sR = pr.x >= m.cx ? 1.0 : -1.0
+                    let targetLx = m.cx + sL * avgDx
+                    let targetRx = m.cx + sR * avgDx
+                    push(pl.x, pl.y, rx, ry, (targetLx - pl.x) * 0.65 * symAmt, (avgY - pl.y) * 0.55 * symAmt)
+                    push(pr.x, pr.y, rx, ry, (targetRx - pr.x) * 0.65 * symAmt, (avgY - pr.y) * 0.55 * symAmt)
+                }
+            }
+
+            // 15) eye symmetry (0..100: gently enlarges smaller eye opening to match larger eye)
+            let eyeSym = p("eyeSymmetry")
+            if eyeSym > 0.005,
+               let lTop = at(lm, 159), let lBot = at(lm, 145),
+               let rTop = at(lm, 386), let rBot = at(lm, 374) {
+                let lH = dist(lTop, lBot), rH = dist(rTop, rBot)
+                let maxH = max(lH, rH)
+                if maxH > 1e-4 {
+                    let diffRatio = abs(lH - rH) / maxH
+                    if diffRatio > 0.02 {
+                        let smallerCenter = lH < rH ? m.eyeL : m.eyeR
+                        let boost = min(0.32, diffRatio * 0.85) * eyeSym
+                        push(smallerCenter.x, smallerCenter.y, m.w * 0.15, m.w * 0.13, 0, 0, boost)
+                    }
+                }
+            }
+
+            // 16) hair reshape: top crown volume (0..100), side volume (-50..50), hairline (-50..50)
+            let topVol = p("hairTopVolume")
+            if topVol > 0.005, let top = at(lm, 10) {
+                let crownY = max(0.02, top.y - m.h * 0.22)
+                push(m.cx, crownY, m.w * 0.65, m.h * 0.28, 0, -m.h * 0.12 * topVol)
+                push(m.cx - m.w * 0.34, crownY + m.h * 0.08, m.w * 0.36, m.h * 0.22, -m.w * 0.04 * topVol, -m.h * 0.08 * topVol)
+                push(m.cx + m.w * 0.34, crownY + m.h * 0.08, m.w * 0.36, m.h * 0.22,  m.w * 0.04 * topVol, -m.h * 0.08 * topVol)
+            }
+            let sideVol = clamp((pms["hairSideVolume"] ?? 0) / 50, -1, 1)
+            if abs(sideVol) > 0.005 {
+                let sy = m.browY + m.h * 0.05
+                push(m.cx - m.w * 0.64, sy, m.w * 0.34, m.h * 0.44, -m.w * 0.09 * sideVol, 0)
+                push(m.cx + m.w * 0.64, sy, m.w * 0.34, m.h * 0.44,  m.w * 0.09 * sideVol, 0)
+            }
+            let hairlineAmt = clamp((pms["hairline"] ?? 0) / 50, -1, 1)
+            if abs(hairlineAmt) > 0.005, let top = at(lm, 10) {
+                // Positive lowers hairline (reduces high forehead), negative lifts hairline
+                push(m.cx, top.y - m.h * 0.02, m.w * 0.46, m.h * 0.16, 0, m.h * 0.075 * hairlineAmt)
+            }
+
+            // 17) upper-body reshape (neck, shoulders, waist — auto-guarded in tight crowds >2 faces)
+            if faces.count <= 2 {
+                let neckSlim = p("neckSlim")
+                if neckSlim > 0.005 {
+                    let ny = m.chinY + m.h * 0.22
+                    push(m.cx - m.w * 0.30, ny, m.w * 0.20, m.h * 0.20,  m.w * 0.065 * neckSlim, 0)
+                    push(m.cx + m.w * 0.30, ny, m.w * 0.20, m.h * 0.20, -m.w * 0.065 * neckSlim, 0)
+                }
+                let shSlim = p("shoulderSlim")
+                if shSlim > 0.005 {
+                    let shY = min(0.96, m.chinY + m.h * 0.56)
+                    push(m.cx - m.w * 0.92, shY, m.w * 0.46, m.h * 0.36,  m.w * 0.11 * shSlim, m.h * 0.04 * shSlim)
+                    push(m.cx + m.w * 0.92, shY, m.w * 0.46, m.h * 0.36, -m.w * 0.11 * shSlim, m.h * 0.04 * shSlim)
+                }
+                let waistAmt = p("waistSlim")
+                if waistAmt > 0.005 {
+                    let wy = min(0.96, m.chinY + m.h * 1.48)
+                    if wy < 0.95 {
+                        push(m.cx - m.w * 0.78, wy, m.w * 0.48, m.h * 0.45,  m.w * 0.12 * waistAmt, 0)
+                        push(m.cx + m.w * 0.78, wy, m.w * 0.48, m.h * 0.45, -m.w * 0.12 * waistAmt, 0)
+                    }
+                }
+            }
         }
         return splats
     }

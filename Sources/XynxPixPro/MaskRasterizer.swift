@@ -10,7 +10,7 @@
 //   wrinkle R nasolabial, G eye wrinkles, B neck wrinkles
 //   makeup  R lips, G blush, B eyelid shadow
 //   detail  R stray-hair ring, G glasses lens+bridge, B lash line
-//   index   R per-person index code ((i+1)*16)
+//   index   R per-person index code ((i+1)*7, up to 32 faces)
 //   scene   R person matte, G hair, B clothes
 //
 // License boundary: formula/parameter reimplementation only.
@@ -44,7 +44,7 @@ struct MaskBitmaps {
 
 enum MaskRasterizer {
     static let maskSize = 512
-    static let faceIndexSteps = 16
+    static let faceIndexSteps = 7
 
     // MARK: - Public build
 
@@ -52,7 +52,7 @@ enum MaskRasterizer {
                       source: (rgba: [UInt8], width: Int, height: Int)? = nil,
                       seg: SegData? = nil,
                       parsings: [FaceParsingMask] = []) -> MaskBitmaps {
-        let list = faces.filter { $0.count >= 400 }
+        let list = Array(faces.filter { $0.count >= 400 }.prefix(DetectConfig.maxFaces))
         let sceneBmp = seg.flatMap { renderScene($0, size) }
         if list.isEmpty {
             let zero = [UInt8](repeating: 0, count: size * size * 4)
@@ -114,7 +114,7 @@ enum MaskRasterizer {
         }
         let wrinkle = pack(size, nasoC, eyeWrinkleC, neckWrinkleC, teethC)
 
-        // --- makeup: lips / blush / eyelid ---
+        // --- makeup: lips / blush / eyelid / foreheadWrinkles ---
         var lipsC = grayChannel(size, blur: s * 0.003) { ctx, sz in
             for f in shapes { fillPoly(ctx, f.lips, sz) }
         }
@@ -123,6 +123,9 @@ enum MaskRasterizer {
         }
         let eyelidC = grayChannel(size, blur: s * 0.005) { ctx, sz in
             for f in shapes { for p in f.eyelid { fillPoly(ctx, p, sz) } }
+        }
+        let foreheadWrC = grayChannel(size, blur: s * 0.008) { ctx, sz in
+            for f in shapes { fillEllipses(ctx, f.foreheadWrinkles, sz) }
         }
 
         // --- detail: stray hair / glasses / lash / T-zone ---
@@ -151,17 +154,20 @@ enum MaskRasterizer {
         var mask = pack(size, skinC, eyeC, teethC, scleraC)
         if let source { refineSkinWithHsv(&mask, size: size, source: source) }
 
-        let makeup = pack(size, lipsC, blushC, eyelidC)
+        let makeup = pack(size, lipsC, blushC, eyelidC, foreheadWrC)
         let detail = pack(size, strayC, glassesC, lashC, tZoneC)
 
-        // --- stereo: FaceStereo 3D highlight / shadow / faceSkin ---
+        // --- stereo: FaceStereo 3D highlight / shadow / faceSkin / eyeBags ---
         let stHiC = grayChannel(size, blur: s * 0.020) { ctx, sz in
             for f in shapes { for p in f.stereoHighlight { fillPoly(ctx, p, sz) } }
         }
         let stShC = grayChannel(size, blur: s * 0.022) { ctx, sz in
             for f in shapes { for p in f.stereoShadow { fillPoly(ctx, p, sz) } }
         }
-        let stereo = pack(size, stHiC, stShC, skinC)
+        let eyeBagsC = grayChannel(size, blur: s * 0.010) { ctx, sz in
+            for f in shapes { fillEllipses(ctx, f.eyeBags, sz) }
+        }
+        let stereo = pack(size, stHiC, stShC, skinC, eyeBagsC)
 
         // --- per-person index (rings/glasses/seam first, faces/necks on top) ---
         let indexC = grayRaw(size) { ctx, sz in
@@ -180,7 +186,10 @@ enum MaskRasterizer {
                 fillPoly(ctx, f.neck, sz)
             }
         }
-        let index = pack(size, indexC, nil, nil)
+        let browC = grayChannel(size, blur: s * 0.004) { ctx, sz in
+            for f in shapes { for b in f.eyebrows { fillPoly(ctx, b, sz) } }
+        }
+        let index = pack(size, indexC, browC, nil)
 
         return MaskBitmaps(size: size, mask: mask, under: under, wrinkle: wrinkle,
                            makeup: makeup, detail: detail, index: index, scene: sceneBmp, stereo: stereo)
@@ -266,9 +275,11 @@ enum MaskRasterizer {
         return bytes
     }
 
-    /// Rasterize with no default fill colour / no blur (index channel).
+    /// Rasterize with no default fill colour / no blur / no antialias (crisp index channel).
     private static func grayRaw(_ size: Int, _ draw: (CGContext, Double) -> Void) -> [UInt8] {
         let (ctx, _) = grayContext(size)
+        ctx.setShouldAntialias(false)
+        ctx.setAllowsAntialiasing(false)
         draw(ctx, Double(size))
         return readGray(ctx, size)
     }

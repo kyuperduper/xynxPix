@@ -22,6 +22,13 @@ struct MetalGlobals {
     var studioLight: Float = 0, studioDir: Float = 0, clothesSmooth: Float = 0
     var glow: Float = 0, lensBlur: Float = 0, bodySkinSmooth: Float = 0
     var hairGlossGlobal: Float = 0, studioBlendMode: Float = 0
+    var whites: Float = 0, blacks: Float = 0, dehaze: Float = 0, vibrance: Float = 0, textureAmt: Float = 0
+    var clothesLint: Float = 0, clothesMoire: Float = 0
+    var bgReplaceMode: Float = 0
+    var bgColorR: Float = 1, bgColorG: Float = 1, bgColorB: Float = 1
+    var bgColor2R: Float = 0.85, bgColor2G: Float = 0.87, bgColor2B: Float = 0.90
+    var bgEdgeFeather: Float = 0.35
+    var hairSmooth: Float = 0, grayHairRemove: Float = 0, handVeins: Float = 0
 }
 
 /// Optional auto-mask textures. Missing masks bind a 1x1 zero texture so
@@ -40,8 +47,9 @@ struct MaskTextures {
 enum MetalRendererError: Error { case noDevice, pipeline(String) }
 
 final class MetalRenderer {
-    static let maxFaces = 6
-    static let faceUniformFloats = 192   // 8 vec4 blocks (A..H) × 6 faces
+    static let maxFaces = 32
+    static let faceUniformFloats = 1280   // 10 vec4 blocks (A..J) × 32 faces = 5120 bytes
+    static let hslFloats = 32             // 8 color bands × float4(H,S,L,0)
     static let noiseSize = 1024
 
     let device: MTLDevice
@@ -54,11 +62,44 @@ final class MetalRenderer {
     private let blendPSO: MTLRenderPipelineState
     private let finalPSO: MTLRenderPipelineState
     private let quadBuffer: MTLBuffer
+    private let faceUniformBuf: MTLBuffer
     private let noiseTexture: MTLTexture
     private let zeroTexture: MTLTexture
 
     private let pixelFormat: MTLPixelFormat = .rgba8Unorm
     private let medianInterval: Float
+    private let renderLock = NSLock()
+
+    /// Reusable GPU render targets & buffers pooled per (width, height) so live
+    /// slider drags incur zero MTLTexture / MTLBuffer allocation overhead.
+    private struct TargetPool {
+        let width: Int
+        let height: Int
+        let warp: MTLTexture
+        let ping: MTLTexture
+        let pong: MTLTexture
+        let median: MTLTexture
+        let tmp: MTLTexture
+        let blur: MTLTexture
+        let wideTmp: MTLTexture
+        let blurWide: MTLTexture
+        let output: MTLTexture
+        let wMask: MTLTexture
+        let wUnder: MTLTexture
+        let wWrinkle: MTLTexture
+        let wFaceIdx: MTLTexture
+        let wMakeup: MTLTexture
+        let wDetail: MTLTexture
+        let wScene: MTLTexture
+        let wStereo: MTLTexture
+    }
+
+    private var pool: TargetPool?
+    private var meshPosBuf: MTLBuffer?
+    private var meshUvBuf: MTLBuffer?
+    private var meshIdxBuf: MTLBuffer?
+    private var meshVertexCap = 0
+    private var meshIndexCap = 0
 
     init(device: MTLDevice? = MTLCreateSystemDefaultDevice(),
          consts: Retouch.EvotoConsts = Retouch.evotoConsts) throws {
@@ -92,10 +133,12 @@ final class MetalRenderer {
         finalPSO    = try pso("vs_fullscreen", "fs_pass_final")
 
         let quad: [Float] = [-1, -1, 1, -1, -1, 1, 1, 1]
-        guard let qb = device.makeBuffer(bytes: quad, length: quad.count * 4, options: []) else {
+        guard let qb = device.makeBuffer(bytes: quad, length: quad.count * 4, options: []),
+              let fb = device.makeBuffer(length: MetalRenderer.faceUniformFloats * 4, options: .storageModeShared) else {
             throw MetalRendererError.noDevice
         }
         quadBuffer = qb
+        faceUniformBuf = fb
         noiseTexture = try MetalRenderer.makeNoiseTexture(device)
         zeroTexture = try MetalRenderer.makeZeroTexture(device)
     }
@@ -124,120 +167,196 @@ final class MetalRenderer {
         return t
     }
 
+    private func acquirePool(width w: Int, height h: Int) throws -> TargetPool {
+        if let p = pool, p.width == w, p.height == h { return p }
+        let bw = max(2, Int((Double(w) / 4).rounded()))
+        let bh = max(2, Int((Double(h) / 4).rounded()))
+        let built = TargetPool(
+            width: w, height: h,
+            warp:     try makeTarget(width: w, height: h),
+            ping:     try makeTarget(width: w, height: h),
+            pong:     try makeTarget(width: w, height: h),
+            median:   try makeTarget(width: bw, height: bh),
+            tmp:      try makeTarget(width: bw, height: bh),
+            blur:     try makeTarget(width: bw, height: bh),
+            wideTmp:  try makeTarget(width: bw, height: bh),
+            blurWide: try makeTarget(width: bw, height: bh),
+            output:   try makeTarget(width: w, height: h, storage: .shared),
+            wMask:    try makeTarget(width: w, height: h),
+            wUnder:   try makeTarget(width: w, height: h),
+            wWrinkle: try makeTarget(width: w, height: h),
+            wFaceIdx: try makeTarget(width: w, height: h),
+            wMakeup:  try makeTarget(width: w, height: h),
+            wDetail:  try makeTarget(width: w, height: h),
+            wScene:   try makeTarget(width: w, height: h),
+            wStereo:  try makeTarget(width: w, height: h)
+        )
+        pool = built
+        return built
+    }
+
+    private func uploadMeshBuffers(_ mesh: WarpMesh) -> (MTLBuffer?, MTLBuffer?, MTLBuffer?) {
+        let posBytes = mesh.positions.count * 4
+        let uvBytes  = mesh.uvs.count * 4
+        let idxBytes = mesh.indices.count * 2
+        if meshVertexCap < mesh.positions.count || meshPosBuf == nil || meshUvBuf == nil {
+            meshPosBuf = device.makeBuffer(length: max(16, posBytes), options: .storageModeShared)
+            meshUvBuf  = device.makeBuffer(length: max(16, uvBytes), options: .storageModeShared)
+            meshVertexCap = mesh.positions.count
+        }
+        if meshIndexCap < mesh.indices.count || meshIdxBuf == nil {
+            meshIdxBuf = device.makeBuffer(length: max(16, idxBytes), options: .storageModeShared)
+            meshIndexCap = mesh.indices.count
+        }
+        if let pb = meshPosBuf {
+            mesh.positions.withUnsafeBytes { _ = memcpy(pb.contents(), $0.baseAddress!, posBytes) }
+        }
+        if let ub = meshUvBuf {
+            mesh.uvs.withUnsafeBytes { _ = memcpy(ub.contents(), $0.baseAddress!, uvBytes) }
+        }
+        if let ib = meshIdxBuf {
+            mesh.indices.withUnsafeBytes { _ = memcpy(ib.contents(), $0.baseAddress!, idxBytes) }
+        }
+        return (meshPosBuf, meshUvBuf, meshIdxBuf)
+    }
+
     // MARK: - Multi-pass Render
 
     /// Render one frame through the 6-stage pipeline.
     /// `source` is the untouched original (used for split/before); `workSource`
     /// (optional) carries pre-inpainted pixels when PyramidInpainter ran.
+    /// When `isIdentityWarp` is true (no warp splats), skips the 9 redundant mesh-warp
+    /// passes and binds `workSource` and mask textures directly for ~2x faster interactive fps.
     func render(source: MTLTexture, workSource: MTLTexture? = nil,
-                mesh: WarpMesh, masks: MaskTextures = MaskTextures(),
+                bgTexture: MTLTexture? = nil,
+                mesh: WarpMesh, isIdentityWarp: Bool = false,
+                masks: MaskTextures = MaskTextures(),
                 globals: MetalGlobals = MetalGlobals(), faces: [Float], pal: [Float],
+                hsl: [Float] = [],
                 split: Float = 0, showOriginal: Bool = false, seed: Float = 0) throws -> MTLTexture {
-        let w = source.width, h = source.height
-        let bw = max(2, Int((Double(w) / 4).rounded()))
-        let bh = max(2, Int((Double(h) / 4).rounded()))
+        renderLock.lock()
+        defer { renderLock.unlock() }
 
-        let warp = try makeTarget(width: w, height: h)
-        let ping = try makeTarget(width: w, height: h)
-        let pong = try makeTarget(width: w, height: h)
-        let median = try makeTarget(width: bw, height: bh)
-        let tmp = try makeTarget(width: bw, height: bh)
-        let blur = try makeTarget(width: bw, height: bh)
-        let wideTmp = try makeTarget(width: bw, height: bh)
-        let blurWide = try makeTarget(width: bw, height: bh)
-        let output = try makeTarget(width: w, height: h, storage: .shared)
+        let w = source.width, h = source.height
+        let p = try acquirePool(width: w, height: h)
+        let activeSource = workSource ?? source
 
         guard let cmd = queue.makeCommandBuffer() else { throw MetalRendererError.noDevice }
 
-        let posBuf = device.makeBuffer(bytes: mesh.positions, length: mesh.positions.count * 4, options: [])
-        let uvBuf = device.makeBuffer(bytes: mesh.uvs, length: mesh.uvs.count * 4, options: [])
-        let idxBuf = device.makeBuffer(bytes: mesh.indices, length: mesh.indices.count * 2, options: [])
+        let warpTex: MTLTexture
+        let wMask: MTLTexture
+        let wUnder: MTLTexture
+        let wWrinkle: MTLTexture
+        let wFaceIdx: MTLTexture
+        let wMakeup: MTLTexture
+        let wDetail: MTLTexture
+        let wScene: MTLTexture
+        let wStereo: MTLTexture
 
-        // ---- Pass 1: mesh warp of source (or inpainted workSource) ----
-        drawMesh(cmd, into: warp, texture: workSource ?? source, posBuf: posBuf, uvBuf: uvBuf,
-                 idxBuf: idxBuf, indexCount: mesh.indices.count)
+        if isIdentityWarp {
+            warpTex  = activeSource
+            wMask    = masks.mask    ?? zeroTexture
+            wUnder   = masks.under   ?? zeroTexture
+            wWrinkle = masks.wrinkle ?? zeroTexture
+            wFaceIdx = masks.faceIdx ?? zeroTexture
+            wMakeup  = masks.makeup  ?? zeroTexture
+            wDetail  = masks.detail  ?? zeroTexture
+            wScene   = masks.scene   ?? zeroTexture
+            wStereo  = masks.stereo  ?? zeroTexture
+        } else {
+            let (posBuf, uvBuf, idxBuf) = uploadMeshBuffers(mesh)
 
-        // ---- Pass 1b: warp provided masks through the same mesh ----
-        func warpedMask(_ tex: MTLTexture?) -> MTLTexture {
-            guard let tex, let t = try? makeTarget(width: w, height: h) else { return zeroTexture }
-            drawMesh(cmd, into: t, texture: tex, posBuf: posBuf, uvBuf: uvBuf,
+            // ---- Pass 1: mesh warp of source (or inpainted workSource) ----
+            drawMesh(cmd, into: p.warp, texture: activeSource, posBuf: posBuf, uvBuf: uvBuf,
                      idxBuf: idxBuf, indexCount: mesh.indices.count)
-            return t
+            warpTex = p.warp
+
+            // ---- Pass 1b: warp provided masks through the same mesh ----
+            func warpedMask(_ tex: MTLTexture?, into target: MTLTexture) -> MTLTexture {
+                guard let tex else { return zeroTexture }
+                drawMesh(cmd, into: target, texture: tex, posBuf: posBuf, uvBuf: uvBuf,
+                         idxBuf: idxBuf, indexCount: mesh.indices.count)
+                return target
+            }
+            wMask    = warpedMask(masks.mask,    into: p.wMask)
+            wUnder   = warpedMask(masks.under,   into: p.wUnder)
+            wWrinkle = warpedMask(masks.wrinkle, into: p.wWrinkle)
+            wFaceIdx = warpedMask(masks.faceIdx, into: p.wFaceIdx)
+            wMakeup  = warpedMask(masks.makeup,  into: p.wMakeup)
+            wDetail  = warpedMask(masks.detail,  into: p.wDetail)
+            wScene   = warpedMask(masks.scene,   into: p.wScene)
+            wStereo  = warpedMask(masks.stereo,  into: p.wStereo)
         }
-        let wMask    = warpedMask(masks.mask)
-        let wUnder   = warpedMask(masks.under)
-        let wWrinkle = warpedMask(masks.wrinkle)
-        let wFaceIdx = warpedMask(masks.faceIdx)
-        let wMakeup  = warpedMask(masks.makeup)
-        let wDetail  = warpedMask(masks.detail)
-        let wScene   = warpedMask(masks.scene)
-        let wStereo  = warpedMask(masks.stereo)
 
         // ---- Pass 2: low-frequency pyramid (quarter-res median + narrow/wide gaussian) ----
-        drawFullscreen(cmd, pso: medianPSO, into: median) { enc in
-            enc.setFragmentTexture(warp, index: 0)
-            var step = SIMD2<Float>(medianInterval / Float(median.width), medianInterval / Float(median.height))
+        drawFullscreen(cmd, pso: medianPSO, into: p.median) { enc in
+            enc.setFragmentTexture(warpTex, index: 0)
+            var step = SIMD2<Float>(medianInterval / Float(p.median.width), medianInterval / Float(p.median.height))
             enc.setFragmentBytes(&step, length: 8, index: 0)
         }
-        drawFullscreen(cmd, pso: blurPSO, into: tmp) { enc in
-            enc.setFragmentTexture(warp, index: 0)
-            var step = SIMD2<Float>(1 / Float(tmp.width), 0)
+        drawFullscreen(cmd, pso: blurPSO, into: p.tmp) { enc in
+            enc.setFragmentTexture(warpTex, index: 0)
+            var step = SIMD2<Float>(1 / Float(p.tmp.width), 0)
             enc.setFragmentBytes(&step, length: 8, index: 0)
         }
-        drawFullscreen(cmd, pso: blurPSO, into: blur) { enc in
-            enc.setFragmentTexture(tmp, index: 0)
-            var step = SIMD2<Float>(0, 1 / Float(blur.height))
+        drawFullscreen(cmd, pso: blurPSO, into: p.blur) { enc in
+            enc.setFragmentTexture(p.tmp, index: 0)
+            var step = SIMD2<Float>(0, 1 / Float(p.blur.height))
             enc.setFragmentBytes(&step, length: 8, index: 0)
         }
-        drawFullscreen(cmd, pso: blurPSO, into: wideTmp) { enc in
-            enc.setFragmentTexture(blur, index: 0)
-            var step = SIMD2<Float>(1 / Float(wideTmp.width), 0)
+        drawFullscreen(cmd, pso: blurPSO, into: p.wideTmp) { enc in
+            enc.setFragmentTexture(p.blur, index: 0)
+            var step = SIMD2<Float>(1 / Float(p.wideTmp.width), 0)
             enc.setFragmentBytes(&step, length: 8, index: 0)
         }
-        drawFullscreen(cmd, pso: blurPSO, into: blurWide) { enc in
-            enc.setFragmentTexture(wideTmp, index: 0)
-            var step = SIMD2<Float>(0, 1 / Float(blurWide.height))
+        drawFullscreen(cmd, pso: blurPSO, into: p.blurWide) { enc in
+            enc.setFragmentTexture(p.wideTmp, index: 0)
+            var step = SIMD2<Float>(0, 1 / Float(p.blurWide.height))
             enc.setFragmentBytes(&step, length: 8, index: 0)
         }
 
         // Uniform buffers shared across passes 3..6
         var comp = compU(width: w, height: h, split: split, showOriginal: showOriginal, seed: seed, g: globals)
-        var faceBuf = faces.count == MetalRenderer.faceUniformFloats
+        let faceBuf = faces.count == MetalRenderer.faceUniformFloats
             ? faces
             : Array(repeating: 0, count: MetalRenderer.faceUniformFloats)
+        faceBuf.withUnsafeBytes { _ = memcpy(faceUniformBuf.contents(), $0.baseAddress!, MetalRenderer.faceUniformFloats * 4) }
         var palBuf = pal.count == 40 ? pal : Array(repeating: 0, count: 40)
+        var hslBuf = hsl.count == MetalRenderer.hslFloats ? hsl : Array(repeating: 0, count: MetalRenderer.hslFloats)
 
         // ---- Pass 3: Spotless + Grease + SkinDB (warp → ping) ----
-        drawFullscreen(cmd, pso: spotlessPSO, into: ping) { enc in
-            enc.setFragmentTexture(warp, index: 0)
-            enc.setFragmentTexture(blur, index: 1)
-            enc.setFragmentTexture(blurWide, index: 2)
+        drawFullscreen(cmd, pso: spotlessPSO, into: p.ping) { enc in
+            enc.setFragmentTexture(warpTex, index: 0)
+            enc.setFragmentTexture(p.blur, index: 1)
+            enc.setFragmentTexture(p.blurWide, index: 2)
             enc.setFragmentTexture(wMask, index: 3)
             enc.setFragmentTexture(wFaceIdx, index: 4)
             enc.setFragmentTexture(wDetail, index: 5)
             enc.setFragmentBytes(&comp, length: comp.count * 4, index: 0)
-            enc.setFragmentBytes(&faceBuf, length: faceBuf.count * 4, index: 1)
+            enc.setFragmentBuffer(faceUniformBuf, offset: 0, index: 1)
         }
 
         // ---- Pass 4: Frequency Retouch + RetouchFoggy + Wrinkles (ping → pong) ----
-        drawFullscreen(cmd, pso: retouchPSO, into: pong) { enc in
-            enc.setFragmentTexture(ping, index: 0)
-            enc.setFragmentTexture(blur, index: 1)
-            enc.setFragmentTexture(blurWide, index: 2)
-            enc.setFragmentTexture(median, index: 3)
+        drawFullscreen(cmd, pso: retouchPSO, into: p.pong) { enc in
+            enc.setFragmentTexture(p.ping, index: 0)
+            enc.setFragmentTexture(p.blur, index: 1)
+            enc.setFragmentTexture(p.blurWide, index: 2)
+            enc.setFragmentTexture(p.median, index: 3)
             enc.setFragmentTexture(wMask, index: 4)
             enc.setFragmentTexture(wUnder, index: 5)
             enc.setFragmentTexture(wWrinkle, index: 6)
             enc.setFragmentTexture(wFaceIdx, index: 7)
+            enc.setFragmentTexture(wMakeup, index: 8)
+            enc.setFragmentTexture(wStereo, index: 9)
             enc.setFragmentBytes(&comp, length: comp.count * 4, index: 0)
-            enc.setFragmentBytes(&faceBuf, length: faceBuf.count * 4, index: 1)
+            enc.setFragmentBuffer(faceUniformBuf, offset: 0, index: 1)
         }
 
         // ---- Pass 5: LayerBlend Makeup, Stereo, Eyes/Teeth, Hair, Body (pong → ping) ----
-        drawFullscreen(cmd, pso: blendPSO, into: ping) { enc in
-            enc.setFragmentTexture(pong, index: 0)
-            enc.setFragmentTexture(blur, index: 1)
-            enc.setFragmentTexture(blurWide, index: 2)
+        drawFullscreen(cmd, pso: blendPSO, into: p.ping) { enc in
+            enc.setFragmentTexture(p.pong, index: 0)
+            enc.setFragmentTexture(p.blur, index: 1)
+            enc.setFragmentTexture(p.blurWide, index: 2)
             enc.setFragmentTexture(wMask, index: 3)
             enc.setFragmentTexture(wUnder, index: 4)
             enc.setFragmentTexture(wWrinkle, index: 5)
@@ -247,25 +366,27 @@ final class MetalRenderer {
             enc.setFragmentTexture(wScene, index: 9)
             enc.setFragmentTexture(wStereo, index: 10)
             enc.setFragmentBytes(&comp, length: comp.count * 4, index: 0)
-            enc.setFragmentBytes(&faceBuf, length: faceBuf.count * 4, index: 1)
+            enc.setFragmentBuffer(faceUniformBuf, offset: 0, index: 1)
             enc.setFragmentBytes(&palBuf, length: palBuf.count * 4, index: 2)
         }
 
-        // ---- Pass 6: LensBlur Bokeh, Studio Light, Glow, Grade, RealGrain (ping → output) ----
-        drawFullscreen(cmd, pso: finalPSO, into: output) { enc in
-            enc.setFragmentTexture(ping, index: 0)
-            enc.setFragmentTexture(blur, index: 1)
-            enc.setFragmentTexture(blurWide, index: 2)
+        // ---- Pass 6: LensBlur Bokeh, BgReplace, Studio Light, Glow, Grade, HSL, RealGrain (ping → output) ----
+        drawFullscreen(cmd, pso: finalPSO, into: p.output) { enc in
+            enc.setFragmentTexture(p.ping, index: 0)
+            enc.setFragmentTexture(p.blur, index: 1)
+            enc.setFragmentTexture(p.blurWide, index: 2)
             enc.setFragmentTexture(wMask, index: 3)
             enc.setFragmentTexture(source, index: 4)
             enc.setFragmentTexture(wScene, index: 5)
             enc.setFragmentTexture(noiseTexture, index: 6)
+            enc.setFragmentTexture(bgTexture ?? zeroTexture, index: 7)
             enc.setFragmentBytes(&comp, length: comp.count * 4, index: 0)
+            enc.setFragmentBytes(&hslBuf, length: hslBuf.count * 4, index: 1)
         }
 
         cmd.commit()
         cmd.waitUntilCompleted()
-        return output
+        return p.output
     }
 
     func readRGBA(_ tex: MTLTexture) -> [UInt8] {
@@ -323,6 +444,11 @@ final class MetalRenderer {
             g.clarity, g.vignette, g.grain,
             g.bgBlur, g.bgDim, g.bgClean, g.studioLight, g.studioDir, g.clothesSmooth,
             g.glow, g.lensBlur, g.bodySkinSmooth, g.hairGlossGlobal, g.studioBlendMode,
+            g.whites, g.blacks, g.dehaze, g.vibrance, g.textureAmt,
+            g.clothesLint, g.clothesMoire,
+            g.bgReplaceMode, g.bgColorR, g.bgColorG, g.bgColorB,
+            g.bgColor2R, g.bgColor2G, g.bgColor2B, g.bgEdgeFeather,
+            g.hairSmooth, g.grayHairRemove, g.handVeins,
         ]
     }
 
@@ -366,34 +492,54 @@ final class MetalRenderer {
     }
 }
 
-// MARK: - Parameter packing (A..H × 6 = 192 floats)
+// MARK: - Parameter packing (A..H × 32 = 1024 floats)
 
 enum MetalUniforms {
-    private static let maxFacesCount = 6
+    private static let maxFacesCount = 32
 
     static func buildFaceUniforms(_ list: [[String: Double]]) -> [Float] {
         var out = [Float](repeating: 0, count: MetalRenderer.faceUniformFloats)
         func n(_ v: Double?) -> Float { Float(max(0, min(1, (v ?? 0) / 100))) }
         func idx(_ v: Double?, _ maxv: Int) -> Float { Float(max(0, min(maxv, Int((v ?? 0).rounded())))) }
-        let aOff = 0, bOff = 24, cOff = 48, dOff = 72, eOff = 96, fOff = 120, gOff = 144, hOff = 168
+        let stride = maxFacesCount * 4
+        let aOff = 0 * stride, bOff = 1 * stride, cOff = 2 * stride, dOff = 3 * stride
+        let eOff = 4 * stride, fOff = 5 * stride, gOff = 6 * stride, hOff = 7 * stride, iOff = 8 * stride, jOff = 9 * stride
         for i in 0..<maxFacesCount {
             let p = i < list.count ? list[i] : [:]
-            out[aOff + i*4 + 0] = n(p["skinSmooth"]);    out[aOff + i*4 + 1] = n(p["skinTexture"])
-            out[aOff + i*4 + 2] = n(p["skinTone"]);      out[aOff + i*4 + 3] = n(p["redness"])
-            out[bOff + i*4 + 0] = n(p["darkCircles"]);   out[bOff + i*4 + 1] = n(p["eyeBrighten"])
-            out[bOff + i*4 + 2] = n(p["eyeClarity"]);    out[bOff + i*4 + 3] = n(p["teethWhite"])
-            out[cOff + i*4 + 0] = n(p["blemishRemove"]); out[cOff + i*4 + 1] = n(p["nasolabial"])
-            out[cOff + i*4 + 2] = n(p["eyeWrinkles"]);   out[cOff + i*4 + 3] = n(p["neckWrinkles"])
-            out[dOff + i*4 + 0] = n(p["doubleChin"]);    out[dOff + i*4 + 1] = n(p["foggySmooth"])
-            out[dOff + i*4 + 2] = n(p["skinDB"]);        out[dOff + i*4 + 3] = n(p["greaseRemove"])
-            out[eOff + i*4 + 0] = idx(p["lipColor"], 5); out[eOff + i*4 + 1] = n(p["lipMakeup"])
-            out[eOff + i*4 + 2] = n(p["blush"]);         out[eOff + i*4 + 3] = idx(p["blushTone"], 3)
-            out[fOff + i*4 + 0] = n(p["eyeMakeup"]);     out[fOff + i*4 + 1] = n(p["lashLine"])
-            out[fOff + i*4 + 2] = n(p["strayHair"]);     out[fOff + i*4 + 3] = n(p["glassesGlare"])
-            out[gOff + i*4 + 0] = n(p["faceStereo"]);    out[gOff + i*4 + 1] = n(p["eyeWhiten"])
-            out[gOff + i*4 + 2] = n(p["irisEnhance"]);   out[gOff + i*4 + 3] = n(p["teethRefine"])
-            out[hOff + i*4 + 0] = n(p["hairGloss"]);     out[hOff + i*4 + 1] = n(p["hairSeam"])
-            out[hOff + i*4 + 2] = n(p["neckRefine"]);    out[hOff + i*4 + 3] = idx(p["makeupBlendMode"], 5)
+            out[aOff + i*4 + 0] = n(p["skinSmooth"]);       out[aOff + i*4 + 1] = n(p["skinTexture"])
+            out[aOff + i*4 + 2] = n(p["skinTone"]);         out[aOff + i*4 + 3] = n(p["redness"])
+            out[bOff + i*4 + 0] = n(p["darkCircles"]);      out[bOff + i*4 + 1] = n(p["eyeBrighten"])
+            out[bOff + i*4 + 2] = n(p["eyeClarity"]);       out[bOff + i*4 + 3] = n(p["teethWhite"])
+            out[cOff + i*4 + 0] = n(p["blemishRemove"]);    out[cOff + i*4 + 1] = n(p["nasolabial"])
+            out[cOff + i*4 + 2] = n(p["eyeWrinkles"]);      out[cOff + i*4 + 3] = n(p["neckWrinkles"])
+            out[dOff + i*4 + 0] = n(p["doubleChin"]);       out[dOff + i*4 + 1] = n(p["foggySmooth"])
+            out[dOff + i*4 + 2] = n(p["skinDB"]);           out[dOff + i*4 + 3] = n(p["greaseRemove"])
+            out[eOff + i*4 + 0] = idx(p["lipColor"], 5);    out[eOff + i*4 + 1] = n(p["lipMakeup"])
+            out[eOff + i*4 + 2] = n(p["blush"]);            out[eOff + i*4 + 3] = idx(p["blushTone"], 3)
+            out[fOff + i*4 + 0] = n(p["eyeMakeup"]);        out[fOff + i*4 + 1] = n(p["lashLine"])
+            out[fOff + i*4 + 2] = n(p["strayHair"]);        out[fOff + i*4 + 3] = n(p["glassesGlare"])
+            out[gOff + i*4 + 0] = n(p["faceStereo"]);       out[gOff + i*4 + 1] = n(p["eyeWhiten"])
+            out[gOff + i*4 + 2] = n(p["irisEnhance"]);      out[gOff + i*4 + 3] = n(p["teethRefine"])
+            out[hOff + i*4 + 0] = n(p["hairGloss"]);        out[hOff + i*4 + 1] = n(p["hairSeam"])
+            out[hOff + i*4 + 2] = n(p["neckRefine"]);       out[hOff + i*4 + 3] = idx(p["makeupBlendMode"], 5)
+            out[iOff + i*4 + 0] = n(p["foreheadWrinkles"]); out[iOff + i*4 + 1] = n(p["eyeBags"])
+            out[iOff + i*4 + 2] = n(p["lipWrinkles"]);      out[iOff + i*4 + 3] = (p["protectBeard"] ?? 0) > 0.5 ? 1 : 0
+            out[jOff + i*4 + 0] = n(p["redEyeRemove"]);     out[jOff + i*4 + 1] = n(p["eyebrowEnhance"])
+            out[jOff + i*4 + 2] = Float(max(-1, min(1, (p["skinTemp"] ?? 0) / 50)))
+            out[jOff + i*4 + 3] = n(p["skinGlow"])
+        }
+        return out
+    }
+
+    static func buildHSL(_ dict: [String: Double]) -> [Float] {
+        // Keys: hsl_<band>_h / _s / _l (-100..100), bands 0..7
+        var out = [Float](repeating: 0, count: MetalRenderer.hslFloats)
+        func c(_ v: Double?) -> Float { Float(max(-1, min(1, (v ?? 0) / 100))) }
+        for b in 0..<8 {
+            out[b * 4 + 0] = c(dict["hsl_\(b)_h"])
+            out[b * 4 + 1] = c(dict["hsl_\(b)_s"])
+            out[b * 4 + 2] = c(dict["hsl_\(b)_l"])
+            out[b * 4 + 3] = 0
         }
         return out
     }
@@ -414,6 +560,21 @@ enum MetalUniforms {
         g.bodySkinSmooth = max(0, n(p["bodySkinSmooth"]))
         g.hairGlossGlobal = max(0, n(p["hairGlossGlobal"]))
         g.studioBlendMode = Float(max(0, min(3, Int((p["studioBlendMode"] ?? 0).rounded()))))
+        g.whites = n(p["whites"]); g.blacks = n(p["blacks"])
+        g.dehaze = n(p["dehaze"]); g.vibrance = n(p["vibrance"]); g.textureAmt = n(p["texture"])
+        g.clothesLint = max(0, n(p["clothesLint"]))
+        g.clothesMoire = max(0, n(p["clothesMoire"]))
+        g.bgReplaceMode = Float(max(0, min(3, Int((p["bgReplaceMode"] ?? 0).rounded()))))
+        g.bgColorR = Float(max(0, min(1, p["bgColorR"] ?? 0.96)))
+        g.bgColorG = Float(max(0, min(1, p["bgColorG"] ?? 0.96)))
+        g.bgColorB = Float(max(0, min(1, p["bgColorB"] ?? 0.97)))
+        g.bgColor2R = Float(max(0, min(1, p["bgColor2R"] ?? 0.80)))
+        g.bgColor2G = Float(max(0, min(1, p["bgColor2G"] ?? 0.83)))
+        g.bgColor2B = Float(max(0, min(1, p["bgColor2B"] ?? 0.88)))
+        g.bgEdgeFeather = Float(max(0, min(1, (p["bgEdgeFeather"] ?? 35) / 100)))
+        g.hairSmooth = max(0, n(p["hairSmooth"]))
+        g.grayHairRemove = max(0, n(p["grayHairRemove"]))
+        g.handVeins = max(0, n(p["handVeins"]))
         return g
     }
 }

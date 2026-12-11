@@ -1,131 +1,828 @@
-// SwiftUI views for XynxPixPro macOS studio UI:
-//   - Left preview pane with click-to-heal PyramidInpainter spot markers
-//   - Right 5-tab studio panel (피부·잡티, 눈·입·형태, 메이크업·윤곽, 헤어·바디, 배경·톤)
-//   - Multi-face selector chips (up to 6 detected people)
+// Pro Dark Studio SwiftUI Workspace for XynxPixPro:
+//   - Top studio header bar (tools, Library / Retouch mode, Export gold CTA)
+//   - Left collapsible sidebar (Presets 2-col cards + custom save + History stack)
+//   - Center black viewport (zoom/pan, draggable Before/After split, click-to-heal)
+//     + Bottom multi-photo filmstrip (ratings, flags, zoom presets, drag-and-drop)
+//   - Right studio inspector (Master strength, Individual/All faces, 6 collapsible
+//     portrait sections with per-section eye bypass & reset, colour swatches,
+//     Save Preset & Sync All) + Far-right vertical icon rail.
 
 #if canImport(SwiftUI) && canImport(AppKit) && canImport(Metal)
 import SwiftUI
+import UniformTypeIdentifiers
 
-enum ControlTab: String, CaseIterable, Identifiable {
-    case skin = "피부"
-    case features = "눈·입"
-    case makeup = "메이크업"
-    case hairBody = "헤어·바디"
-    case sceneTone = "배경·톤"
-    var id: String { rawValue }
+// MARK: - Studio Theme Palette
+
+private enum StudioTheme {
+    static let canvasBg    = Color.black
+    static let barBg       = Color(red: 0.085, green: 0.088, blue: 0.098)
+    static let panelBg     = Color(red: 0.105, green: 0.108, blue: 0.120)
+    static let cardBg      = Color(red: 0.145, green: 0.150, blue: 0.165)
+    static let railBg      = Color(red: 0.075, green: 0.078, blue: 0.086)
+    static let border      = Color.white.opacity(0.08)
+    static let textPrimary = Color.white.opacity(0.92)
+    static let textMuted   = Color.white.opacity(0.54)
+    static let accentGold  = Color(red: 0.96, green: 0.83, blue: 0.16)
+    static let accentBlue  = Color(red: 0.34, green: 0.65, blue: 0.98)
+
+    static func color(hex: String) -> Color {
+        let h = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        var v: UInt64 = 0
+        Scanner(string: h).scanHexInt64(&v)
+        let r = Double((v >> 16) & 0xFF) / 255
+        let g = Double((v >> 8) & 0xFF) / 255
+        let b = Double(v & 0xFF) / 255
+        return Color(red: r, green: g, blue: b)
+    }
 }
+
+// MARK: - Root Studio ContentView
 
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
-    @State private var activeTab: ControlTab = .skin
+    @State private var isDropTargeted = false
 
     var body: some View {
-        HSplitView {
-            PreviewPane()
-                .frame(minWidth: 500)
-            ControlsPane(activeTab: $activeTab)
-                .frame(width: 350)
+        VStack(spacing: 0) {
+            TopStudioBar()
+            Divider().background(StudioTheme.border)
+
+            if model.workspaceMode == .library {
+                LibraryGridView()
+            } else {
+                HStack(spacing: 0) {
+                    if model.leftPanelOpen {
+                        LeftSidebarView()
+                            .frame(width: 256)
+                        Divider().background(StudioTheme.border)
+                    }
+                    VStack(spacing: 0) {
+                        StudioCanvasViewport()
+                        Divider().background(StudioTheme.border)
+                        FilmstripBar()
+                            .frame(height: 112)
+                    }
+                    Divider().background(StudioTheme.border)
+                    RightInspectorView()
+                        .frame(width: 316)
+                    Divider().background(StudioTheme.border)
+                    RightIconRail()
+                        .frame(width: 44)
+                }
+            }
         }
-        .toolbar { toolbarContent }
-        .navigationTitle("XynxPix Pro")
+        .background(StudioTheme.canvasBg)
+        .overlay {
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke(StudioTheme.accentGold, lineWidth: 3)
+                    .background(StudioTheme.accentGold.opacity(0.08))
+                    .overlay(
+                        Label("사진을 놓아 프로젝트에 추가", systemImage: "photo.badge.plus")
+                            .font(.title3.bold())
+                            .foregroundStyle(StudioTheme.accentGold)
+                            .padding(16)
+                            .background(.black.opacity(0.8), in: Capsule())
+                    )
+                    .padding(12)
+            }
+        }
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            handleFileDrop(providers)
+        }
+        .sheet(isPresented: $model.showSavePresetSheet) {
+            SavePresetSheet()
+                .environmentObject(model)
+        }
+        .sheet(isPresented: $model.showExportSheet) {
+            ExportOptionsSheet()
+                .environmentObject(model)
+        }
     }
 
-    @ToolbarContentBuilder
-    private var toolbarContent: some ToolbarContent {
-        ToolbarItemGroup {
-            Button { model.openImage() } label: { Label("열기", systemImage: "photo.on.rectangle") }
-            Button { model.export() } label: { Label("내보내기", systemImage: "square.and.arrow.down") }
-                .disabled(model.sourceImage == nil || !model.isReady)
-            Divider()
-            Button { model.undo() } label: { Label("실행 취소", systemImage: "arrow.uturn.backward") }
-                .disabled(!model.canUndo)
-            Button { model.redo() } label: { Label("다시 실행", systemImage: "arrow.uturn.forward") }
-                .disabled(!model.canRedo)
-            Divider()
-            Toggle(isOn: $model.healMode) { Label("스팟 힐링", systemImage: "bandage") }
-                .disabled(model.sourceImage == nil)
-            Toggle(isOn: model.original) { Label("원본", systemImage: "eye") }
-                .disabled(model.sourceImage == nil)
-            Button { model.reset() } label: { Label("초기화", systemImage: "arrow.counterclockwise") }
-                .disabled(model.sourceImage == nil)
+    private func handleFileDrop(_ providers: [NSItemProvider]) -> Bool {
+        var found = false
+        for p in providers where p.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            found = true
+            p.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                var url: URL? = nil
+                if let data = item as? Data { url = URL(dataRepresentation: data, relativeTo: nil) }
+                else if let u = item as? URL { url = u }
+                if let url {
+                    DispatchQueue.main.async { model.loadURLs([url]) }
+                }
+            }
+        }
+        return found
+    }
+}
+
+// MARK: - Top Studio Header Bar
+
+private struct TopStudioBar: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        HStack(spacing: 10) {
+            // Left: Panel toggle, Add photos, Undo/Redo, Tools
+            HStack(spacing: 6) {
+                iconBtn("sidebar.left", help: "좌측 패널 토글", active: model.leftPanelOpen) {
+                    model.leftPanelOpen.toggle()
+                }
+                iconBtn("plus", help: "사진 추가 (⌘O)") {
+                    model.openImages()
+                }
+                Divider().frame(height: 16).background(StudioTheme.border)
+                iconBtn("arrow.uturn.backward", help: "실행 취소 (⌘Z)", disabled: !model.canUndo) {
+                    model.undo()
+                }
+                iconBtn("arrow.uturn.forward", help: "다시 실행 (⇧⌘Z)", disabled: !model.canRedo) {
+                    model.redo()
+                }
+                Divider().frame(height: 16).background(StudioTheme.border)
+                iconBtn("hand.raised", help: "이동 / 줌 도구", active: model.canvasTool == .hand && !model.compareSplitOn) {
+                    model.canvasTool = .hand
+                    model.compareSplitOn = false
+                    model.scheduleRender()
+                }
+                iconBtn("bandage", help: "수동 스팟 힐링 (피라미드 PatchMatch)", active: model.canvasTool == .heal) {
+                    model.canvasTool = (model.canvasTool == .heal) ? .hand : .heal
+                    if model.canvasTool == .heal { model.compareSplitOn = false; model.rightCategory = .heal }
+                }
+                iconBtn("rectangle.split.2x1", help: "전/후 분할 비교", active: model.compareSplitOn) {
+                    model.toggleCompareSplit()
+                }
+
+                // AI Auto quick pill
+                Button {
+                    if let auto = Presets.builtIn.first(where: { $0.isAuto }) {
+                        model.applyPreset(auto)
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "sparkles")
+                            .font(.caption.bold())
+                            .foregroundStyle(StudioTheme.accentBlue)
+                        Text("AI 자동")
+                            .font(.caption.bold())
+                            .foregroundStyle(StudioTheme.textPrimary)
+                    }
+                    .padding(.horizontal, 9).padding(.vertical, 4)
+                    .background(StudioTheme.cardBg, in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(StudioTheme.accentBlue.opacity(0.45), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(model.activePhoto == nil)
+            }
+
+            Spacer()
+
+            // Center: Library / Retouch mode switch
+            HStack(spacing: 24) {
+                ForEach(WorkspaceMode.allCases, id: \.self) { mode in
+                    Button {
+                        model.workspaceMode = mode
+                    } label: {
+                        VStack(spacing: 4) {
+                            Text(mode.rawValue)
+                                .font(.system(size: 13, weight: model.workspaceMode == mode ? .bold : .medium))
+                                .foregroundStyle(model.workspaceMode == mode ? .white : StudioTheme.textMuted)
+                            Rectangle()
+                                .fill(model.workspaceMode == mode ? StudioTheme.accentGold : .clear)
+                                .frame(width: 28, height: 2)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Spacer()
+
+            // Right: Copy/Paste, Reset & Gold Export CTA
+            HStack(spacing: 6) {
+                iconBtn("doc.on.doc", help: "보정값 복사 (⇧⌘C)", disabled: model.activePhoto == nil) {
+                    model.copyAdjustments()
+                }
+                iconBtn("doc.on.clipboard", help: "보정값 붙여넣기 (⇧⌘V)", active: model.copiedRecipe != nil, disabled: model.activePhoto == nil || model.copiedRecipe == nil) {
+                    model.pasteAdjustments()
+                }
+                Divider().frame(height: 16).background(StudioTheme.border)
+                Button {
+                    model.resetAll()
+                } label: {
+                    Label("초기화", systemImage: "arrow.counterclockwise")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(StudioTheme.textMuted)
+                        .padding(.horizontal, 8).padding(.vertical, 5)
+                        .background(StudioTheme.cardBg, in: RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+                .disabled(model.activePhoto == nil)
+
+                if model.photos.count > 1 {
+                    Menu {
+                        Button("현재 사진 내보내기… (⌘E)") { model.openExportSheet(batch: false) }
+                        Button("전체 \(model.filteredPhotos.count)장 일괄 내보내기… (⇧⌘E)") { model.openExportSheet(batch: true) }
+                    } label: {
+                        Text("내보내기 ▾")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 14).padding(.vertical, 6)
+                            .background(StudioTheme.accentGold, in: RoundedRectangle(cornerRadius: 7))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .disabled(!model.isReady)
+                } else {
+                    Button {
+                        model.openExportSheet(batch: false)
+                    } label: {
+                        Text("내보내기")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 14).padding(.vertical, 6)
+                            .background(StudioTheme.accentGold, in: RoundedRectangle(cornerRadius: 7))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(model.activePhoto == nil || !model.isReady)
+                }
+            }
+        }
+        .padding(.leading, 78)
+        .padding(.trailing, 12)
+        .frame(height: 44)
+        .background(StudioTheme.barBg)
+    }
+
+    private func iconBtn(_ sys: String, help: String, active: Bool = false, disabled: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: sys)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(disabled ? Color.white.opacity(0.22) : (active ? StudioTheme.accentGold : StudioTheme.textPrimary))
+                .frame(width: 28, height: 26)
+                .background(active ? StudioTheme.accentGold.opacity(0.16) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .help(help)
+    }
+}
+
+// MARK: - Left Sidebar (Icon Strip + Presets Grid / History Stack)
+
+private struct LeftSidebarView: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        HStack(spacing: 0) {
+            // Far-left mini icon strip
+            VStack(spacing: 12) {
+                leftRailBtn("slider.horizontal.3", tab: .presets, help: "프리셋")
+                leftRailBtn("clock.arrow.circlepath", tab: .history, help: "편집 히스토리")
+                Spacer()
+            }
+            .padding(.top, 12)
+            .frame(width: 36)
+            .background(StudioTheme.railBg)
+
+            Divider().background(StudioTheme.border)
+
+            if model.leftTab == .presets {
+                PresetsSidebarContent()
+            } else {
+                HistorySidebarContent()
+            }
+        }
+        .background(StudioTheme.panelBg)
+    }
+
+    private func leftRailBtn(_ icon: String, tab: LeftPanelTab, help: String) -> some View {
+        Button { model.leftTab = tab } label: {
+            Image(systemName: icon)
+                .font(.system(size: 14))
+                .foregroundStyle(model.leftTab == tab ? StudioTheme.accentGold : StudioTheme.textMuted)
+                .frame(width: 28, height: 28)
+                .background(model.leftTab == tab ? StudioTheme.accentGold.opacity(0.15) : .clear, in: RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .help(help)
+    }
+}
+
+private struct PresetsSidebarContent: View {
+    @EnvironmentObject var model: AppModel
+    private let columns = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Header
+            HStack(spacing: 6) {
+                Text("프리셋")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(StudioTheme.textPrimary)
+                Spacer()
+                Button {
+                    model.newPresetName = ""
+                    model.showSavePresetSheet = true
+                } label: {
+                    Image(systemName: "plus.rectangle.on.rectangle")
+                        .font(.system(size: 12))
+                        .foregroundStyle(StudioTheme.textMuted)
+                }
+                .buttonStyle(.plain)
+                .disabled(model.activePhoto == nil)
+                .help("현재 보정값을 내 프리셋으로 저장")
+
+                Menu {
+                    Button("프리셋 JSON 가져오기…") { model.importPresetsJSON() }
+                    Button("내 프리셋 JSON 내보내기…") { model.exportPresetsJSON() }
+                        .disabled(model.customPresets.isEmpty)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 12))
+                        .foregroundStyle(StudioTheme.textMuted)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 12)
+            .padding(.bottom, 8)
+
+            // Segmented: 추천 / 내 프리셋
+            HStack(spacing: 4) {
+                segPill("추천", active: model.presetTab == 0) { model.presetTab = 0 }
+                segPill("내 프리셋 (\(model.customPresets.count))", active: model.presetTab == 1) { model.presetTab = 1 }
+            }
+            .padding(.horizontal, 10)
+            .padding(.bottom, 6)
+
+            // Search bar
+            HStack(spacing: 5) {
+                Image(systemName: "magnifyingglass").font(.caption2).foregroundStyle(StudioTheme.textMuted)
+                TextField("프리셋 검색…", text: $model.presetSearch)
+                    .textFieldStyle(.plain)
+                    .font(.caption2)
+                    .foregroundStyle(StudioTheme.textPrimary)
+                if !model.presetSearch.isEmpty {
+                    Button { model.presetSearch = "" } label: {
+                        Image(systemName: "xmark.circle.fill").font(.caption2).foregroundStyle(StudioTheme.textMuted)
+                    }.buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 7).padding(.vertical, 4)
+            .background(StudioTheme.cardBg, in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(StudioTheme.border, lineWidth: 1))
+            .padding(.horizontal, 10)
+            .padding(.bottom, 8)
+
+            // Preset 2-col grid
+            ScrollView {
+                let rawList = model.presetTab == 0 ? Presets.builtIn : model.customPresets
+                let q = model.presetSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let list = q.isEmpty ? rawList : rawList.filter {
+                    $0.name.lowercased().contains(q) || $0.desc.lowercased().contains(q)
+                }
+                if list.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "bookmark.slash").font(.title3).foregroundStyle(StudioTheme.textMuted)
+                        Text("저장된 프리셋이 없습니다.\n우측 하단 '현재 프리셋 저장'을 눌러 추가하세요.")
+                            .font(.caption2)
+                            .multilineTextAlignment(.center)
+                            .foregroundStyle(StudioTheme.textMuted)
+                    }
+                    .padding(.top, 36)
+                    .padding(.horizontal, 12)
+                } else {
+                    LazyVGrid(columns: columns, spacing: 8) {
+                        ForEach(list) { preset in
+                            PresetCard(preset: preset,
+                                       isSelected: model.activePhoto?.activePresetId == preset.id,
+                                       thumb: model.activePhoto?.thumbnail)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 12)
+                }
+            }
+
+            Divider().background(StudioTheme.border)
+
+            // Bottom pinned: 인물 보정 강도 (Master Strength)
+            VStack(spacing: 4) {
+                StudioSliderRow(
+                    label: "인물 보정 강도",
+                    value: model.masterStrengthBinding,
+                    range: 0...100,
+                    defaultValue: 100,
+                    onEnd: { model.commitCheckpoint("마스터 강도") })
+            }
+            .padding(10)
+            .background(StudioTheme.barBg)
+        }
+    }
+
+    private func segPill(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption2.weight(active ? .bold : .medium))
+                .foregroundStyle(active ? .white : StudioTheme.textMuted)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 5)
+                .background(active ? StudioTheme.cardBg : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct PresetCard: View {
+    @EnvironmentObject var model: AppModel
+    let preset: StudioPreset
+    let isSelected: Bool
+    let thumb: CGImage?
+
+    var body: some View {
+        Button {
+            model.applyPreset(preset)
+        } label: {
+            ZStack(alignment: .bottomLeading) {
+                ZStack {
+                    LinearGradient(
+                        colors: [StudioTheme.color(hex: preset.swatchHexA), StudioTheme.color(hex: preset.swatchHexB)],
+                        startPoint: .topLeading, endPoint: .bottomTrailing)
+                    if let thumb {
+                        Image(decorative: thumb, scale: 1)
+                            .resizable()
+                            .scaledToFill()
+                            .opacity(preset.id == "bw_portrait" ? 0.85 : 0.72)
+                            .saturation(preset.id == "bw_portrait" ? 0 : 1)
+                            .blendMode(.luminosity)
+                    }
+                    LinearGradient(colors: [.clear, .black.opacity(0.82)], startPoint: .center, endPoint: .bottom)
+                }
+                .frame(height: 82)
+                .clipped()
+
+                HStack {
+                    Text(preset.name)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Spacer(minLength: 2)
+                    if preset.isAuto {
+                        Image(systemName: "sparkles").font(.system(size: 9)).foregroundStyle(StudioTheme.accentGold)
+                    }
+                }
+                .padding(.horizontal, 6)
+                .padding(.bottom, 5)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 7))
+            .overlay(
+                RoundedRectangle(cornerRadius: 7)
+                    .stroke(isSelected ? StudioTheme.accentGold : StudioTheme.border, lineWidth: isSelected ? 2 : 1)
+            )
+            .contextMenu {
+                if preset.isCustom {
+                    Button("프리셋 삭제", role: .destructive) { model.deleteCustomPreset(preset.id) }
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(model.activePhoto == nil)
+        .help(preset.desc)
+    }
+}
+
+private struct HistorySidebarContent: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("히스토리")
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(StudioTheme.textPrimary)
+                .padding(12)
+            Divider().background(StudioTheme.border)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 4) {
+                    let items = model.activePhoto?.history ?? []
+                    let curIdx = model.activePhoto?.historyIndex ?? 0
+                    if items.isEmpty {
+                        Text("편집 기록이 없습니다.")
+                            .font(.caption)
+                            .foregroundStyle(StudioTheme.textMuted)
+                            .padding(12)
+                    } else {
+                        ForEach(Array(items.enumerated()), id: \.element.id) { idx, snap in
+                            let isCurrent = (idx == curIdx)
+                            let isFuture = (idx > curIdx)
+                            Button { model.jumpToHistory(index: idx) } label: {
+                                HStack {
+                                    Text("\(idx + 1).")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(isCurrent ? StudioTheme.accentGold : StudioTheme.textMuted)
+                                    Text(snap.label)
+                                        .font(.caption.weight(isCurrent ? .semibold : .regular))
+                                        .foregroundStyle(isFuture ? StudioTheme.textMuted.opacity(0.6) : StudioTheme.textPrimary)
+                                    Spacer()
+                                    if isCurrent {
+                                        Circle().fill(StudioTheme.accentGold).frame(width: 6, height: 6)
+                                    }
+                                }
+                                .padding(.horizontal, 10).padding(.vertical, 6)
+                                .background(isCurrent ? StudioTheme.cardBg : .clear,
+                                            in: RoundedRectangle(cornerRadius: 5))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(8)
+            }
         }
     }
 }
 
-// MARK: - Preview (with click-to-heal overlay)
+// MARK: - Center Canvas Viewport (Zoom/Pan, Draggable Split, Click-to-Heal)
 
-struct PreviewPane: View {
+private struct StudioCanvasViewport: View {
     @EnvironmentObject var model: AppModel
+    @State private var dragStartPan: CGSize = .zero
+    @State private var pinchBaseZoom: Double? = nil
+    @State private var healHoverLoc: CGPoint? = nil
 
     var body: some View {
         ZStack {
-            Color(nsColor: .underPageBackgroundColor)
-            if let img = model.preview ?? model.sourceImage {
+            StudioTheme.canvasBg
+
+            if let photo = model.activePhoto, let img = photo.renderedPreview ?? Optional(photo.previewSource) {
                 GeometryReader { geo in
-                    let fitted = fitRect(imgW: CGFloat(img.width), imgH: CGFloat(img.height),
-                                         in: geo.size, inset: 16)
+                    let baseRect = fitRect(imgW: CGFloat(img.width), imgH: CGFloat(img.height),
+                                           in: geo.size, inset: 20)
+                    let scaledW = baseRect.width * model.zoomScale
+                    let scaledH = baseRect.height * model.zoomScale
+                    let centerX = geo.size.width * 0.5 + model.panOffset.width
+                    let centerY = geo.size.height * 0.5 + model.panOffset.height
+                    let activeRect = CGRect(x: centerX - scaledW * 0.5, y: centerY - scaledH * 0.5,
+                                            width: scaledW, height: scaledH)
+
                     ZStack(alignment: .topLeading) {
                         Image(decorative: img, scale: 1)
                             .resizable()
                             .interpolation(.high)
-                            .frame(width: fitted.width, height: fitted.height)
-                            .position(x: fitted.midX, y: fitted.midY)
+                            .frame(width: activeRect.width, height: activeRect.height)
+                            .position(x: activeRect.midX, y: activeRect.midY)
+                            .onTapGesture(count: 2) {
+                                if model.canvasTool != .heal {
+                                    if model.zoomScale > 1.05 { model.setZoomFit() } else { model.setZoom100() }
+                                }
+                            }
+                            .gesture(
+                                DragGesture(coordinateSpace: .named("viewport"))
+                                    .onChanged { val in
+                                        if model.canvasTool == .hand && model.zoomScale > 1.0 {
+                                            model.panOffset = CGSize(
+                                                width: dragStartPan.width + val.translation.width,
+                                                height: dragStartPan.height + val.translation.height)
+                                        }
+                                    }
+                                    .onEnded { _ in dragStartPan = model.panOffset }
+                            )
+                            .simultaneousGesture(
+                                MagnifyGesture()
+                                    .onChanged { val in
+                                        let base = pinchBaseZoom ?? model.zoomScale
+                                        if pinchBaseZoom == nil { pinchBaseZoom = base }
+                                        let next = max(0.5, min(4.0, base * Double(val.magnification)))
+                                        model.zoomScale = next
+                                        if next <= 1.0 { model.panOffset = .zero }
+                                        model.zoomPresetLabel = abs(next - 1.0) < 0.03 ? "맞춤" : "\(Int((next * 100).rounded()))%"
+                                    }
+                                    .onEnded { _ in pinchBaseZoom = nil }
+                            )
 
-                        if model.healMode {
-                            // Draw translucent target rings for placed spots
-                            ForEach(Array(model.healSpots.enumerated()), id: \.offset) { _, s in
-                                let r = CGFloat(s.radius) * max(fitted.width, fitted.height)
+                        // Interactive Clickable Face Bounding Box Overlay (Individual mode or Face Overlay toggle)
+                        if model.canvasTool != .heal && (model.showFaceOverlay || (!photo.applyAllFaces && photo.faceCount > 0)) {
+                            let bounds = photo.roiCache.faceBounds()
+                            ForEach(Array(bounds.enumerated()), id: \.offset) { fi, box in
+                                let isSelectedFace = (!photo.applyAllFaces && photo.selectedFaceIndex == fi)
+                                let rx = activeRect.minX + box.minX * activeRect.width
+                                let ry = activeRect.minY + box.minY * activeRect.height
+                                let rw = box.width * activeRect.width
+                                let rh = box.height * activeRect.height
+                                ZStack(alignment: .topLeading) {
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .stroke(isSelectedFace ? StudioTheme.accentGold : Color.white.opacity(0.65),
+                                                style: StrokeStyle(lineWidth: isSelectedFace ? 2.2 : 1.3,
+                                                                   dash: isSelectedFace ? [] : [5, 3]))
+                                    Text("인물 \(fi + 1)")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(isSelectedFace ? .black : .white)
+                                        .padding(.horizontal, 6).padding(.vertical, 2)
+                                        .background(isSelectedFace ? StudioTheme.accentGold : Color.black.opacity(0.72),
+                                                    in: Capsule())
+                                        .offset(x: 4, y: -18)
+                                }
+                                .frame(width: max(20, rw), height: max(20, rh))
+                                .position(x: rx + rw * 0.5, y: ry + rh * 0.5)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    if let idx = model.activeIndex {
+                                        model.photos[idx].applyAllFaces = false
+                                        model.photos[idx].selectedFaceIndex = fi
+                                    }
+                                }
+                            }
+                        }
+
+                        // Interactive Spot Healing Overlay + Live Brush Hover Ring
+                        if model.canvasTool == .heal {
+                            ForEach(Array(photo.healSpots.enumerated()), id: \.offset) { _, s in
+                                let r = CGFloat(s.radius) * max(activeRect.width, activeRect.height)
                                 Circle()
-                                    .stroke(Color.accentColor.opacity(0.85), lineWidth: 1.5)
-                                    .background(Circle().fill(Color.accentColor.opacity(0.16)))
+                                    .stroke(StudioTheme.accentGold.opacity(0.85), lineWidth: 1.4)
+                                    .background(Circle().fill(StudioTheme.accentGold.opacity(0.14)))
                                     .frame(width: max(8, r * 2), height: max(8, r * 2))
-                                    .position(x: fitted.minX + CGFloat(s.x) * fitted.width,
-                                              y: fitted.minY + CGFloat(s.y) * fitted.height)
+                                    .position(x: activeRect.minX + CGFloat(s.x) * activeRect.width,
+                                              y: activeRect.minY + CGFloat(s.y) * activeRect.height)
+                                    .allowsHitTesting(false)
+                            }
+                            if let hover = healHoverLoc, activeRect.contains(hover) {
+                                let hr = CGFloat(model.healRadius) * max(activeRect.width, activeRect.height)
+                                Circle()
+                                    .stroke(Color.white.opacity(0.95), lineWidth: 1.5)
+                                    .background(Circle().fill(StudioTheme.accentGold.opacity(0.16)))
+                                    .frame(width: max(10, hr * 2), height: max(10, hr * 2))
+                                    .position(hover)
+                                    .allowsHitTesting(false)
                             }
                             Color.clear
                                 .contentShape(Rectangle())
-                                .frame(width: fitted.width, height: fitted.height)
-                                .position(x: fitted.midX, y: fitted.midY)
-                                .gesture(DragGesture(minimumDistance: 0).onEnded { val in
-                                    let nx = Double((val.location.x - fitted.minX) / max(1, fitted.width))
-                                    let ny = Double((val.location.y - fitted.minY) / max(1, fitted.height))
+                                .frame(width: activeRect.width, height: activeRect.height)
+                                .position(x: activeRect.midX, y: activeRect.midY)
+                                .onContinuousHover(coordinateSpace: .named("viewport")) { phase in
+                                    switch phase {
+                                    case .active(let pt): healHoverLoc = pt
+                                    case .ended: healHoverLoc = nil
+                                    }
+                                }
+                                .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("viewport")).onEnded { val in
+                                    let nx = Double((val.location.x - activeRect.minX) / max(1, activeRect.width))
+                                    let ny = Double((val.location.y - activeRect.minY) / max(1, activeRect.height))
                                     if nx >= 0 && nx <= 1 && ny >= 0 && ny <= 1 {
                                         model.addHealSpot(nx: nx, ny: ny)
                                     }
                                 })
                         }
+
+                        // Full-Height Draggable Before/After Split Divider + Badges
+                        if model.compareSplitOn {
+                            let splitX = activeRect.minX + CGFloat(model.splitPos) * activeRect.width
+
+                            // Top badges ("원본" left | "보정" right)
+                            Text("원본")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 7).padding(.vertical, 3)
+                                .background(Color.black.opacity(0.72), in: Capsule())
+                                .position(x: max(activeRect.minX + 28, splitX - 30), y: activeRect.minY + 18)
+                                .allowsHitTesting(false)
+
+                            Text("보정")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(.black)
+                                .padding(.horizontal, 7).padding(.vertical, 3)
+                                .background(StudioTheme.accentGold.opacity(0.92), in: Capsule())
+                                .position(x: min(activeRect.maxX - 28, splitX + 30), y: activeRect.minY + 18)
+                                .allowsHitTesting(false)
+
+                            ZStack {
+                                Color.clear.frame(width: 28, height: activeRect.height)
+                                Rectangle()
+                                    .fill(Color.white.opacity(0.9))
+                                    .frame(width: 1.5, height: activeRect.height)
+                                ZStack {
+                                    Circle().fill(Color.black.opacity(0.78)).frame(width: 30, height: 30)
+                                    Circle().stroke(Color.white, lineWidth: 1.5).frame(width: 30, height: 30)
+                                    Image(systemName: "arrow.left.and.right")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundStyle(.white)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                            .position(x: splitX, y: activeRect.midY)
+                            .gesture(DragGesture(coordinateSpace: .named("viewport")).onChanged { val in
+                                let nx = Double((val.location.x - activeRect.minX) / max(1, activeRect.width))
+                                model.splitPos = min(0.98, max(0.02, nx))
+                                model.scheduleRender()
+                            })
+                        }
+                    }
+                    .coordinateSpace(name: "viewport")
+                    .onChange(of: model.panOffset) { _, newVal in
+                        if newVal == .zero { dragStartPan = .zero }
                     }
                 }
+                .clipped()
             } else {
-                VStack(spacing: 10) {
-                    Image(systemName: "photo").font(.system(size: 52)).foregroundStyle(.tertiary)
-                    Text("이미지를 열어 시작하세요").foregroundStyle(.secondary)
+                VStack(spacing: 14) {
+                    Image(systemName: "photo.on.rectangle.angled")
+                        .font(.system(size: 54))
+                        .foregroundStyle(Color.white.opacity(0.18))
+                    Text("사진을 열거나 여기로 드래그하세요")
+                        .font(.callout)
+                        .foregroundStyle(StudioTheme.textMuted)
+                    Button { model.openImages() } label: {
+                        Text("사진 열기 (다중 선택)")
+                            .font(.caption.bold())
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 16).padding(.vertical, 8)
+                            .background(StudioTheme.accentGold, in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain)
                 }
             }
 
+            // Floating HUD overlays (top-left progress/tool hint, bottom-left status, bottom-right compare)
             VStack {
                 HStack {
                     if model.isRendering {
-                        ProgressView().controlSize(.small)
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("렌더링…").font(.caption2).foregroundStyle(.white)
+                        }
+                        .padding(.horizontal, 10).padding(.vertical, 4)
+                        .background(.black.opacity(0.65), in: Capsule())
                     }
-                    if model.healMode {
-                        Text("스팟 힐링 모드: 사진의 잡티를 클릭해 피라미드 복원")
+                    if model.canvasTool == .heal {
+                        Text("스팟 힐링 모드 · 잡티를 클릭해 피라미드 복원")
                             .font(.caption2.bold())
+                            .foregroundStyle(.black)
                             .padding(.horizontal, 10).padding(.vertical, 4)
-                            .background(Color.accentColor.opacity(0.22), in: Capsule())
+                            .background(StudioTheme.accentGold, in: Capsule())
                     }
                     Spacer()
                 }
                 Spacer()
-                HStack {
+                HStack(spacing: 6) {
                     Text(model.status)
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption2)
+                        .foregroundStyle(StudioTheme.textMuted)
                         .padding(.horizontal, 10).padding(.vertical, 5)
-                        .background(.ultraThinMaterial, in: Capsule())
+                        .background(StudioTheme.barBg.opacity(0.88), in: Capsule())
+                        .overlay(Capsule().stroke(StudioTheme.border, lineWidth: 1))
+                    if model.lastRenderMs > 0 {
+                        Text(String(format: "Metal %.0fms", model.lastRenderMs))
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundStyle(Color.green.opacity(0.88))
+                            .padding(.horizontal, 7).padding(.vertical, 4)
+                            .background(StudioTheme.barBg.opacity(0.88), in: Capsule())
+                            .overlay(Capsule().stroke(StudioTheme.border, lineWidth: 1))
+                    }
                     Spacer()
+                    if let p = model.activePhoto {
+                        HStack(spacing: 6) {
+                            if p.faceCount > 0 {
+                                Button { model.showFaceOverlay.toggle() } label: {
+                                    Image(systemName: "person.viewfinder")
+                                        .font(.caption)
+                                        .foregroundStyle(model.showFaceOverlay ? StudioTheme.accentGold : .white)
+                                        .frame(width: 28, height: 26)
+                                        .background(StudioTheme.barBg.opacity(0.9), in: RoundedRectangle(cornerRadius: 6))
+                                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(StudioTheme.border, lineWidth: 1))
+                                }
+                                .buttonStyle(.plain)
+                                .help("검출된 얼굴 영역 표시 (⇧⌘F)")
+                            }
+                            Button {
+                                model.showOriginal.toggle()
+                                model.scheduleRender()
+                            } label: {
+                                Text(model.showOriginal ? "원본 표시 중" : "활성화")
+                                    .font(.caption2.bold())
+                                    .foregroundStyle(model.showOriginal ? .white : StudioTheme.accentGold)
+                                    .padding(.horizontal, 10).padding(.vertical, 5)
+                                    .background(StudioTheme.barBg.opacity(0.9), in: Capsule())
+                                    .overlay(Capsule().stroke(model.showOriginal ? StudioTheme.border : StudioTheme.accentGold.opacity(0.8), lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                            .help("원본 / 보정 전환 (\\)")
+
+                            Button { model.toggleCompareSplit() } label: {
+                                Image(systemName: "rectangle.split.2x1")
+                                    .font(.caption)
+                                    .foregroundStyle(model.compareSplitOn ? StudioTheme.accentGold : .white)
+                                    .frame(width: 28, height: 26)
+                                    .background(StudioTheme.barBg.opacity(0.9), in: RoundedRectangle(cornerRadius: 6))
+                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(StudioTheme.border, lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                            .help("좌/우 분할 비교 (⌘B)")
+                        }
+                    }
                 }
             }
-            .padding(14)
+            .padding(12)
         }
     }
 
@@ -138,393 +835,1298 @@ struct PreviewPane: View {
     }
 }
 
-// MARK: - Controls (5-tab studio panel)
+// MARK: - Bottom Multi-Photo Filmstrip Bar
 
-struct ControlsPane: View {
+private struct FilmstripBar: View {
     @EnvironmentObject var model: AppModel
-    @Binding var activeTab: ControlTab
 
     var body: some View {
         VStack(spacing: 0) {
-            VStack(spacing: 8) {
-                DetectionStatus()
-                if model.faceCount > 1 {
-                    FaceSelectorBar()
-                }
-                Picker("", selection: $activeTab) {
-                    ForEach(ControlTab.allCases) { tab in
-                        Text(tab.rawValue).tag(tab)
+            // Metadata + Filter/Sort + Rating + Zoom bar
+            HStack(spacing: 10) {
+                HStack(spacing: 6) {
+                    Menu {
+                        ForEach(PhotoFilter.allCases) { f in
+                            Button(model.photoFilter == f ? "✓ \(f.rawValue)" : f.rawValue) { model.photoFilter = f }
+                        }
+                    } label: {
+                        Image(systemName: model.photoFilter == .all ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(model.photoFilter == .all ? StudioTheme.textMuted : StudioTheme.accentGold)
+                    }
+                    .menuStyle(.borderlessButton).fixedSize()
+                    .help("사진 필터 (\(model.photoFilter.rawValue))")
+
+                    Menu {
+                        ForEach(PhotoSort.allCases) { s in
+                            Button(model.photoSort == s ? "✓ \(s.rawValue)" : s.rawValue) { model.photoSort = s }
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up.arrow.down")
+                            .font(.system(size: 10))
+                            .foregroundStyle(StudioTheme.textMuted)
+                    }
+                    .menuStyle(.borderlessButton).fixedSize()
+                    .help("정렬 (\(model.photoSort.rawValue))")
+
+                    let shownCount = model.filteredPhotos.count
+                    Text(model.photoFilter == .all ? "\(model.photos.count)장 사진" : "\(shownCount)/\(model.photos.count)장 (\(model.photoFilter.rawValue))")
+                        .font(.caption2).foregroundStyle(StudioTheme.textMuted)
+                    if let p = model.activePhoto {
+                        Text("· \(p.fileName)")
+                            .font(.caption2).foregroundStyle(StudioTheme.textPrimary)
+                            .lineLimit(1)
                     }
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-            }
-            .padding(.horizontal, 14)
-            .padding(.top, 12)
-            .padding(.bottom, 8)
 
-            Divider()
+                Spacer()
+
+                if let p = model.activePhoto {
+                    // Flag & 5-star rating
+                    Button { model.toggleFlag() } label: {
+                        Image(systemName: p.flagged ? "flag.fill" : "flag")
+                            .font(.caption2)
+                            .foregroundStyle(p.flagged ? StudioTheme.accentGold : StudioTheme.textMuted)
+                    }.buttonStyle(.plain)
+
+                    HStack(spacing: 2) {
+                        ForEach(1...5, id: \.self) { star in
+                            Button { model.setRating(star) } label: {
+                                Image(systemName: star <= p.rating ? "star.fill" : "star")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(star <= p.rating ? StudioTheme.accentGold : StudioTheme.textMuted.opacity(0.5))
+                            }.buttonStyle(.plain)
+                        }
+                    }
+
+                    Divider().frame(height: 12).background(StudioTheme.border)
+
+                    // Zoom controls (맞춤 / 1:1 / %)
+                    HStack(spacing: 4) {
+                        zoomChip("맞춤", active: model.zoomPresetLabel == "맞춤") { model.setZoomFit() }
+                        zoomChip("1:1", active: model.zoomPresetLabel == "1:1") { model.setZoom100() }
+                        Menu {
+                            Button("50%") { model.setZoomPercent(50) }
+                            Button("100% (맞춤)") { model.setZoomFit() }
+                            Button("150%") { model.setZoomPercent(150) }
+                            Button("200%") { model.setZoomPercent(200) }
+                            Button("300%") { model.setZoomPercent(300) }
+                        } label: {
+                            Text(model.zoomPresetLabel)
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(StudioTheme.textPrimary)
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(StudioTheme.cardBg, in: RoundedRectangle(cornerRadius: 4))
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 28)
+            .background(StudioTheme.barBg)
+
+            Divider().background(StudioTheme.border)
+
+            // Thumbnail strip
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(model.filteredPhotos) { photo in
+                        let selected = (photo.id == model.activePhotoID)
+                        Button { model.selectPhoto(photo.id) } label: {
+                            ZStack(alignment: .topTrailing) {
+                                Image(decorative: photo.thumbnail, scale: 1)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .frame(width: 62, height: 62)
+                                    .clipped()
+                                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                                HStack(spacing: 2) {
+                                    if photo.flagged {
+                                        Image(systemName: "flag.fill")
+                                            .font(.system(size: 8))
+                                            .foregroundStyle(StudioTheme.accentGold)
+                                    }
+                                    if photo.isEdited {
+                                        Circle()
+                                            .fill(StudioTheme.accentGold)
+                                            .frame(width: 7, height: 7)
+                                    }
+                                }
+                                .padding(4)
+                            }
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 5)
+                                    .stroke(selected ? StudioTheme.accentGold : StudioTheme.border,
+                                            lineWidth: selected ? 2 : 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            Button("목록에서 제거", role: .destructive) { model.removePhoto(photo.id) }
+                        }
+                    }
+
+                    Button { model.openImages() } label: {
+                        VStack(spacing: 3) {
+                            Image(systemName: "plus").font(.caption.bold())
+                            Text("추가").font(.system(size: 9))
+                        }
+                        .foregroundStyle(StudioTheme.textMuted)
+                        .frame(width: 54, height: 62)
+                        .background(StudioTheme.cardBg, in: RoundedRectangle(cornerRadius: 5))
+                        .overlay(RoundedRectangle(cornerRadius: 5).stroke(StudioTheme.border, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+            }
+            .background(StudioTheme.panelBg)
+        }
+    }
+
+    private func zoomChip(_ text: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(text)
+                .font(.caption2.weight(active ? .bold : .regular))
+                .foregroundStyle(active ? StudioTheme.accentGold : StudioTheme.textMuted)
+                .padding(.horizontal, 6).padding(.vertical, 2)
+                .background(active ? StudioTheme.cardBg : .clear, in: RoundedRectangle(cornerRadius: 4))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - Right Studio Inspector + Bottom Save Preset / Sync Bar
+
+private struct RightInspectorView: View {
+    @EnvironmentObject var model: AppModel
+    @State private var expandedSections: Set<PortraitSection> = [.blemish, .skin, .wrinkle, .shape, .eyes, .makeup]
+    @State private var selectedHSLBand: Int = 0
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Inspector header
+            HStack {
+                Image(systemName: iconFor(model.rightCategory))
+                    .foregroundStyle(StudioTheme.accentGold)
+                    .font(.system(size: 13))
+                Text(model.rightCategory.rawValue)
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(StudioTheme.textPrimary)
+                Spacer()
+                if let p = model.activePhoto {
+                    Text(p.faceCount > 0 ? "얼굴 \(p.faceCount)" : "인물 없음")
+                        .font(.caption2)
+                        .foregroundStyle(p.faceCount > 0 ? Color.green : StudioTheme.textMuted)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Color.white.opacity(0.06), in: Capsule())
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 38)
+            .background(StudioTheme.barBg)
+
+            Divider().background(StudioTheme.border)
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    switch activeTab {
-                    case .skin:      skinTab
-                    case .features:  featuresTab
-                    case .makeup:    makeupTab
-                    case .hairBody:  hairBodyTab
-                    case .sceneTone: sceneToneTab
-                    }
-
-                    GroupBox("비교") {
-                        SliderRow(label: "비교 분할", value: model.splitBinding, range: 0...100,
-                                  onEnd: { model.commitHistoryCheckpoint() })
-                            .padding(.vertical, 2)
+                VStack(alignment: .leading, spacing: 10) {
+                    switch model.rightCategory {
+                    case .aiLab:    aiLabSection
+                    case .color:    colorSection
+                    case .portrait: portraitSection
+                    case .hair:     hairSection
+                    case .body:     bodySection
+                    case .scene:    sceneSection
+                    case .crop:     cropSection
+                    case .heal:     healSection
                     }
                 }
-                .padding(14)
+                .padding(12)
             }
+
+            Divider().background(StudioTheme.border)
+
+            // Bottom pinned action buttons (현재 프리셋 저장 | 동기화)
+            HStack(spacing: 8) {
+                Button {
+                    model.newPresetName = ""
+                    model.showSavePresetSheet = true
+                } label: {
+                    Text("현재 프리셋 저장")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(StudioTheme.textPrimary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 7)
+                        .background(StudioTheme.cardBg, in: RoundedRectangle(cornerRadius: 7))
+                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(StudioTheme.border, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(model.activePhoto == nil)
+
+                Button {
+                    model.syncToAllPhotos()
+                } label: {
+                    Text("동기화")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(StudioTheme.textPrimary)
+                        .frame(width: 74)
+                        .padding(.vertical, 7)
+                        .background(StudioTheme.cardBg, in: RoundedRectangle(cornerRadius: 7))
+                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(StudioTheme.border, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(model.photos.count < 2)
+                .help("현재 보정값을 필름스트립의 모든 사진에 일괄 적용")
+            }
+            .padding(10)
+            .background(StudioTheme.barBg)
         }
+        .background(StudioTheme.panelBg)
     }
 
-    // MARK: Tab 1 — 피부 · 잡티 · 피라미드 복원
+    // MARK: Portrait Inspector (matching reference layout)
 
-    private var skinTab: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            GroupBox {
-                VStack(alignment: .leading, spacing: 8) {
-                    Toggle(isOn: model.faceOn) {
-                        Text("얼굴 보정 활성").font(.callout.bold())
-                    }
-                    if model.faceRetouchOn {
-                        if model.faceCount == 0 && model.sourceImage != nil {
-                            Text("얼굴이 검출되지 않았습니다.")
-                                .font(.caption2).foregroundStyle(.orange)
+    private var portraitSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let idx = model.activeIndex {
+                // Subject-specific smart profile chips (여성 / 남성 / 어린이 / 시니어)
+                HStack(spacing: 5) {
+                    ForEach(SubjectProfile.allCases) { prof in
+                        targetChip(prof.rawValue, active: model.photos[idx].activeSubjectProfile == prof) {
+                            model.applySubjectProfile(prof)
                         }
-                        ForEach(ParamGroups.skin, id: \.key) { d in
-                            SliderRow(label: d.label, value: model.retouch(d.key), range: 0...100,
-                                      onEnd: { model.commitHistoryCheckpoint() })
+                    }
+                    Spacer()
+                }
+
+                // Target chips: 모두 / 개별 + Face Retouch master toggle
+                HStack(spacing: 5) {
+                    targetChip("모두", active: model.photos[idx].applyAllFaces) {
+                        model.photos[idx].applyAllFaces = true
+                    }
+                    targetChip("개별", active: !model.photos[idx].applyAllFaces) {
+                        model.photos[idx].applyAllFaces = false
+                    }
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { model.faceRetouchOn },
+                        set: { model.faceRetouchOn = $0; model.scheduleRender() }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .labelsHidden()
+                }
+
+                if model.photos[idx].isAnalyzed && model.photos[idx].faceCount == 0 {
+                    HStack(spacing: 6) {
+                        Image(systemName: "info.circle").font(.caption2).foregroundStyle(.orange)
+                        Text("검출된 얼굴이 없어 인물 보정이 적용되지 않습니다.")
+                            .font(.caption2).foregroundStyle(StudioTheme.textMuted)
+                    }
+                    .padding(7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                }
+
+                if !model.photos[idx].applyAllFaces && model.photos[idx].faceCount > 0 {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 5) {
+                            ForEach(0..<min(DetectConfig.maxFaces, model.photos[idx].faceCount), id: \.self) { f in
+                                targetChip("인물 \(f + 1)", active: model.photos[idx].selectedFaceIndex == f) {
+                                    model.photos[idx].selectedFaceIndex = f
+                                }
+                            }
                         }
                     }
-                }.padding(.vertical, 4)
-            }
-
-            GroupBox("피라미드 잡티 복원 (PatchMatch)") {
-                VStack(alignment: .leading, spacing: 6) {
-                    SliderRow(label: "자동 피라미드", value: model.pyramidBlemishBinding, range: 0...100,
-                              onEnd: { model.commitHistoryCheckpoint() })
-                    Toggle("수동 스팟 클릭 모드", isOn: $model.healMode)
-                        .font(.caption)
-                    HStack(spacing: 8) {
-                        Text("브러시 크기").frame(width: 84, alignment: .leading).font(.caption)
-                        Slider(value: $model.healRadius, in: 0.006...0.045)
-                        Text("\(Int((model.healRadius * 1000).rounded()))")
-                            .frame(width: 32, alignment: .trailing)
-                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    }
-                    HStack(spacing: 8) {
-                        Text("스팟 \(model.healSpots.count)개").font(.caption2).foregroundStyle(.secondary)
-                        Spacer()
-                        Button("마지막 취소") { model.undoLastSpot() }
-                            .controlSize(.small).disabled(model.healSpots.isEmpty)
-                        Button("전체 삭제") { model.clearSpots() }
-                            .controlSize(.small).disabled(model.healSpots.isEmpty)
-                    }
-                }.padding(.vertical, 4)
-            }
-
-            GroupBox("주름 · 다크서클 · 목주름") {
-                VStack(spacing: 6) {
-                    ForEach(ParamGroups.wrinkles, id: \.key) { d in
-                        SliderRow(label: d.label, value: model.retouch(d.key), range: 0...100,
-                                  onEnd: { model.commitHistoryCheckpoint() })
-                    }
-                }.padding(.vertical, 4)
-            }
-        }
-    }
-
-    // MARK: Tab 2 — 눈 · 입 · 치아 · 형태
-
-    private var featuresTab: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            GroupBox("눈 · 공막 · 홍채 · 치아") {
-                VStack(spacing: 6) {
-                    ForEach(ParamGroups.eyesTeeth, id: \.key) { d in
-                        SliderRow(label: d.label, value: model.retouch(d.key), range: 0...100,
-                                  onEnd: { model.commitHistoryCheckpoint() })
-                    }
-                }.padding(.vertical, 4)
-            }
-            GroupBox("얼굴형 워프") {
-                VStack(spacing: 6) {
-                    ForEach(ParamGroups.warp, id: \.key) { d in
-                        SliderRow(label: d.label, value: model.warp(d.key),
-                                  range: d.signed ? -100...100 : 0...100,
-                                  onEnd: { model.commitHistoryCheckpoint() })
-                    }
-                }.padding(.vertical, 4)
-            }
-        }
-    }
-
-    // MARK: Tab 3 — 메이크업 · 3D 입체 윤곽 (LayerBlend 5모드)
-
-    private var makeupTab: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            GroupBox("메이크업 · 블렌드 모드") {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("블렌드").frame(width: 84, alignment: .leading).font(.caption)
-                        Picker("", selection: model.retouch("makeupBlendMode")) {
-                            Text("자동").tag(0.0)
-                            Text("Normal").tag(1.0)
-                            Text("Multiply").tag(2.0)
-                            Text("Screen").tag(3.0)
-                            Text("Darken").tag(4.0)
-                            Text("Lighten").tag(5.0)
-                        }.labelsHidden()
-                    }
-                    HStack {
-                        Text("립 컬러").frame(width: 84, alignment: .leading).font(.caption)
-                        Picker("", selection: model.retouch("lipColor")) {
-                            Text("로즈").tag(0.0); Text("코랄").tag(1.0); Text("레드").tag(2.0)
-                            Text("베리").tag(3.0); Text("누드").tag(4.0); Text("플럼").tag(5.0)
-                        }.labelsHidden()
-                    }
-                    SliderRow(label: "립 메이크업", value: model.retouch("lipMakeup"), range: 0...100,
-                              onEnd: { model.commitHistoryCheckpoint() })
-                    HStack {
-                        Text("블러셔 톤").frame(width: 84, alignment: .leading).font(.caption)
-                        Picker("", selection: model.retouch("blushTone")) {
-                            Text("피치").tag(0.0); Text("로즈").tag(1.0)
-                            Text("핑크").tag(2.0); Text("애프리콧").tag(3.0)
-                        }.labelsHidden()
-                    }
-                    SliderRow(label: "블러셔", value: model.retouch("blush"), range: 0...100,
-                              onEnd: { model.commitHistoryCheckpoint() })
-                    SliderRow(label: "아이 섀도우", value: model.retouch("eyeMakeup"), range: 0...100,
-                              onEnd: { model.commitHistoryCheckpoint() })
-                    SliderRow(label: "속눈썹 라인", value: model.retouch("lashLine"), range: 0...100,
-                              onEnd: { model.commitHistoryCheckpoint() })
-                }.padding(.vertical, 4)
-            }
-
-            GroupBox("3D 입체 윤곽 (FaceStereo)") {
-                VStack(spacing: 6) {
-                    SliderRow(label: "입체 음영", value: model.retouch("faceStereo"), range: 0...100,
-                              onEnd: { model.commitHistoryCheckpoint() })
-                }.padding(.vertical, 4)
-            }
-        }
-    }
-
-    // MARK: Tab 4 — 헤어 · 손/바디 피부 · 의상
-
-    private var hairBodyTab: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            GroupBox("헤어 (잔머리 · 윤기 · 가르마)") {
-                VStack(spacing: 6) {
-                    SliderRow(label: "잔머리 정리", value: model.retouch("strayHair"), range: 0...100,
-                              onEnd: { model.commitHistoryCheckpoint() })
-                    SliderRow(label: "모발 윤기", value: model.retouch("hairGloss"), range: 0...100,
-                              onEnd: { model.commitHistoryCheckpoint() })
-                    SliderRow(label: "가르마 보정", value: model.retouch("hairSeam"), range: 0...100,
-                              onEnd: { model.commitHistoryCheckpoint() })
-                }.padding(.vertical, 4)
-            }
-
-            GroupBox("손 · 바디 피부 · 의상") {
-                VStack(spacing: 6) {
-                    if !model.hasBodySkin && model.sourceImage != nil {
-                        Text("바디 피부 마스크가 없으면 효과가 제한됩니다.")
-                            .font(.caption2).foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    SliderRow(label: "손·바디 피부", value: model.grade("bodySkinSmooth"), range: 0...100,
-                              onEnd: { model.commitHistoryCheckpoint() })
-                    SliderRow(label: "의상 주름", value: model.grade("clothesSmooth"), range: 0...100,
-                              onEnd: { model.commitHistoryCheckpoint() })
-                }.padding(.vertical, 4)
-            }
-        }
-    }
-
-    // MARK: Tab 5 — 배경 · 렌즈 보케 · 조명 · 글로우 · 색감
-
-    private var sceneToneTab: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            GroupBox("배경 · 커널 보케 · 스튜디오광") {
-                VStack(spacing: 6) {
-                    if !model.hasSegmentation && model.sourceImage != nil {
-                        Text("인물 분리가 없어 배경 효과는 전체에 적용됩니다.")
-                            .font(.caption2).foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    ForEach(ParamGroups.background, id: \.key) { d in
-                        SliderRow(label: d.label, value: model.grade(d.key), range: 0...100,
-                                  onEnd: { model.commitHistoryCheckpoint() })
-                    }
-                    HStack {
-                        Text("조명 방향").frame(width: 84, alignment: .leading).font(.caption)
-                        Picker("", selection: model.grade("studioDir")) {
-                            Text("정면").tag(0.0); Text("좌").tag(1.0); Text("우").tag(2.0)
-                        }.labelsHidden().pickerStyle(.segmented)
-                    }
-                    HStack {
-                        Text("조명 블렌드").frame(width: 84, alignment: .leading).font(.caption)
-                        Picker("", selection: model.grade("studioBlendMode")) {
-                            Text("Screen").tag(0.0); Text("Normal").tag(1.0); Text("Lighten").tag(3.0)
-                        }.labelsHidden().pickerStyle(.segmented)
-                    }
-                }.padding(.vertical, 4)
-            }
-
-            GroupBox("톤 · 색감") {
-                VStack(spacing: 6) {
-                    ForEach(ParamGroups.tone, id: \.key) { d in
-                        SliderRow(label: d.label, value: model.grade(d.key), range: -100...100,
-                                  onEnd: { model.commitHistoryCheckpoint() })
-                    }
-                }.padding(.vertical, 4)
-            }
-
-            GroupBox("효과 (글로우 · 비네팅 · 그레인)") {
-                VStack(spacing: 6) {
-                    ForEach(ParamGroups.effect, id: \.key) { d in
-                        SliderRow(label: d.label, value: model.grade(d.key), range: 0...100,
-                                  onEnd: { model.commitHistoryCheckpoint() })
-                    }
-                }.padding(.vertical, 4)
-            }
-        }
-    }
-}
-
-// MARK: - Status chips & Multi-face bar
-
-private struct DetectionStatus: View {
-    @EnvironmentObject var model: AppModel
-    var body: some View {
-        if model.sourceImage != nil {
-            HStack(spacing: 6) {
-                chip("얼굴 \(model.faceCount)", model.faceCount > 0 ? .green : .secondary)
-                chip(model.hasSegmentation ? "매트 ✓" : "매트 —", model.hasSegmentation ? .green : .secondary)
-                if model.hasFaceParsing {
-                    chip("Parsing ✓", .blue)
                 }
-                if model.hasBodySkin {
-                    chip("BodySkin", .teal)
+            }
+
+            // Master Portrait Strength Slider
+            VStack(spacing: 4) {
+                StudioSliderRow(
+                    label: "마스터 슬라이더",
+                    value: model.masterStrengthBinding,
+                    range: 0...100,
+                    defaultValue: 100,
+                    onEnd: { model.commitCheckpoint("마스터 슬라이더") })
+            }
+            .padding(8)
+            .background(StudioTheme.cardBg, in: RoundedRectangle(cornerRadius: 7))
+
+            // 1. 피부 결점 제거
+            collapsiblePortraitSection(.blemish, resetAction: {
+                model.resetKeys(retouch: ["blemishRemove", "pyramidBlemish", "greaseRemove", "darkCircles", "eyeBags", "lipWrinkles", "glassesGlare", "protectBeard"], label: "피부 결점 제거")
+            }) {
+                StudioSliderRow(label: "잡티 제거", value: model.retouch("blemishRemove"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("잡티 제거") })
+                StudioSliderRow(label: "여드름 제거(피라미드)", value: model.pyramidBlemishBinding, range: 0...100,
+                                onEnd: { model.commitCheckpoint("여드름 제거") })
+                HStack {
+                    Text("얼굴 점 제거").font(.caption).foregroundStyle(StudioTheme.textPrimary)
+                    Spacer()
+                    Toggle("", isOn: model.removeMolesBinding)
+                        .toggleStyle(.switch).controlSize(.mini).labelsHidden()
                 }
+                StudioSliderRow(label: "얼굴 기름기 제거", value: model.retouch("greaseRemove"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("기름기 제거") })
+                StudioSliderRow(label: "다크서클 제거", value: model.retouch("darkCircles"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("다크서클 제거") })
+                StudioSliderRow(label: "눈밑 지방 제거(애교살 보존)", value: model.retouch("eyeBags"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("눈밑 지방") })
+                StudioSliderRow(label: "입술 주름·각질 제거", value: model.retouch("lipWrinkles"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("입술 각질") })
+                StudioSliderRow(label: "안경 반사광 제거", value: model.retouch("glassesGlare"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("안경 반사광") })
+                HStack {
+                    Text("수염 보호").font(.caption).foregroundStyle(StudioTheme.textPrimary)
+                    Spacer()
+                    Toggle("", isOn: model.protectBeardBinding)
+                        .toggleStyle(.switch).controlSize(.mini).labelsHidden()
+                }
+            }
+
+            // 2. 피부 보정
+            collapsiblePortraitSection(.skin, resetAction: {
+                model.resetKeys(retouch: ["skinSmooth", "skinTexture", "foggySmooth", "skinDB", "skinTone", "skinTemp", "skinGlow", "redness"], label: "피부 보정")
+            }) {
+                StudioSliderRow(label: "주파수 분리 (피부결)", value: model.retouch("skinSmooth"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("피부결") })
+                StudioSliderRow(label: "질감 유지 (고주파)", value: model.retouch("skinTexture", defaultVal: 55), range: 0...100,
+                                defaultValue: 55,
+                                onEnd: { model.commitCheckpoint("질감 유지") })
+                StudioSliderRow(label: "부드러운 피부 (Foggy)", value: model.retouch("foggySmooth"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("부드러운 피부") })
+                StudioSliderRow(label: "닷지 앤 번 평면화", value: model.retouch("skinDB"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("닷지 앤 번") })
+                StudioSliderRow(label: "피부 톤 균일화", value: model.retouch("skinTone"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("피부 톤") })
+                StudioSliderRow(label: "피부 색온도", value: model.retouch("skinTemp"), range: -50...50,
+                                onEnd: { model.commitCheckpoint("피부 색온도") })
+                StudioSliderRow(label: "피부 광채", value: model.retouch("skinGlow"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("피부 광채") })
+                StudioSliderRow(label: "붉은기 완화", value: model.retouch("redness"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("붉은기 완화") })
+            }
+
+            // 3. 주름 완화
+            collapsiblePortraitSection(.wrinkle, resetAction: {
+                model.resetKeys(retouch: ["foreheadWrinkles", "nasolabial", "eyeWrinkles", "neckWrinkles", "neckRefine", "doubleChin"], label: "주름 완화")
+            }) {
+                StudioSliderRow(label: "이마·미간 주름", value: model.retouch("foreheadWrinkles"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("이마 주름") })
+                StudioSliderRow(label: "팔자주름", value: model.retouch("nasolabial"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("팔자주름") })
+                StudioSliderRow(label: "눈가 주름", value: model.retouch("eyeWrinkles"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("눈가 주름") })
+                StudioSliderRow(label: "목주름", value: model.retouch("neckWrinkles"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("목주름") })
+                StudioSliderRow(label: "목주름 정밀 (V3)", value: model.retouch("neckRefine"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("목주름 정밀") })
+                StudioSliderRow(label: "이중턱 음영", value: model.retouch("doubleChin"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("이중턱 음영") })
+            }
+
+            // 4. 얼굴형 · 입체 윤곽 · 대칭
+            collapsiblePortraitSection(.shape, resetAction: {
+                model.resetKeys(retouch: ["faceStereo"], warp: [
+                    "faceSymmetry", "eyeSymmetry", "faceSize", "headSize", "jawline", "faceWidth",
+                    "cheekbone", "temple", "chinLength", "eyeSize", "noseWidth", "noseLength",
+                    "mouthWidth", "smile", "forehead", "doubleChin"
+                ], label: "얼굴형")
+            }) {
+                StudioSliderRow(label: "얼굴 좌우 대칭", value: model.warp("faceSymmetry"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("좌우 대칭") })
+                StudioSliderRow(label: "눈 대칭", value: model.warp("eyeSymmetry"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("눈 대칭") })
+                StudioSliderRow(label: "얼굴 크기", value: model.warp("faceSize"), range: -50...50,
+                                onEnd: { model.commitCheckpoint("얼굴 크기") })
+                StudioSliderRow(label: "브이라인 (턱선)", value: model.warp("jawline"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("브이라인") })
+                StudioSliderRow(label: "얼굴 너비", value: model.warp("faceWidth"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("얼굴 너비") })
+                StudioSliderRow(label: "광대 축소/확대", value: model.warp("cheekbone"), range: -50...50,
+                                onEnd: { model.commitCheckpoint("광대") })
+                StudioSliderRow(label: "관자놀이 채움", value: model.warp("temple"), range: -50...50,
+                                onEnd: { model.commitCheckpoint("관자놀이") })
+                StudioSliderRow(label: "턱끝 길이", value: model.warp("chinLength"), range: -50...50,
+                                onEnd: { model.commitCheckpoint("턱끝 길이") })
+                StudioSliderRow(label: "눈 크기", value: model.warp("eyeSize"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("눈 크기") })
+                StudioSliderRow(label: "코 폭", value: model.warp("noseWidth"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("코 폭") })
+                StudioSliderRow(label: "코 길이", value: model.warp("noseLength"), range: -50...50,
+                                onEnd: { model.commitCheckpoint("코 길이") })
+                StudioSliderRow(label: "입 너비", value: model.warp("mouthWidth"), range: -50...50,
+                                onEnd: { model.commitCheckpoint("입 너비") })
+                StudioSliderRow(label: "입꼬리 미소", value: model.warp("smile"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("미소") })
+                StudioSliderRow(label: "이마 비율", value: model.warp("forehead"), range: -100...100,
+                                onEnd: { model.commitCheckpoint("이마 비율") })
+                StudioSliderRow(label: "이중턱 정리", value: model.warp("doubleChin"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("이중턱") })
+                StudioSliderRow(label: "닷지 앤 번 입체화 (3D)", value: model.retouch("faceStereo"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("3D 입체 윤곽") })
+            }
+
+            // 5. 눈 · 입 · 치아
+            collapsiblePortraitSection(.eyes, resetAction: {
+                model.resetKeys(retouch: ["eyeBrighten", "eyeClarity", "eyeWhiten", "irisEnhance", "redEyeRemove", "teethWhite", "teethRefine"], label: "눈·치아")
+            }) {
+                StudioSliderRow(label: "눈 밝기", value: model.retouch("eyeBrighten"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("눈 밝기") })
+                StudioSliderRow(label: "눈 선명도", value: model.retouch("eyeClarity"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("눈 선명도") })
+                StudioSliderRow(label: "흰자(공막) 미백", value: model.retouch("eyeWhiten"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("공막 미백") })
+                StudioSliderRow(label: "홍채 보정·캐치라이트", value: model.retouch("irisEnhance"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("홍채 보정") })
+                StudioSliderRow(label: "적목 제거", value: model.retouch("redEyeRemove"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("적목 제거") })
+                StudioSliderRow(label: "치아 미백", value: model.retouch("teethWhite"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("치아 미백") })
+                StudioSliderRow(label: "치아 보완(치간 틈)", value: model.retouch("teethRefine"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("치아 보완") })
+            }
+
+            // 6. 메이크업 (LayerBlend 5모드 + 스와치)
+            collapsiblePortraitSection(.makeup, resetAction: {
+                model.resetKeys(retouch: ["makeupBlendMode", "lipColor", "lipMakeup", "blushTone", "blush", "eyeMakeup", "lashLine", "eyebrowEnhance"], label: "메이크업")
+            }) {
+                HStack {
+                    Text("블렌드 모드").font(.caption).foregroundStyle(StudioTheme.textMuted)
+                    Spacer()
+                    Picker("", selection: model.retouch("makeupBlendMode")) {
+                        Text("자동").tag(0.0); Text("Normal").tag(1.0); Text("Multiply").tag(2.0)
+                        Text("Screen").tag(3.0); Text("Darken").tag(4.0); Text("Lighten").tag(5.0)
+                    }.labelsHidden().frame(width: 110)
+                }
+                StudioSliderRow(label: "아이브로우 (눈썹)", value: model.retouch("eyebrowEnhance"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("아이브로우") })
+                SwatchRow(label: "립 컬러", colors: ["#c2566b", "#e0705a", "#bf2a3c", "#8e2b52", "#c98f7e", "#6f2f52"],
+                          selection: model.retouch("lipColor"))
+                StudioSliderRow(label: "립 메이크업", value: model.retouch("lipMakeup"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("립 메이크업") })
+                SwatchRow(label: "블러셔 톤", colors: ["#e8a07f", "#d97f92", "#e79bb3", "#e6b183"],
+                          selection: model.retouch("blushTone"))
+                StudioSliderRow(label: "블러셔", value: model.retouch("blush"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("블러셔") })
+                StudioSliderRow(label: "아이 섀도우", value: model.retouch("eyeMakeup"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("아이 섀도우") })
+                StudioSliderRow(label: "속눈썹 라인", value: model.retouch("lashLine"), range: 0...100,
+                                onEnd: { model.commitCheckpoint("속눈썹 라인") })
+            }
+        }
+    }
+
+    // MARK: Other Rail Categories
+
+    private var aiLabSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            studioBox("AI 엔진 상태") {
+                if let p = model.activePhoto {
+                    infoRow("검출 엔진", p.roiCache.detectorName)
+                    infoRow("검출된 얼굴", "\(p.faceCount)명 (478 랜드마크)")
+                    infoRow("인물 매트", p.hasSegmentation ? "활성 ✓" : "미검출")
+                    infoRow("바디 피부", p.hasBodySkin ? "활성 ✓" : "미검출")
+                    infoRow("FaceParsing", p.hasFaceParsing ? "19-class 활성 ✓" : "랜드마크 폴백")
+                } else {
+                    Text("사진을 열면 AI 분석 상태가 표시됩니다.").font(.caption).foregroundStyle(StudioTheme.textMuted)
+                }
+            }
+            studioBox("원클릭 AI 보정") {
+                Button {
+                    if let auto = Presets.builtIn.first(where: { $0.isAuto }) { model.applyPreset(auto) }
+                } label: {
+                    Label("사진 톤·인물 원클릭 자동 보정", systemImage: "sparkles")
+                        .font(.caption.bold())
+                        .foregroundStyle(.black)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(StudioTheme.accentGold, in: RoundedRectangle(cornerRadius: 7))
+                }
+                .buttonStyle(.plain)
+                .disabled(model.activePhoto == nil)
+            }
+        }
+    }
+
+    private var colorSection: some View {
+        let hslMeta: [(name: String, hex: String)] = [
+            ("레드", "#e74c3c"), ("오렌지", "#e67e22"), ("옐로우", "#f1c40f"), ("그린", "#2ecc71"),
+            ("아쿠아", "#1abc9c"), ("블루", "#3498db"), ("퍼플", "#9b59b6"), ("마젠타", "#e84393"),
+        ]
+        return VStack(alignment: .leading, spacing: 10) {
+            studioBox("실시간 히스토그램 (RGB · 휘도)") {
+                LiveHistogramView(data: model.activeHistogram)
+                    .frame(height: 68)
+                HStack(spacing: 6) {
+                    Button { model.autoWhiteBalance() } label: {
+                        Label("AI 화이트밸런스", systemImage: "wand.and.stars")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(StudioTheme.textPrimary)
+                            .frame(maxWidth: .infinity).padding(.vertical, 5)
+                            .background(StudioTheme.barBg, in: RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(StudioTheme.border, lineWidth: 1))
+                    }.buttonStyle(.plain).disabled(model.activePhoto == nil)
+
+                    Button { model.autoExposure() } label: {
+                        Label("AI 노출", systemImage: "sun.max")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(StudioTheme.textPrimary)
+                            .frame(maxWidth: .infinity).padding(.vertical, 5)
+                            .background(StudioTheme.barBg, in: RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(StudioTheme.border, lineWidth: 1))
+                    }.buttonStyle(.plain).disabled(model.activePhoto == nil)
+                }
+            }
+            studioBox("빛 · 톤 커브", onReset: {
+                model.resetKeys(globals: ["exposure", "contrast", "highlights", "shadows", "whites", "blacks"], label: "빛")
+            }) {
+                StudioSliderRow(label: "노출", value: model.grade("exposure"), range: -100...100, onEnd: { model.commitCheckpoint("노출") })
+                StudioSliderRow(label: "대비", value: model.grade("contrast"), range: -100...100, onEnd: { model.commitCheckpoint("대비") })
+                StudioSliderRow(label: "하이라이트", value: model.grade("highlights"), range: -100...100, onEnd: { model.commitCheckpoint("하이라이트") })
+                StudioSliderRow(label: "섀도우", value: model.grade("shadows"), range: -100...100, onEnd: { model.commitCheckpoint("섀도우") })
+                StudioSliderRow(label: "흰색 계열", value: model.grade("whites"), range: -100...100, onEnd: { model.commitCheckpoint("흰색 계열") })
+                StudioSliderRow(label: "검정 계열", value: model.grade("blacks"), range: -100...100, onEnd: { model.commitCheckpoint("검정 계열") })
+            }
+            studioBox("색감 · 화이트밸런스", onReset: {
+                model.resetKeys(globals: ["temperature", "tint", "vibrance", "saturation"], label: "색감")
+            }) {
+                StudioSliderRow(label: "색온도", value: model.grade("temperature"), range: -100...100, onEnd: { model.commitCheckpoint("색온도") })
+                StudioSliderRow(label: "틴트", value: model.grade("tint"), range: -100...100, onEnd: { model.commitCheckpoint("틴트") })
+                StudioSliderRow(label: "생동감(피부 보호)", value: model.grade("vibrance"), range: -100...100, onEnd: { model.commitCheckpoint("생동감") })
+                StudioSliderRow(label: "채도", value: model.grade("saturation"), range: -100...100, onEnd: { model.commitCheckpoint("채도") })
+            }
+            studioBox("HSL 컬러 믹서 (\(hslMeta[selectedHSLBand].name))", onReset: {
+                model.resetHSL()
+            }) {
+                HStack(spacing: 7) {
+                    ForEach(0..<8, id: \.self) { b in
+                        let active = (selectedHSLBand == b)
+                        Button { selectedHSLBand = b } label: {
+                            Circle()
+                                .fill(StudioTheme.color(hex: hslMeta[b].hex))
+                                .frame(width: 18, height: 18)
+                                .overlay(Circle().stroke(active ? Color.white : Color.white.opacity(0.2), lineWidth: active ? 2.2 : 1))
+                        }
+                        .buttonStyle(.plain)
+                        .help(hslMeta[b].name)
+                    }
+                    Spacer()
+                }
+                StudioSliderRow(label: "색조 (Hue)", value: model.grade("hsl_\(selectedHSLBand)_h"), range: -100...100,
+                                onEnd: { model.commitCheckpoint("HSL 색조") })
+                StudioSliderRow(label: "채도 (Sat)", value: model.grade("hsl_\(selectedHSLBand)_s"), range: -100...100,
+                                onEnd: { model.commitCheckpoint("HSL 채도") })
+                StudioSliderRow(label: "휘도 (Lum)", value: model.grade("hsl_\(selectedHSLBand)_l"), range: -100...100,
+                                onEnd: { model.commitCheckpoint("HSL 휘도") })
+            }
+            studioBox("외관 · 글로우 · 필름", onReset: {
+                model.resetKeys(globals: ["texture", "clarity", "dehaze", "glow", "vignette", "grain"], label: "효과")
+            }) {
+                StudioSliderRow(label: "질감", value: model.grade("texture"), range: -100...100, onEnd: { model.commitCheckpoint("질감") })
+                StudioSliderRow(label: "선명도", value: model.grade("clarity"), range: -100...100, onEnd: { model.commitCheckpoint("선명도") })
+                StudioSliderRow(label: "디헤이즈", value: model.grade("dehaze"), range: -100...100, onEnd: { model.commitCheckpoint("디헤이즈") })
+                StudioSliderRow(label: "하이라이트 글로우", value: model.grade("glow"), range: 0...100, onEnd: { model.commitCheckpoint("글로우") })
+                StudioSliderRow(label: "비네팅", value: model.grade("vignette"), range: 0...100, onEnd: { model.commitCheckpoint("비네팅") })
+                StudioSliderRow(label: "필름 그레인", value: model.grade("grain"), range: 0...100, onEnd: { model.commitCheckpoint("필름 그레인") })
+            }
+        }
+    }
+
+    private var hairSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            studioBox("헤어 볼륨 · 헤어라인", onReset: {
+                model.resetKeys(warp: ["hairTopVolume", "hairSideVolume", "hairline"], label: "헤어 모양")
+            }) {
+                StudioSliderRow(label: "뿌리(윗) 볼륨", value: model.warp("hairTopVolume"), range: 0...100, onEnd: { model.commitCheckpoint("뿌리 볼륨") })
+                StudioSliderRow(label: "옆볼륨", value: model.warp("hairSideVolume"), range: -50...50, onEnd: { model.commitCheckpoint("옆볼륨") })
+                StudioSliderRow(label: "헤어라인 내리기", value: model.warp("hairline"), range: -50...50, onEnd: { model.commitCheckpoint("헤어라인") })
+            }
+            studioBox("머릿결 · 윤기 · 새치 보정", onReset: {
+                model.resetKeys(retouch: ["strayHair", "hairGloss", "hairSeam"], globals: ["hairSmooth", "grayHairRemove"], label: "헤어 질감")
+            }) {
+                StudioSliderRow(label: "잔머리 제거", value: model.retouch("strayHair"), range: 0...100, onEnd: { model.commitCheckpoint("잔머리") })
+                StudioSliderRow(label: "부드러운 머릿결", value: model.grade("hairSmooth"), range: 0...100, onEnd: { model.commitCheckpoint("머릿결") })
+                StudioSliderRow(label: "윤기나는 머릿결", value: model.retouch("hairGloss"), range: 0...100, onEnd: { model.commitCheckpoint("모발 윤기") })
+                StudioSliderRow(label: "가르마 채우기", value: model.retouch("hairSeam"), range: 0...100, onEnd: { model.commitCheckpoint("가르마") })
+                StudioSliderRow(label: "새치 제거", value: model.grade("grayHairRemove"), range: 0...100, onEnd: { model.commitCheckpoint("새치 제거") })
+            }
+        }
+    }
+
+    private var bodySection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            studioBox("체형 리셰이핑", onReset: {
+                model.resetKeys(warp: ["headSize", "neckSlim", "shoulderSlim", "waistSlim"], label: "체형 보정")
+            }) {
+                StudioSliderRow(label: "머리 크기", value: model.warp("headSize"), range: -50...50, onEnd: { model.commitCheckpoint("머리 크기") })
+                StudioSliderRow(label: "목 슬림", value: model.warp("neckSlim"), range: 0...100, onEnd: { model.commitCheckpoint("목 슬림") })
+                StudioSliderRow(label: "어깨선 슬림", value: model.warp("shoulderSlim"), range: 0...100, onEnd: { model.commitCheckpoint("어깨선") })
+                StudioSliderRow(label: "허리 슬림", value: model.warp("waistSlim"), range: 0...100, onEnd: { model.commitCheckpoint("허리 슬림") })
+            }
+            studioBox("손 · 바디 피부 보정", onReset: {
+                model.resetKeys(globals: ["bodySkinSmooth", "handVeins"], label: "손·바디 피부")
+            }) {
+                StudioSliderRow(label: "손·바디 피부 평면화", value: model.grade("bodySkinSmooth"), range: 0...100, onEnd: { model.commitCheckpoint("바디 피부") })
+                StudioSliderRow(label: "손 혈관 완화", value: model.grade("handVeins"), range: 0...100, onEnd: { model.commitCheckpoint("손 혈관") })
+            }
+            studioBox("의상 보정", onReset: {
+                model.resetKeys(globals: ["clothesSmooth", "clothesLint", "clothesMoire"], label: "의상 보정")
+            }) {
+                StudioSliderRow(label: "의상 주름 제거", value: model.grade("clothesSmooth"), range: 0...100, onEnd: { model.commitCheckpoint("옷 주름") })
+                StudioSliderRow(label: "의상 보풀·잡티 제거", value: model.grade("clothesLint"), range: 0...100, onEnd: { model.commitCheckpoint("보풀 제거") })
+                StudioSliderRow(label: "의류 모아레 제거", value: model.grade("clothesMoire"), range: 0...100, onEnd: { model.commitCheckpoint("모아레 제거") })
+            }
+        }
+    }
+
+    private var sceneSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let p = model.activePhoto, p.isAnalyzed && !p.hasSegmentation {
+                HStack(spacing: 6) {
+                    Image(systemName: "info.circle").font(.caption2).foregroundStyle(.orange)
+                    Text("인물 매트가 없어 배경 분리 효과가 제한됩니다.")
+                        .font(.caption2).foregroundStyle(StudioTheme.textMuted)
+                }
+                .padding(7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+            }
+            studioBox("배경 교체 (증명 · 프로필)", onReset: {
+                model.resetKeys(globals: ["bgReplaceMode", "bgColorR", "bgColorG", "bgColorB", "bgColor2R", "bgColor2G", "bgColor2B", "bgEdgeFeather"], label: "배경 교체")
+            }) {
+                let curMode = Int((model.activePhoto?.globals["bgReplaceMode"] ?? 0).rounded())
+                Picker("", selection: model.grade("bgReplaceMode")) {
+                    Text("원본").tag(0.0); Text("단색").tag(1.0); Text("그라데이션").tag(2.0); Text("이미지").tag(3.0)
+                }.labelsHidden().pickerStyle(.segmented)
+
+                // Quick studio backdrop swatches
+                HStack(spacing: 6) {
+                    bgSwatch("순백", hex: "#f7f7f8") { model.setBgPreset(mode: 1, r1: 0.97, g1: 0.97, b1: 0.98, label: "순백") }
+                    bgSwatch("그레이", hex: "#cfd4dc") { model.setBgPreset(mode: 1, r1: 0.81, g1: 0.83, b1: 0.86, label: "라이트그레이") }
+                    bgSwatch("증명블루", hex: "#4a89dc") { model.setBgPreset(mode: 1, r1: 0.29, g1: 0.54, b1: 0.86, label: "증명블루") }
+                    bgSwatch("크림", hex: "#efe6d8") { model.setBgPreset(mode: 1, r1: 0.94, g1: 0.90, b1: 0.85, label: "웜크림") }
+                    bgSwatch("차콜", hex: "#2c3038") { model.setBgPreset(mode: 1, r1: 0.17, g1: 0.19, b1: 0.22, label: "차콜") }
+                    bgSwatch("스튜디오", hex: "#dce3ed") { model.setBgPreset(mode: 2, r1: 0.95, g1: 0.96, b1: 0.98, r2: 0.72, g2: 0.76, b2: 0.82, label: "스튜디오 그라데이션") }
+                }
+
+                if curMode == 3 {
+                    Button { model.pickCustomBackgroundImage() } label: {
+                        Label(model.activePhoto?.customBgName ?? "배경 이미지 선택…", systemImage: "photo")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.black)
+                            .frame(maxWidth: .infinity).padding(.vertical, 6)
+                            .background(StudioTheme.accentGold, in: RoundedRectangle(cornerRadius: 6))
+                    }.buttonStyle(.plain).disabled(model.activePhoto == nil)
+                }
+
+                if curMode > 0 {
+                    StudioSliderRow(label: "경계 정제", value: model.grade("bgEdgeFeather"), range: 0...100, defaultValue: 35,
+                                    onEnd: { model.commitCheckpoint("배경 경계") })
+                }
+            }
+            studioBox("배경 분리 · 커널 보케", onReset: {
+                model.resetKeys(globals: ["lensBlur", "bgBlur", "bgDim", "bgClean"], label: "배경")
+            }) {
+                StudioSliderRow(label: "디스크 렌즈 보케", value: model.grade("lensBlur"), range: 0...100, onEnd: { model.commitCheckpoint("렌즈 보케") })
+                StudioSliderRow(label: "배경 흐림", value: model.grade("bgBlur"), range: 0...100, onEnd: { model.commitCheckpoint("배경 흐림") })
+                StudioSliderRow(label: "배경 어둡게", value: model.grade("bgDim"), range: 0...100, onEnd: { model.commitCheckpoint("배경 어둡게") })
+                StudioSliderRow(label: "배경 정리", value: model.grade("bgClean"), range: 0...100, onEnd: { model.commitCheckpoint("배경 정리") })
+            }
+            studioBox("스튜디오 조명", onReset: {
+                model.resetKeys(globals: ["studioLight", "studioDir", "studioBlendMode"], label: "조명")
+            }) {
+                StudioSliderRow(label: "조명 강도", value: model.grade("studioLight"), range: 0...100, onEnd: { model.commitCheckpoint("스튜디오광") })
+                HStack {
+                    Text("조명 방향").font(.caption).foregroundStyle(StudioTheme.textMuted)
+                    Spacer()
+                    Picker("", selection: model.grade("studioDir")) {
+                        Text("정면").tag(0.0); Text("좌").tag(1.0); Text("우").tag(2.0)
+                    }.labelsHidden().pickerStyle(.segmented).frame(width: 140)
+                }
+                HStack {
+                    Text("블렌드").font(.caption).foregroundStyle(StudioTheme.textMuted)
+                    Spacer()
+                    Picker("", selection: model.grade("studioBlendMode")) {
+                        Text("Screen").tag(0.0); Text("Normal").tag(1.0); Text("Lighten").tag(3.0)
+                    }.labelsHidden().pickerStyle(.segmented).frame(width: 170)
+                }
+            }
+        }
+    }
+
+    private var cropSection: some View {
+        let curAspect = model.activePhoto?.crop.aspect ?? .original
+        let cols = [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)]
+        return VStack(alignment: .leading, spacing: 10) {
+            studioBox("크롭 비율 · 증명사진 규격", onReset: { model.resetCrop() }) {
+                LazyVGrid(columns: cols, spacing: 6) {
+                    ForEach(CropAspect.allCases) { asp in
+                        targetChip(asp.rawValue, active: curAspect == asp) {
+                            model.setCropAspect(asp)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                }
+            }
+            studioBox("AI 자동 수평 · 프레이밍") {
+                Button { model.autoEyeStraighten() } label: {
+                    Label("눈 수평 기준 자동 회전", systemImage: "eye.trianglebadge.exclamationmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.black)
+                        .frame(maxWidth: .infinity).padding(.vertical, 7)
+                        .background(StudioTheme.accentGold, in: RoundedRectangle(cornerRadius: 7))
+                }.buttonStyle(.plain).disabled((model.activePhoto?.faceCount ?? 0) == 0)
+
+                HStack(spacing: 6) {
+                    Button { model.autoFramePortrait(headshot: false) } label: {
+                        Text("AI 인물 중앙").font(.caption2.weight(.semibold))
+                            .foregroundStyle(StudioTheme.textPrimary)
+                            .frame(maxWidth: .infinity).padding(.vertical, 6)
+                            .background(StudioTheme.barBg, in: RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(StudioTheme.border, lineWidth: 1))
+                    }.buttonStyle(.plain).disabled((model.activePhoto?.faceCount ?? 0) == 0)
+
+                    Button { model.autoFramePortrait(headshot: true) } label: {
+                        Text("AI 증명/여권 구도").font(.caption2.weight(.semibold))
+                            .foregroundStyle(StudioTheme.textPrimary)
+                            .frame(maxWidth: .infinity).padding(.vertical, 6)
+                            .background(StudioTheme.barBg, in: RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(StudioTheme.border, lineWidth: 1))
+                    }.buttonStyle(.plain).disabled((model.activePhoto?.faceCount ?? 0) == 0)
+                }
+            }
+            studioBox("회전 · 반전", onReset: { model.resetCrop() }) {
+                HStack(spacing: 6) {
+                    cropIconBtn("rotate.left", help: "반시계 90°") { model.rotateQuarter(-1) }
+                    cropIconBtn("rotate.right", help: "시계 90°") { model.rotateQuarter(1) }
+                    cropIconBtn("arrow.left.and.right.righttriangle.left.righttriangle.right", help: "좌우 반전") { model.toggleFlipH() }
+                    cropIconBtn("arrow.up.and.down.righttriangle.up.righttriangle.down", help: "상하 반전") { model.toggleFlipV() }
+                }
+                StudioSliderRow(label: "미세 각도 (°)", value: model.rotationDegreesBinding, range: -45...45,
+                                onEnd: { model.commitCheckpoint("각도 회전") })
+            }
+        }
+    }
+
+    private func bgSwatch(_ label: String, hex: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 2) {
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(StudioTheme.color(hex: hex))
+                    .frame(height: 22)
+                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.white.opacity(0.25), lineWidth: 1))
+                Text(label).font(.system(size: 8.5)).foregroundStyle(StudioTheme.textMuted).lineLimit(1)
+            }
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity)
+        .disabled(model.activePhoto == nil)
+    }
+
+    private func cropIconBtn(_ icon: String, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 13))
+                .foregroundStyle(StudioTheme.textPrimary)
+                .frame(maxWidth: .infinity).frame(height: 28)
+                .background(StudioTheme.barBg, in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(StudioTheme.border, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .disabled(model.activePhoto == nil)
+        .help(help)
+    }
+
+    private var healSection: some View {
+        studioBox("피라미드 스팟 힐링 (PatchMatch)") {
+            Toggle("캔버스 클릭 스팟 힐링 활성", isOn: Binding(
+                get: { model.canvasTool == .heal },
+                set: { model.canvasTool = $0 ? .heal : .hand }
+            ))
+            .font(.caption)
+            StudioSliderRow(label: "브러시 크기", value: Binding(
+                get: { model.healRadius * 1000 },
+                set: { model.healRadius = $0 / 1000 }
+            ), range: 6...45)
+            StudioSliderRow(label: "자동 피라미드", value: model.pyramidBlemishBinding, range: 0...100,
+                            onEnd: { model.commitCheckpoint("자동 피라미드") })
+            HStack {
+                Text("적용된 스팟 \(model.activePhoto?.healSpots.count ?? 0)개")
+                    .font(.caption2).foregroundStyle(StudioTheme.textMuted)
                 Spacer()
+                Button("마지막 취소") { model.undoLastSpot() }
+                    .controlSize(.small)
+                    .disabled(model.activePhoto?.healSpots.isEmpty ?? true)
+                Button("전체 삭제") { model.clearSpots() }
+                    .controlSize(.small)
+                    .disabled(model.activePhoto?.healSpots.isEmpty ?? true)
             }
         }
     }
-    private func chip(_ text: String, _ color: Color) -> some View {
-        Text(text)
-            .font(.caption2.bold()).foregroundStyle(color)
-            .padding(.horizontal, 7).padding(.vertical, 3)
-            .background(color.opacity(0.12), in: Capsule())
-    }
-}
 
-private struct FaceSelectorBar: View {
-    @EnvironmentObject var model: AppModel
-    var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+    // MARK: Reusable Studio Section Containers
+
+    private func collapsiblePortraitSection<Content: View>(
+        _ sec: PortraitSection,
+        resetAction: @escaping () -> Void,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        let isOpen = expandedSections.contains(sec)
+        let enabled = model.isSectionEnabled(sec)
+        return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
-                ForEach(0..<min(model.faceCount, 6), id: \.self) { i in
-                    Button("인물 \(i + 1)") { model.selectedFaceIndex = i }
-                        .buttonStyle(.borderedProminent)
-                        .tint(model.selectedFaceIndex == i ? .accentColor : .secondary.opacity(0.3))
-                        .controlSize(.small)
+                Button {
+                    if isOpen { expandedSections.remove(sec) } else { expandedSections.insert(sec) }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: isOpen ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(StudioTheme.textMuted)
+                        Text(sec.rawValue)
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(enabled ? StudioTheme.textPrimary : StudioTheme.textMuted)
+                    }
+                }.buttonStyle(.plain)
+
+                Spacer()
+
+                Button { model.toggleSection(sec) } label: {
+                    Image(systemName: enabled ? "eye" : "eye.slash")
+                        .font(.system(size: 11))
+                        .foregroundStyle(enabled ? StudioTheme.textMuted : Color.orange)
+                }.buttonStyle(.plain).help("이 섹션 적용 켜기/끄기")
+
+                Button(action: resetAction) {
+                    Image(systemName: "arrow.counterclockwise")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(StudioTheme.textMuted)
+                }.buttonStyle(.plain).help("이 섹션 초기화")
+            }
+            .padding(.horizontal, 10).padding(.vertical, 8)
+
+            if isOpen {
+                VStack(spacing: 8) {
+                    content()
+                }
+                .opacity(enabled ? 1.0 : 0.45)
+                .padding(.horizontal, 10)
+                .padding(.bottom, 10)
+            }
+        }
+        .background(StudioTheme.cardBg, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(StudioTheme.border, lineWidth: 1))
+    }
+
+    private func studioBox<Content: View>(_ title: String, onReset: (() -> Void)? = nil, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(title).font(.system(size: 12, weight: .bold)).foregroundStyle(StudioTheme.textPrimary)
+                Spacer()
+                if let onReset {
+                    Button(action: onReset) {
+                        Image(systemName: "arrow.counterclockwise").font(.system(size: 10.5)).foregroundStyle(StudioTheme.textMuted)
+                    }.buttonStyle(.plain)
                 }
             }
+            content()
+        }
+        .padding(10)
+        .background(StudioTheme.cardBg, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(StudioTheme.border, lineWidth: 1))
+    }
+
+    private func targetChip(_ text: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(text)
+                .font(.caption2.weight(active ? .bold : .medium))
+                .foregroundStyle(active ? .black : StudioTheme.textMuted)
+                .padding(.horizontal, 9).padding(.vertical, 4)
+                .background(active ? Color.white.opacity(0.9) : StudioTheme.cardBg, in: RoundedRectangle(cornerRadius: 5))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func infoRow(_ k: String, _ v: String) -> some View {
+        HStack {
+            Text(k).font(.caption).foregroundStyle(StudioTheme.textMuted)
+            Spacer()
+            Text(v).font(.caption.weight(.medium)).foregroundStyle(StudioTheme.textPrimary)
+        }
+    }
+
+    private func iconFor(_ cat: RightToolCategory) -> String {
+        switch cat {
+        case .aiLab:    return "sparkles"
+        case .color:    return "paintpalette"
+        case .portrait: return "face.smiling"
+        case .hair:     return "wind"
+        case .body:     return "tshirt"
+        case .scene:    return "camera.aperture"
+        case .crop:     return "crop.rotate"
+        case .heal:     return "bandage"
         }
     }
 }
 
-// MARK: - Reusable SliderRow
+// MARK: - Far-Right Vertical Icon Rail
 
-struct SliderRow: View {
+private struct RightIconRail: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        VStack(spacing: 10) {
+            ForEach(RightToolCategory.allCases) { cat in
+                let active = (model.rightCategory == cat)
+                Button {
+                    model.rightCategory = cat
+                    if cat == .heal { model.canvasTool = .heal }
+                } label: {
+                    VStack(spacing: 2) {
+                        if cat == .aiLab {
+                            Text("AI")
+                                .font(.system(size: 12, weight: .heavy, design: .rounded))
+                                .foregroundStyle(active ? StudioTheme.accentGold : StudioTheme.accentBlue)
+                        } else {
+                            Image(systemName: railIcon(cat))
+                                .font(.system(size: 15))
+                                .foregroundStyle(active ? StudioTheme.accentGold : StudioTheme.textMuted)
+                        }
+                    }
+                    .frame(width: 32, height: 32)
+                    .background(active ? StudioTheme.accentGold.opacity(0.16) : .clear, in: RoundedRectangle(cornerRadius: 7))
+                }
+                .buttonStyle(.plain)
+                .help(cat.rawValue)
+            }
+            Spacer()
+        }
+        .padding(.top, 10)
+        .background(StudioTheme.railBg)
+    }
+
+    private func railIcon(_ cat: RightToolCategory) -> String {
+        switch cat {
+        case .aiLab:    return "sparkles"
+        case .color:    return "paintpalette"
+        case .portrait: return "face.smiling.fill"
+        case .hair:     return "wind"
+        case .body:     return "tshirt"
+        case .scene:    return "camera.aperture"
+        case .crop:     return "crop.rotate"
+        case .heal:     return "bandage"
+        }
+    }
+}
+
+// MARK: - Library Grid Mode
+
+private struct LibraryGridView: View {
+    @EnvironmentObject var model: AppModel
+    private let cols = [GridItem(.adaptive(minimum: 180, maximum: 220), spacing: 14)]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Text("라이브러리 (\(model.filteredPhotos.count)/\(model.photos.count)장)")
+                    .font(.headline).foregroundStyle(StudioTheme.textPrimary)
+
+                Picker("", selection: $model.photoFilter) {
+                    ForEach(PhotoFilter.allCases) { f in Text(f.rawValue).tag(f) }
+                }.labelsHidden().pickerStyle(.segmented).frame(width: 240)
+
+                Picker("", selection: $model.photoSort) {
+                    ForEach(PhotoSort.allCases) { s in Text(s.rawValue).tag(s) }
+                }.labelsHidden().frame(width: 90)
+
+                Spacer()
+                Button { model.openImages() } label: {
+                    Label("사진 가져오기", systemImage: "plus")
+                        .font(.caption.bold())
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(StudioTheme.accentGold, in: RoundedRectangle(cornerRadius: 7))
+                }.buttonStyle(.plain)
+            }
+            .padding(16)
+            .background(StudioTheme.panelBg)
+
+            Divider().background(StudioTheme.border)
+
+            ScrollView {
+                let gridPhotos = model.filteredPhotos
+                if gridPhotos.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "photo.stack").font(.system(size: 48)).foregroundStyle(StudioTheme.textMuted)
+                        Text(model.photos.isEmpty
+                             ? "불러온 사진이 없습니다. '사진 가져오기'를 누르거나 파일을 드래그하세요."
+                             : "현재 필터(\(model.photoFilter.rawValue))에 해당하는 사진이 없습니다.")
+                            .foregroundStyle(StudioTheme.textMuted)
+                    }
+                    .frame(maxWidth: .infinity).padding(.top, 120)
+                } else {
+                    LazyVGrid(columns: cols, spacing: 14) {
+                        ForEach(gridPhotos) { photo in
+                            let selected = (photo.id == model.activePhotoID)
+                            VStack(alignment: .leading, spacing: 6) {
+                                Image(decorative: photo.renderedPreview ?? photo.thumbnail, scale: 1)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .frame(height: 150)
+                                    .clipped()
+                                    .clipShape(RoundedRectangle(cornerRadius: 7))
+                                HStack {
+                                    Text(photo.fileName).font(.caption).lineLimit(1).foregroundStyle(StudioTheme.textPrimary)
+                                    Spacer()
+                                    if photo.isEdited {
+                                        Text("보정됨").font(.system(size: 9, weight: .bold))
+                                            .foregroundStyle(.black)
+                                            .padding(.horizontal, 5).padding(.vertical, 1)
+                                            .background(StudioTheme.accentGold, in: Capsule())
+                                    }
+                                }
+                                HStack {
+                                    Text("\(photo.sourceImage.width)×\(photo.sourceImage.height) · 얼굴 \(photo.faceCount)")
+                                        .font(.caption2).foregroundStyle(StudioTheme.textMuted)
+                                    Spacer()
+                                    if photo.rating > 0 {
+                                        Text(String(repeating: "★", count: photo.rating))
+                                            .font(.caption2).foregroundStyle(StudioTheme.accentGold)
+                                    }
+                                }
+                            }
+                            .padding(8)
+                            .background(StudioTheme.cardBg, in: RoundedRectangle(cornerRadius: 9))
+                            .overlay(RoundedRectangle(cornerRadius: 9)
+                                .stroke(selected ? StudioTheme.accentGold : StudioTheme.border, lineWidth: selected ? 2 : 1))
+                            .onTapGesture(count: 2) {
+                                model.selectPhoto(photo.id)
+                                model.workspaceMode = .retouch
+                            }
+                            .onTapGesture(count: 1) {
+                                model.selectPhoto(photo.id)
+                            }
+                        }
+                    }
+                    .padding(16)
+                }
+            }
+            .background(StudioTheme.canvasBg)
+        }
+    }
+}
+
+// MARK: - Studio Slider, Swatch Row & Save Preset Sheet
+
+struct StudioSliderRow: View {
     let label: String
     @Binding var value: Double
-    var range: ClosedRange<Double> = -100...100
+    var range: ClosedRange<Double> = 0...100
+    var defaultValue: Double = 0
     var onEnd: (() -> Void)? = nil
 
     var body: some View {
-        HStack(spacing: 8) {
-            Text(label).frame(width: 84, alignment: .leading).font(.caption)
+        VStack(spacing: 3) {
+            HStack {
+                Text(label)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(StudioTheme.textPrimary)
+                    .lineLimit(1)
+                    .onTapGesture(count: 2) {
+                        value = defaultValue
+                        onEnd?()
+                    }
+                    .help("더블클릭해 기본값(\(Int(defaultValue)))으로 초기화")
+                Spacer()
+                Text("\(Int(value.rounded()))")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(abs(value - defaultValue) < 0.5 ? StudioTheme.textMuted : StudioTheme.accentGold)
+            }
             Slider(value: $value, in: range, onEditingChanged: { editing in
                 if !editing { onEnd?() }
             })
-            Text("\(Int(value.rounded()))")
-                .frame(width: 32, alignment: .trailing)
-                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            .controlSize(.mini)
+            .tint(StudioTheme.accentGold)
         }
     }
 }
 
-// MARK: - Parameter catalog
+private struct SwatchRow: View {
+    let label: String
+    let colors: [String]
+    @Binding var selection: Double
 
-enum ParamGroups {
-    struct Desc { let key: String; let label: String; var signed: Bool = false }
+    var body: some View {
+        HStack {
+            Text(label).font(.caption).foregroundStyle(StudioTheme.textMuted)
+            Spacer()
+            HStack(spacing: 6) {
+                ForEach(Array(colors.enumerated()), id: \.offset) { i, hex in
+                    let active = Int(selection.rounded()) == i
+                    Button { selection = Double(i) } label: {
+                        Circle()
+                            .fill(StudioTheme.color(hex: hex))
+                            .frame(width: 16, height: 16)
+                            .overlay(Circle().stroke(active ? StudioTheme.accentGold : Color.white.opacity(0.25), lineWidth: active ? 2 : 1))
+                    }.buttonStyle(.plain)
+                }
+            }
+        }
+    }
+}
 
-    static let skin: [Desc] = [
-        .init(key: "skinSmooth", label: "피부결 (주파수)"),
-        .init(key: "skinTexture", label: "질감 유지"),
-        .init(key: "foggySmooth", label: "보송 질감"),
-        .init(key: "skinTone", label: "톤 균일화"),
-        .init(key: "skinDB", label: "음영 균일(DB)"),
-        .init(key: "greaseRemove", label: "유분기 억제"),
-        .init(key: "blemishRemove", label: "잡티 완화"),
-        .init(key: "redness", label: "홍조 완화"),
-    ]
-    static let wrinkles: [Desc] = [
-        .init(key: "nasolabial", label: "팔자주름"),
-        .init(key: "eyeWrinkles", label: "눈가 주름"),
-        .init(key: "neckWrinkles", label: "목주름"),
-        .init(key: "neckRefine", label: "목주름 정밀"),
-        .init(key: "darkCircles", label: "다크서클"),
-        .init(key: "doubleChin", label: "이중턱 음영"),
-    ]
-    static let eyesTeeth: [Desc] = [
-        .init(key: "eyeBrighten", label: "눈 밝기"),
-        .init(key: "eyeClarity", label: "눈 선명도"),
-        .init(key: "eyeWhiten", label: "공막 미백"),
-        .init(key: "irisEnhance", label: "홍채 강조"),
-        .init(key: "teethWhite", label: "치아 미백"),
-        .init(key: "teethRefine", label: "치간 틈 보정"),
-        .init(key: "glassesGlare", label: "안경 반사"),
-    ]
-    static let warp: [Desc] = [
-        .init(key: "jawline", label: "턱선 V라인"),
-        .init(key: "faceWidth", label: "얼굴 폭", signed: true),
-        .init(key: "eyeSize", label: "눈 크기", signed: true),
-        .init(key: "noseWidth", label: "코 폭", signed: true),
-        .init(key: "smile", label: "미소"),
-        .init(key: "forehead", label: "이마 비율", signed: true),
-    ]
-    static let background: [Desc] = [
-        .init(key: "lensBlur", label: "렌즈 보케"),
-        .init(key: "bgBlur", label: "배경 흐림"),
-        .init(key: "bgDim", label: "배경 어둡게"),
-        .init(key: "bgClean", label: "배경 정리"),
-        .init(key: "studioLight", label: "스튜디오광"),
-    ]
-    static let tone: [Desc] = [
-        .init(key: "exposure", label: "노출"),
-        .init(key: "contrast", label: "대비"),
-        .init(key: "highlights", label: "하이라이트"),
-        .init(key: "shadows", label: "섀도우"),
-        .init(key: "temperature", label: "색온도"),
-        .init(key: "tint", label: "틴트"),
-        .init(key: "saturation", label: "채도"),
-        .init(key: "clarity", label: "선명도"),
-    ]
-    static let effect: [Desc] = [
-        .init(key: "glow", label: "하이라이트 글로우"),
-        .init(key: "vignette", label: "비네팅"),
-        .init(key: "grain", label: "필름 그레인"),
-    ]
+private struct SavePresetSheet: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("현재 프리셋 저장").font(.headline)
+            TextField("프리셋 이름 (예: 내 스튜디오 톤)", text: $model.newPresetName)
+                .textFieldStyle(.roundedBorder)
+            HStack {
+                Spacer()
+                Button("취소") { dismiss() }
+                Button("저장") {
+                    model.saveCurrentAsPreset(name: model.newPresetName)
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 340)
+    }
+}
+
+// MARK: - Live RGB + Luma Histogram View
+
+private struct LiveHistogramView: View {
+    let data: HistogramData
+
+    var body: some View {
+        Canvas { ctx, size in
+            let w = size.width, h = size.height
+            // Subtle quarter grid lines
+            for frac in [0.25, 0.5, 0.75] {
+                var line = Path()
+                line.move(to: CGPoint(x: w * frac, y: 0))
+                line.addLine(to: CGPoint(x: w * frac, y: h))
+                ctx.stroke(line, with: .color(.white.opacity(0.06)), lineWidth: 1)
+            }
+            drawChannel(ctx: ctx, bins: data.r, w: w, h: h, fill: Color.red.opacity(0.28), stroke: Color.red.opacity(0.65))
+            drawChannel(ctx: ctx, bins: data.g, w: w, h: h, fill: Color.green.opacity(0.24), stroke: Color.green.opacity(0.60))
+            drawChannel(ctx: ctx, bins: data.b, w: w, h: h, fill: Color.blue.opacity(0.28), stroke: Color.blue.opacity(0.65))
+            drawChannel(ctx: ctx, bins: data.luma, w: w, h: h, fill: Color.white.opacity(0.14), stroke: Color.white.opacity(0.75))
+        }
+        .background(Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(StudioTheme.border, lineWidth: 1))
+    }
+
+    private func drawChannel(ctx: GraphicsContext, bins: [Float], w: CGFloat, h: CGFloat, fill: Color, stroke: Color) {
+        guard bins.count > 1 else { return }
+        var p = Path()
+        p.move(to: CGPoint(x: 0, y: h))
+        let step = w / CGFloat(bins.count - 1)
+        for (i, val) in bins.enumerated() {
+            let x = CGFloat(i) * step
+            let y = h - CGFloat(min(1, max(0, val))) * (h - 4)
+            p.addLine(to: CGPoint(x: x, y: y))
+        }
+        p.addLine(to: CGPoint(x: w, y: h))
+        p.closeSubpath()
+        ctx.fill(p, with: .color(fill))
+
+        var top = Path()
+        for (i, val) in bins.enumerated() {
+            let x = CGFloat(i) * step
+            let y = h - CGFloat(min(1, max(0, val))) * (h - 4)
+            if i == 0 { top.move(to: CGPoint(x: x, y: y)) } else { top.addLine(to: CGPoint(x: x, y: y)) }
+        }
+        ctx.stroke(top, with: .color(stroke), lineWidth: 1)
+    }
+}
+
+// MARK: - Pro Export Options Sheet (Format, Quality, Resize, Batch)
+
+private struct ExportOptionsSheet: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Image(systemName: "square.and.arrow.up.on.square")
+                    .foregroundStyle(StudioTheme.accentGold)
+                Text(model.exportIsBatch
+                     ? "일괄 내보내기 설정 (\(model.filteredPhotos.count)장)"
+                     : "고해상도 내보내기 설정")
+                    .font(.headline)
+                Spacer()
+                Text("워터마크 없음 · 100% 로컬")
+                    .font(.caption2)
+                    .foregroundStyle(Color.green)
+            }
+
+            Divider()
+
+            HStack {
+                Text("파일 포맷").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Picker("", selection: $model.exportFormat) {
+                    ForEach(ExportFormat.allCases) { f in Text(f.rawValue).tag(f) }
+                }
+                .labelsHidden().pickerStyle(.segmented).frame(width: 210)
+            }
+
+            if model.exportFormat != .png {
+                HStack {
+                    Text("압축 품질").font(.caption).foregroundStyle(.secondary)
+                    Slider(value: $model.exportQuality, in: 0.70...1.00)
+                        .tint(StudioTheme.accentGold)
+                    Text("\(Int((model.exportQuality * 100).rounded()))%")
+                        .font(.caption.monospacedDigit()).frame(width: 38, alignment: .trailing)
+                }
+            }
+
+            HStack {
+                Text("출력 해상도").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Picker("", selection: $model.exportResize) {
+                    ForEach(ExportResize.allCases) { r in Text(r.label).tag(r) }
+                }
+                .labelsHidden().frame(width: 210)
+            }
+
+            HStack {
+                Text("파일명 접미사").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                TextField("_xynxpix", text: $model.exportSuffix)
+                    .textFieldStyle(.roundedBorder).frame(width: 210)
+            }
+
+            Divider()
+
+            HStack {
+                Spacer()
+                Button("취소") { dismiss() }
+                Button(model.exportIsBatch ? "폴더 선택 후 일괄 내보내기" : "저장 위치 선택…") {
+                    dismiss()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                        model.executeExport()
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(StudioTheme.accentGold)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 400)
+    }
 }
 #endif

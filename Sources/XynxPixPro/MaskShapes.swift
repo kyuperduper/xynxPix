@@ -58,6 +58,9 @@ struct FaceShapes {
     var tZone: [[LMPoint]] = []
     var stereoHighlight: [[LMPoint]] = []
     var stereoShadow: [[LMPoint]] = []
+    var foreheadWrinkles: [MaskEllipse] = []
+    var eyeBags: [MaskEllipse] = []
+    var eyebrows: [[LMPoint]] = []
     var eyeLC: LMPoint = LMPoint(0.4, 0.4)
     var eyeRC: LMPoint = LMPoint(0.6, 0.4)
     var eyeW: Double = 0.05
@@ -414,6 +417,25 @@ enum MaskShapes {
             out.stereoShadow.append(polylineBand([LMPoint(p234.x + faceW * 0.04, cheekY - faceH * 0.03), LMPoint(p234.x + faceW * 0.16, cheekY + faceH * 0.08)], width: faceW * 0.055))
             out.stereoShadow.append(polylineBand([LMPoint(p454.x - faceW * 0.04, cheekY - faceH * 0.03), LMPoint(p454.x - faceW * 0.16, cheekY + faceH * 0.08)], width: faceW * 0.055))
         }
+
+        // --- Forehead & glabella horizontal wrinkle region (packed in makeup.a) ---
+        if let fh = Warp.at(lm, 10), let gl = Warp.at(lm, 168) {
+            out.foreheadWrinkles.append(ellipseRegion(cxMid, fh.y + faceH * 0.11, faceW * 0.30, faceH * 0.085))
+            out.foreheadWrinkles.append(ellipseRegion(gl.x, gl.y - faceH * 0.01, faceW * 0.065, faceH * 0.045))
+        }
+
+        // --- Lower-lid eye-bag puff zone below aegyo-sal (packed in stereo.a) ---
+        for idx in [145, 374] {
+            if let p = Warp.at(lm, idx) {
+                out.eyeBags.append(ellipseRegion(p.x, p.y + faceH * 0.045, eyeW * 0.62, faceH * 0.028))
+            }
+        }
+
+        // --- Eyebrow polygons (packed in index.g for eyebrow enrichment) ---
+        let browLPoly = expandPolygon(convexHull(browL), 1.12)
+        let browRPoly = expandPolygon(convexHull(browR), 1.12)
+        if browLPoly.count >= 3 { out.eyebrows.append(browLPoly) }
+        if browRPoly.count >= 3 { out.eyebrows.append(browRPoly) }
         return out
     }
 }

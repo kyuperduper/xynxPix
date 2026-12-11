@@ -115,7 +115,7 @@ swift build && swift run XynxPixPro        # 또는 서브커맨드 없이 실�
   4. **Pass 4 (`fs_pass_retouch`)**: `RetouchHLFreq` + `RetouchFoggy`(분산 기반 스무딩 + G채널 고역 샤프닝) + 홍조 + 주름(팔자, 눈가, 수평 방향성 `NeckLineV3` 목주름) + 다크서클/이중턱.
   5. **Pass 5 (`fs_pass_blend`)**: `LayerBlend` 5모드(Normal, Multiply, Screen, Darken, Lighten) 기반 메이크업(립·블러셔·아이섀도우·속눈썹), `FaceStereo`(3D 입체 윤곽), `EyeWhiten`(공막 미백), `IrisEditing`(홍채 강조), 치아 미백 및 치간 틈 보정(`teethRefine`), `HairGloss`(모발 윤기), `HairSeam`(가르마 보정), 손·바디 피부(`bodySkin`), 의상 주름.
   6. **Pass 6 (`fs_pass_final`)**: 16탭 보겔 디스크 커널 `LensBlur` 보케(전경 블리드 억제), 스튜디오 조명(Screen/Normal/Lighten), `Glow` 하이라이트 블룸, 색감 그레이딩, 비네팅, `RealGrain`(BT.601 YUV + Catmull-Rom), Before/After Split.
-- `MetalUniforms`는 인물별 8개 vec4 블록(`A~H × 6 = 192 floats`)과 전역 28 floats를 공급한다.
+- `MetalUniforms`는 인물별 10개 vec4 블록(`A~J × 32 = 1280 floats`, 5120B `MTLBuffer`)과 전역 46 floats + 8밴드 HSL(32 floats)을 공급한다.
 
 ### 멀티스케일 피라미드 잡티 인페인팅 (`PyramidInpainter.swift`)
 
@@ -128,10 +128,15 @@ swift build && swift run XynxPixPro        # 또는 서브커맨드 없이 실�
 - `OnnxDetector`: `selfie_multiclass.onnx`에서 `bodySkin`/`faceSkin` 평면을 추가 노출하고, 선택적 오픈소스 모델 `face_parsing.onnx`(BiSeNet 19-class) 및 `portrait_matting.onnx`(MODNet 512×512)가 `Resources/models/`에 있으면 자동 활성화, 없으면 기존 MediaPipe 경로로 폴백한다(`scripts/fetch-open-models.sh` 제공).
 - `MaskShapes.swift` / `MaskRasterizer.swift`: O(1) 3패스 슬라이딩 윈도우 가우시안 블러로 최적화(릴리스 128×128 전 채널 **10.2 ms**), 공막(`mask.a`), 홍채(`under.b`), 가르마(`under.a`), 치간 틈(`wrinkle.a`), T존(`detail.a`), 바디 피부(`scene.a`), 3D 입체 가이드(`stereo.rg`) 채널과 `FaceParsingMask` 픽셀 정제를 지원한다.
 
-### macOS SwiftUI GUI 및 자가 검증 (`GUIApp.swift`, `GUIViews.swift`, `SelfTest.swift`)
+### macOS SwiftUI 프로 다크 스튜디오 GUI 및 자가 검증 (`Presets.swift`, `GUIApp.swift`, `GUIViews.swift`, `SelfTest.swift`)
 
-- 5개 탭(피부, 눈·입, 메이크업, 헤어·바디, 배경·톤), 다중 인물 선택 칩(최대 6명), 프리뷰 클릭 기반 수동 스팟 힐링 오버레이, `⌘Z`/`⇧⌘Z` Undo/Redo 히스토리를 지원한다.
-- 내장 테스트: `XynxPixPro.app/Contents/MacOS/XynxPixPro selftest` (`passed=19 failed=0`).
+- **4영역 다크 스튜디오 워크스페이스**:
+  - **상단 바**: 좌측 패널 토글, 다중 사진 불러오기(`⌘O`), 선형 실행 취소·다시 실행(`⌘Z`/`⇧⌘Z`), 이동·수동 스팟 힐링·전/후 분할 비교(`⌘B`) 도구, `AI 자동` 원클릭 버튼, 중앙 `라이브러리`/`보정` 모드 전환, 우측 보정값 복사·붙여넣기(`⇧⌘C`/`⇧⌘V`), 초기화 및 골드 `내보내기` 설정 시트(JPEG/PNG/HEIC, 품질, 리사이즈, 접미사, 단일 `⌘E`·일괄 `⇧⌘E`).
+  - **좌측 사이드바**: `프리셋`(내장 7종 + 원클릭 자동 톤 분석 + 검색 + 사용자 커스텀 프리셋 영구 저장 및 JSON 가져오기/내보내기 + 하단 `인물 보정 강도` 슬라이더)과 클릭 점프 가능한 선형 `히스토리` 탭.
+  - **중앙 뷰포트 및 하단 필름스트립**: 순수 블랙 배경, 트랙패드 핀치 줌(`MagnifyGesture`) 및 버튼 줌(`맞춤`/`1:1`/`50%~300%`, `⌘0`/`⌘1`/`⌘=`/`⌘-`, 더블클릭 토글), 패닝, 전체 세로선 드래그 가능한 전/후 분할 비교(`원본`/`보정` 배지), 클릭 선택 가능한 얼굴 영역 오버레이(`⇧⌘F`), 스팟 힐링 실시간 브러시 호버 링, EXIF 1~8 자동 회전 정규화, 실시간 Metal GPU 렌더 시간 배지, 하단 필름스트립(필터·정렬·플래그·5성급 평점·수정 배지·우클릭 제거).
+  - **우측 인스펙터 및 수직 아이콘 레일**: `AI`, `색감`(실시간 RGB·휘도 64구간 히스토그램, AI 화이트밸런스·AI 노출, 흰색·검정 계열, 질감·디헤이즈·생동감, 8색 HSL 컬러 믹서), `인물 보정`(대상 프로파일 `여성`/`남성`/`어린이`/`시니어`, 최대 32명 `모두`/`개별`, `마스터 슬라이더`, 이마·미간 주름, 눈밑 지방 제거·애교살 보존, 입술 각질 완화, 수염 보호 포함 6개 접이식 섹션), `헤어`, `바디·의상`(보풀·잡티 제거, 의류 크로마 모아레 제거 포함), `배경·조명`(단색·스튜디오 그라데이션·커스텀 이미지 배경 교체 및 경계 정제 포함), `크롭·회전`(`CropTransform.swift` — 비율 프리셋·증명/여권 규격, AI 눈 수평 자동 회전, AI 인물/증명 프레이밍, 90° 회전·반전·미세 각도), `스팟 힐링` 8종 카테고리.
+- **성능 최적화**: `MetalRenderer` 중간 렌더 타깃·메시 버퍼 풀링 + 무워프(`isIdentityWarp`) 시 9패스 스킵 + `Pipeline` 사진별 GPU 소스·마스크·인페인트 세션 LRU 캐싱으로 슬라이더 드래그 시 CPU 재디코드 및 GPU 재업로드 제거.
+- 내장 테스트: `XynxPixPro.app/Contents/MacOS/XynxPixPro selftest` (`passed=47 failed=0`).
 
 ### 검출 연동 (MediaPipe Tasks Vision)
 
