@@ -32,6 +32,7 @@ import {
 import {
   buildHealedCanvas, normalizeSpot, DEFAULT_SPOT_RADIUS, MIN_SPOT_RADIUS, MAX_SPOT_RADIUS,
 } from './core/heal.js';
+import { buildAutoPyramidCanvas } from './core/pyramid_inpaint.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -249,6 +250,7 @@ function uploadMask(photo) {
   renderer.setMaskTexture(
     mask, mask.__under || mask, mask.__wrinkle || mask, mask.__index || mask,
     mask.__makeup || mask, mask.__detail || mask, mask.__scene || mask,
+    mask.__stereo || null,
   );
 }
 
@@ -263,13 +265,32 @@ function capabilities(photo) {
 
 function uploadSource(photo) {
   if (!renderer || !photo) return;
-  renderer.setSource(photo.healCanvas || photo.bitmap);
+  const work = photo.pyramidCanvas || photo.healCanvas || photo.bitmap;
+  renderer.setSource(work, photo.bitmap);
   renderer.sourceId = photo.id;
 }
 
 /** Rebuild the spot-healed copy of the photo (null when there are no spots). */
 function rebuildHealed(photo) {
   photo.healCanvas = photo.spots?.length ? buildHealedCanvas(photo.bitmap, photo.spots) : null;
+  photo._lastPyramidKey = null;
+  photo.pyramidCanvas = null;
+  if (state.activeId === photo.id) uploadSource(photo);
+}
+
+/** Pass 0 cache: run auto pyramid PatchMatch blemish removal only when its slider changes. */
+function ensurePyramidSource(photo) {
+  if (!photo || !photo.bitmap) return;
+  const maxPyr = Math.max(
+    Number(photo.params?.pyramidBlemish) || 0,
+    ...(photo.faceParams || []).map((f) => Number(f?.pyramidBlemish) || 0),
+  );
+  const key = `${Math.round(maxPyr)}:${photo.spots?.length || 0}:${photo.hasFace ? 1 : 0}`;
+  if (photo._lastPyramidKey === key) return;
+  photo._lastPyramidKey = key;
+  photo.pyramidCanvas = (maxPyr > 5 && photo.hasFace && photo.maskCanvas)
+    ? buildAutoPyramidCanvas(photo.healCanvas || photo.bitmap, photo.maskCanvas, maxPyr)
+    : null;
   if (state.activeId === photo.id) uploadSource(photo);
 }
 
@@ -486,6 +507,7 @@ function renderNow() {
     uploadSource(photo);
     uploadMask(photo);
   }
+  ensurePyramidSource(photo);
   const mesh = meshFor(photo, 72);
   renderer.setWarpMesh(mesh);
   renderer.setFaceUniforms(buildFaceUniforms(photo.faceParams || []));

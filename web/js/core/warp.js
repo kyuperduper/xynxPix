@@ -213,6 +213,117 @@ export function buildWarpSplats(faces, params = {}) {
           -side * m.w * 0.075 * chinAmt, -m.h * 0.008 * chinAmt);
       }
     }
+
+    // 8) face size (radial scale limited to face oval, -50..50)
+    const faceSz = clamp((pms.faceSize || 0) / 50, -1, 1);
+    if (Math.abs(faceSz) > 0.005) {
+      push(m.cx, m.cy + m.h * 0.04, m.w * 0.62, m.h * 0.56, 0, 0, faceSz * 0.14);
+    }
+
+    // 9) cheekbone contour (-50..50: positive slims, negative widens)
+    const cheekAmt = clamp((pms.cheekbone || 0) / 50, -1, 1);
+    if (Math.abs(cheekAmt) > 0.005) {
+      const rx = m.w * 0.14;
+      const ry = m.h * 0.10;
+      for (const i of [234, 454, 123, 352, 50, 280]) {
+        const pt = lm[i];
+        if (!pt) continue;
+        push(pt.x, pt.y, rx, ry, (m.cx - pt.x) * 0.12 * cheekAmt, 0);
+      }
+    }
+
+    // 10) temple contour (-50..50: positive fills outward, negative slims inward)
+    const templeAmt = clamp((pms.temple || 0) / 50, -1, 1);
+    if (Math.abs(templeAmt) > 0.005) {
+      const rx = m.w * 0.12;
+      const ry = m.h * 0.10;
+      for (const i of [21, 54, 162, 251, 284, 389]) {
+        const pt = lm[i];
+        if (!pt) continue;
+        push(pt.x, pt.y, rx, ry, (pt.x - m.cx) * 0.11 * templeAmt, 0);
+      }
+    }
+
+    // 11) chin length (-50..50), nose length (-50..50), mouth width (-50..50)
+    const chinLen = clamp((pms.chinLength || 0) / 50, -1, 1);
+    if (Math.abs(chinLen) > 0.005 && lm[LM.CHIN]) {
+      const chin = lm[LM.CHIN];
+      push(chin.x, chin.y, m.w * 0.22, m.h * 0.14, 0, m.h * 0.045 * chinLen);
+    }
+    const noseLen = clamp((pms.noseLength || 0) / 50, -1, 1);
+    const noseTip = lm[4] || lm[1];
+    if (Math.abs(noseLen) > 0.005 && noseTip) {
+      push(noseTip.x, noseTip.y, m.w * 0.14, m.h * 0.11, 0, m.h * 0.035 * noseLen);
+    }
+    const mouthW = clamp((pms.mouthWidth || 0) / 50, -1, 1);
+    if (Math.abs(mouthW) > 0.005) {
+      const rad = m.w * 0.10;
+      for (const i of LM.MOUTH_CORNERS) {
+        const pt = lm[i];
+        if (!pt) continue;
+        const s = pt.x >= m.cx ? 1 : -1;
+        push(pt.x, pt.y, rad, rad * 0.8, s * m.w * 0.055 * mouthW, 0);
+      }
+    }
+
+    // 12) bilateral face symmetry (0..100: pulls left/right contour pairs toward mirror midpoint)
+    const symAmt = p('faceSymmetry');
+    if (symAmt > 0.005) {
+      const pairs = [
+        [234, 454], [93, 323], [132, 361], [58, 288],
+        [172, 397], [136, 365], [150, 379], [61, 291],
+      ];
+      const rx = m.w * 0.14;
+      const ry = m.h * 0.10;
+      for (const [li, ri] of pairs) {
+        const pl = lm[li];
+        const pr = lm[ri];
+        if (!pl || !pr) continue;
+        const avgDx = (Math.abs(pl.x - m.cx) + Math.abs(pr.x - m.cx)) * 0.5;
+        const avgY = (pl.y + pr.y) * 0.5;
+        const sL = pl.x <= m.cx ? -1 : 1;
+        const sR = pr.x >= m.cx ? 1 : -1;
+        const targetLx = m.cx + sL * avgDx;
+        const targetRx = m.cx + sR * avgDx;
+        push(pl.x, pl.y, rx, ry, (targetLx - pl.x) * 0.65 * symAmt, (avgY - pl.y) * 0.55 * symAmt);
+        push(pr.x, pr.y, rx, ry, (targetRx - pr.x) * 0.65 * symAmt, (avgY - pr.y) * 0.55 * symAmt);
+      }
+    }
+
+    // 13) eye symmetry (0..100: gently enlarges smaller eye opening to match larger eye)
+    const eyeSym = p('eyeSymmetry');
+    if (eyeSym > 0.005 && lm[159] && lm[145] && lm[386] && lm[374]) {
+      const lH = dist(lm[159], lm[145]);
+      const rH = dist(lm[386], lm[374]);
+      const maxH = Math.max(lH, rH);
+      if (maxH > 1e-4) {
+        const diffRatio = Math.abs(lH - rH) / maxH;
+        if (diffRatio > 0.02) {
+          const smallerCenter = lH < rH ? m.eyeL : m.eyeR;
+          const boost = Math.min(0.32, diffRatio * 0.85) * eyeSym;
+          push(smallerCenter.x, smallerCenter.y, m.w * 0.15, m.w * 0.13, 0, 0, boost);
+        }
+      }
+    }
+
+    // 14) hair reshape: top crown volume (0..100), side volume (-50..50), hairline (-50..50)
+    const topVol = p('hairTopVolume');
+    if (topVol > 0.005 && lm[10]) {
+      const crownY = Math.max(0.02, lm[10].y - m.h * 0.22);
+      push(m.cx, crownY, m.w * 0.65, m.h * 0.28, 0, -m.h * 0.12 * topVol);
+      push(m.cx - m.w * 0.34, crownY + m.h * 0.08, m.w * 0.36, m.h * 0.22, -m.w * 0.04 * topVol, -m.h * 0.08 * topVol);
+      push(m.cx + m.w * 0.34, crownY + m.h * 0.08, m.w * 0.36, m.h * 0.22,  m.w * 0.04 * topVol, -m.h * 0.08 * topVol);
+    }
+    const sideVol = clamp((pms.hairSideVolume || 0) / 50, -1, 1);
+    if (Math.abs(sideVol) > 0.005) {
+      const sy = m.browY + m.h * 0.05;
+      push(m.cx - m.w * 0.64, sy, m.w * 0.34, m.h * 0.44, -m.w * 0.09 * sideVol, 0);
+      push(m.cx + m.w * 0.64, sy, m.w * 0.34, m.h * 0.44,  m.w * 0.09 * sideVol, 0);
+    }
+    const hairlineAmt = clamp((pms.hairline || 0) / 50, -1, 1);
+    if (Math.abs(hairlineAmt) > 0.005 && lm[10]) {
+      push(m.cx, lm[10].y - m.h * 0.02, m.w * 0.46, m.h * 0.16, 0, m.h * 0.075 * hairlineAmt);
+    }
   }
   return splats;
 }
