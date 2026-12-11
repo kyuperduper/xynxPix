@@ -2,8 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
-  BLEND_MODES, layerBlend, retouchFoggy, skinDB, greaseSuppress,
+  BLEND_MODES, layerBlend, retouchFoggy, skinDB, greaseSuppress, hlFreqRetouch,
 } from '../../web/js/core/retouch.js';
+import { buildWarpSplats } from '../../web/js/core/warp.js';
 import {
   calCutSize, pyramidInpaintSpots, detectAutoBlemishMask,
 } from '../../web/js/core/pyramid_inpaint.js';
@@ -137,4 +138,50 @@ test('WebGL2 multi-pass shaders and A..H uniforms carry all P0-5/P1-6/P3 control
   assert.ok(near(gu.glow, 0.3));
   assert.ok(near(gu.bodySkinSmooth, 0.45));
   assert.equal(gu.studioBlendMode, 2);
+});
+
+test('calibrated FreqSep smooths pores at low skinSmooth and Grease handles studio specular', () => {
+  // Bright pore above base: calibrated FreqSep should pull closer to newBase, never overshoot src
+  const src = [0.76, 0.58, 0.48];
+  const base = [0.70, 0.54, 0.44];
+  const newBase = [0.70, 0.54, 0.44];
+  const out = hlFreqRetouch(src, base, newBase, {
+    skinMask: 1, spotlessDegree: 0, retouchDegree: 0.35, highFreqFactor: 0.55,
+  });
+  assert.ok(out[0] < src[0] && out[0] > newBase[0], `expected pore reduction, got ${out[0]}`);
+
+  // Studio forehead shine (~0.78 luma, low sat) should be gently attenuated by calibrated greaseSuppress
+  const studioShine = [0.80, 0.76, 0.72];
+  const matte = greaseSuppress(studioShine, [0.68, 0.54, 0.45], { skinMask: 1, degree: 0.5 });
+  assert.ok(matte[0] < studioShine[0] - 0.015, `expected studio grease drop, got ${matte[0]}`);
+});
+
+test('web parity uniforms (uFaceI, pro grade) and deep facial symmetry/hair warps work', () => {
+  assert.match(PASS_RETOUCH_FRAG, /uFaceI/);
+  assert.match(PASS_RETOUCH_FRAG, /localDip/);
+  assert.match(PASS_BLEND_FRAG, /redEyeAmt/);
+  assert.match(PASS_FINAL_FRAG, /uDehaze/);
+  assert.match(PASS_FINAL_FRAG, /uVibrance/);
+
+  const p = normalizeParams({
+    skinTemp: 25, skinGlow: 40, redEyeRemove: 60,
+    whites: 20, blacks: -15, dehaze: 30, vibrance: 40, texture: 25,
+    faceSymmetry: 50, cheekbone: 30, hairTopVolume: 40,
+  });
+  const fu = buildFaceUniforms([p]);
+  assert.ok(near(fu.i[0], 0.5));
+  assert.ok(near(fu.i[1], 0.4));
+  assert.ok(near(fu.i[2], 0.6));
+
+  const gu = buildUniforms(p);
+  assert.ok(near(gu.whites, 0.2));
+  assert.ok(near(gu.blacks, -0.15));
+  assert.ok(near(gu.dehaze, 0.3));
+  assert.ok(near(gu.vibrance, 0.4));
+  assert.ok(near(gu.textureAmt, 0.25));
+
+  const fixture = JSON.parse(readFileSync(new URL('../fixtures/landmarks_portrait.json', import.meta.url), 'utf8'));
+  const lm = Array.isArray(fixture) ? fixture : fixture.landmarks;
+  const splats = buildWarpSplats([lm], p);
+  assert.ok(splats.length >= 10, `expected deep parity splats, got ${splats.length}`);
 });

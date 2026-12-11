@@ -252,7 +252,7 @@ export function greaseSuppress(src, localTone, { skinMask = 1, degree = 0 } = {}
   const maxC = Math.max(src[0], src[1], src[2]);
   const minC = Math.min(src[0], src[1], src[2]);
   const sat = maxC > 1e-4 ? (maxC - minC) / maxC : 0;
-  const spec = smoothstep(0.64, 0.92, lum) * (1 - smoothstep(0.08, 0.34, sat));
+  const spec = smoothstep(0.56, 0.88, lum) * (1 - smoothstep(0.06, 0.38, sat));
   const pull = clamp01(spec * amt * 0.85);
   const ll = luma(localTone[0], localTone[1], localTone[2]);
   const target = mix3(localTone, [ll, ll, ll], 0.15).map((v) => Math.min(v, lum));
@@ -319,8 +319,10 @@ export function hlFreqRetouch(src, base, newBase, {
     const theta = 0.1;
     const wf = 1 + ((1 - meanVar / (meanVar + theta)) - 1) * 0.9;
     const weight = wf * p * retouchDegree;
-    // + res_high_color * u_retouch_high_freq_factor (flat, as in the original)
-    ref = add3(mix3(ref, newBase, weight), scale3(resHigh, clamp01(highFreqFactor)));
+    // Exact frequency separation: blend toward smooth low-freq + scaled high-freq pores
+    // so small retouchDegree never over-sharpens pores.
+    const smoothTarget = add3(newBase, scale3(resHigh, clamp01(highFreqFactor) * 0.72));
+    ref = mix3(ref, smoothTarget, weight);
   }
   const diff = clamp3(sub3(ref, src), k.hlDiffMin, k.hlDiffMax);
   return mix3(src, add3(src, diff), skinMask);

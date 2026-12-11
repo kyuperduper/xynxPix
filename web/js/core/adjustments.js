@@ -33,10 +33,18 @@ export const SLIDER_GROUPS = [
     title: '얼굴형',
     hint: '랜드마크 메시 워프로 형태만 조정합니다',
     sliders: [
+      { key: 'faceSymmetry', label: '얼굴 대칭', min: 0, max: 100, def: 0, warp: true, needs: 'face' },
+      { key: 'eyeSymmetry', label: '눈 대칭', min: 0, max: 100, def: 0, warp: true, needs: 'face' },
+      { key: 'faceSize', label: '얼굴 크기', min: -50, max: 50, def: 0, warp: true, needs: 'face' },
       { key: 'jawline', label: '턱선 (V라인)', min: 0, max: 100, def: 0, warp: true, needs: 'face' },
       { key: 'faceWidth', label: '얼굴 폭·광대', min: 0, max: 100, def: 0, warp: true, needs: 'face' },
+      { key: 'cheekbone', label: '광대 축소/확대', min: -50, max: 50, def: 0, warp: true, needs: 'face' },
+      { key: 'temple', label: '관자놀이 채움', min: -50, max: 50, def: 0, warp: true, needs: 'face' },
+      { key: 'chinLength', label: '턱끝 길이', min: -50, max: 50, def: 0, warp: true, needs: 'face' },
       { key: 'eyeSize', label: '눈 크기', min: 0, max: 100, def: 0, warp: true, needs: 'face' },
       { key: 'noseWidth', label: '코 폭', min: 0, max: 100, def: 0, warp: true, needs: 'face' },
+      { key: 'noseLength', label: '코 길이', min: -50, max: 50, def: 0, warp: true, needs: 'face' },
+      { key: 'mouthWidth', label: '입 너비', min: -50, max: 50, def: 0, warp: true, needs: 'face' },
       { key: 'smile', label: '입꼬리 미소', min: 0, max: 100, def: 0, warp: true, needs: 'face' },
       { key: 'forehead', label: '이마 비율', min: -100, max: 100, def: 0, warp: true, needs: 'face' },
       { key: 'doubleChin', label: '이중턱 정리', min: 0, max: 100, def: 0, warp: true, needs: 'face' },
@@ -52,6 +60,8 @@ export const SLIDER_GROUPS = [
       { key: 'skinTexture', label: '질감 유지', min: 0, max: 100, def: 55, needs: 'face' },
       { key: 'foggySmooth', label: '보송 질감 (Foggy)', min: 0, max: 100, def: 0, needs: 'face' },
       { key: 'skinTone', label: '피부 톤 균일화', min: 0, max: 100, def: 0, needs: 'face' },
+      { key: 'skinTemp', label: '피부 색온도', min: -50, max: 50, def: 0, needs: 'face' },
+      { key: 'skinGlow', label: '피부 광채', min: 0, max: 100, def: 0, needs: 'face' },
       { key: 'skinDB', label: '음영 균일화 (DB)', min: 0, max: 100, def: 0, needs: 'face' },
       { key: 'greaseRemove', label: '유분기 억제', min: 0, max: 100, def: 0, needs: 'face' },
       { key: 'redness', label: '홍조 완화', min: 0, max: 100, def: 0, needs: 'face' },
@@ -81,6 +91,7 @@ export const SLIDER_GROUPS = [
       { key: 'eyeClarity', label: '눈 선명도', min: 0, max: 100, def: 0, needs: 'face' },
       { key: 'eyeWhiten', label: '공막 미백', min: 0, max: 100, def: 0, needs: 'face' },
       { key: 'irisEnhance', label: '홍채 강조', min: 0, max: 100, def: 0, needs: 'face' },
+      { key: 'redEyeRemove', label: '적목 제거', min: 0, max: 100, def: 0, needs: 'face' },
       { key: 'teethWhite', label: '치아 미백', min: 0, max: 100, def: 0, needs: 'face' },
       { key: 'teethRefine', label: '치간 틈 보정', min: 0, max: 100, def: 0, needs: 'face' },
     ],
@@ -107,6 +118,9 @@ export const SLIDER_GROUPS = [
     title: '헤어 · 안경 · 목',
     hint: '잔머리, 모발 윤기, 가르마, 안경 반사, 수평 목주름을 보정합니다',
     sliders: [
+      { key: 'hairTopVolume', label: '정수리 볼륨', min: 0, max: 100, def: 0, warp: true, needs: 'face' },
+      { key: 'hairSideVolume', label: '옆머리 볼륨', min: -50, max: 50, def: 0, warp: true, needs: 'face' },
+      { key: 'hairline', label: '헤어라인', min: -50, max: 50, def: 0, warp: true, needs: 'face' },
       { key: 'strayHair', label: '잔머리 정리', min: 0, max: 100, def: 0, needs: 'face' },
       { key: 'hairGloss', label: '모발 윤기', min: 0, max: 100, def: 0, needs: 'face' },
       { key: 'hairSeam', label: '가르마 보정', min: 0, max: 100, def: 0, needs: 'face' },
@@ -170,6 +184,8 @@ export const SLIDER_GROUPS = [
       { key: 'contrast', label: '대비', min: -100, max: 100, def: 0 },
       { key: 'highlights', label: '하이라이트', min: -100, max: 100, def: 0 },
       { key: 'shadows', label: '섀도우', min: -100, max: 100, def: 0 },
+      { key: 'whites', label: '흰색 계열', min: -100, max: 100, def: 0 },
+      { key: 'blacks', label: '검정 계열', min: -100, max: 100, def: 0 },
     ],
   },
   {
@@ -180,6 +196,7 @@ export const SLIDER_GROUPS = [
     sliders: [
       { key: 'temperature', label: '색온도', min: -100, max: 100, def: 0 },
       { key: 'tint', label: '틴트', min: -100, max: 100, def: 0 },
+      { key: 'vibrance', label: '생동감', min: -100, max: 100, def: 0 },
       { key: 'saturation', label: '채도', min: -100, max: 100, def: 0 },
     ],
   },
@@ -187,9 +204,11 @@ export const SLIDER_GROUPS = [
     id: 'effects',
     tab: 'grade',
     title: '디테일 · 효과',
-    hint: '선명도, 비네팅, 필름 그레인',
+    hint: '선명도, 디헤이즈, 비네팅, 필름 그레인',
     sliders: [
+      { key: 'texture', label: '텍스처', min: -100, max: 100, def: 0 },
       { key: 'clarity', label: '선명도', min: -100, max: 100, def: 0 },
+      { key: 'dehaze', label: '디헤이즈', min: -100, max: 100, def: 0 },
       { key: 'vignette', label: '비네팅', min: 0, max: 100, def: 0 },
       { key: 'grain', label: '필름 그레인', min: 0, max: 100, def: 0 },
     ],
@@ -215,12 +234,14 @@ export const PANEL_TABS = [
 export const GRADE_KEYS = ['exposure', 'contrast', 'highlights', 'shadows', 'temperature',
   'tint', 'saturation', 'clarity', 'vignette', 'grain'];
 
-const PHOTO_TABS = new Set(['bg', 'body']);
+const PHOTO_TABS = new Set(['bg', 'body', 'grade']);
 
 /** Every photo-wide key: tone + background/light + body/clothes. */
 export const GLOBAL_KEYS = [
-  ...GRADE_KEYS,
-  ...ALL_SLIDERS.filter((s) => PHOTO_TABS.has(s.tab)).map((s) => s.key),
+  ...new Set([
+    ...GRADE_KEYS,
+    ...ALL_SLIDERS.filter((s) => PHOTO_TABS.has(s.tab)).map((s) => s.key),
+  ]),
 ];
 
 export const FACE_KEYS = PARAM_KEYS.filter((k) => !GLOBAL_KEYS.includes(k));
