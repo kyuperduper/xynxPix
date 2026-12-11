@@ -5,9 +5,9 @@ import {
 } from '../../web/js/core/presets.js';
 import { PARAM_KEYS, DEFAULT_PARAMS, FACE_KEYS, isNeutral } from '../../web/js/core/adjustments.js';
 
-test('six presets with unique ids and swatches', () => {
-  assert.equal(PRESETS.length, 6);
-  assert.equal(new Set(PRESET_IDS).size, 6);
+test('24+ studio presets with unique ids and swatches', () => {
+  assert.ok(PRESETS.length >= 24);
+  assert.equal(new Set(PRESET_IDS).size, PRESETS.length);
   for (const p of PRESETS) {
     assert.ok(p.name.length > 1);
     assert.ok(/^#[0-9a-f]{6}$/i.test(p.swatch[0]));
@@ -53,7 +53,7 @@ test('without a face, face parameters are stripped but grade survives', () => {
     }
   }
   assert.deepEqual(presetsFor(false).map((p) => p.id), ['film_mood', 'bw_portrait', 'auto']);
-  assert.equal(presetsFor(true).length, 6);
+  assert.equal(presetsFor(true).length, PRESETS.length);
 });
 
 test('one-click auto reacts to image statistics', () => {
