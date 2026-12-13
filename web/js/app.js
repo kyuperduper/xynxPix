@@ -32,7 +32,8 @@ import {
 import {
   buildHealedCanvas, normalizeSpot, DEFAULT_SPOT_RADIUS, MIN_SPOT_RADIUS, MAX_SPOT_RADIUS,
 } from './core/heal.js';
-import { buildAutoPyramidCanvas } from './core/pyramid_inpaint.js';
+import { buildAutoPyramidCanvasAsync } from './core/pyramid_async.js';
+import { extractExifSegment, prepareExifForExport, insertExifSegment } from './core/exif.js';
 import { AILabWorkspace } from './ui/ailab_ui.js';
 import { autoEyeLevelAngle, applyCropToCanvas, defaultCrop } from './core/crop_transform.js';
 import { matchColorLook } from './core/ailab_compositor.js';
@@ -59,6 +60,7 @@ const state = {
   segmentState: 'idle',
   detectorError: null,
   busy: 0,
+  pyramidHold: false,
   exportFormat: 'jpeg',
   exportQuality: 95,
 };
@@ -142,15 +144,26 @@ function analyzeImage(bitmap) {
 }
 
 /* --------------------------------------------------------------- images */
+/**
+ * Longest side we keep in memory and on the GPU. Desktops keep up to 6000px so
+ * export can match the original; phones and low-memory devices stay at 4096 so
+ * the full-size render targets fit. Never above the GPU's texture limit.
+ */
 function maxUploadTextureSide() {
+  let cap = 6000;
+  try {
+    const coarse = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
+    const lowMem = Number(navigator.deviceMemory) > 0 && Number(navigator.deviceMemory) <= 4;
+    if (coarse || lowMem) cap = 4096;
+  } catch { /* ignore */ }
   try {
     const gl = renderer?.gl;
     if (gl) {
       const limit = gl.getParameter(gl.MAX_TEXTURE_SIZE);
-      if (Number.isFinite(limit) && limit >= 512) return Math.min(4096, limit);
+      if (Number.isFinite(limit) && limit >= 512) return Math.min(cap, limit);
     }
   } catch { /* ignore */ }
-  return 4096;
+  return Math.min(cap, 4096);
 }
 
 function normalizeToCanvas(source, srcW, srcH) {
@@ -165,6 +178,8 @@ function normalizeToCanvas(source, srcW, srcH) {
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(source, 0, 0, w, h);
+  c.__origW = srcW;
+  c.__origH = srcH;
   return c;
 }
 
@@ -213,6 +228,11 @@ async function addFiles(files) {
         hasFace: false,
       });
       photo.bitmap = bitmap;
+      photo.sourceCanvas = bitmap;
+      photo.file = file;
+      photo.origWidth = bitmap.__origW || bitmap.width;
+      photo.origHeight = bitmap.__origH || bitmap.height;
+      photo.sourceEpoch = 0;
       photo.healCanvas = null;
       photo.thumb = makeThumb(bitmap);
       photo.stats = analyzeImage(bitmap);
@@ -274,6 +294,51 @@ function uploadSource(photo) {
   renderer.sourceId = photo.id;
 }
 
+/**
+ * Swap the photo's pixels for a new canvas (AI Lab bake, eye-level rotation).
+ * Every cache derived from the old pixels is dropped, the old face masks are
+ * cleared, and detection runs again on the new image. Spot positions belonged
+ * to the old geometry, so they are cleared too, and history restarts because
+ * older snapshots describe the old faces.
+ */
+function replacePhotoSource(photo, canvas) {
+  if (!photo || !canvas) return;
+  photo.bitmap = canvas;
+  photo.sourceCanvas = canvas;
+  photo.width = canvas.width;
+  photo.height = canvas.height;
+  photo.origWidth = canvas.width;
+  photo.origHeight = canvas.height;
+  photo.sourceEpoch = (photo.sourceEpoch || 0) + 1;
+  photo.thumb = makeThumb(canvas);
+  photo.stats = analyzeImage(canvas);
+  photo.spots = [];
+  photo.healCanvas = null;
+  photo.pyramidCanvas = null;
+  photo._lastPyramidKey = null;
+  photo.faces = [];
+  photo.faceCount = 0;
+  photo.hasFace = false;
+  photo.pose = [];
+  photo.hasPose = false;
+  photo.seg = null;
+  photo.hasMatte = false;
+  photo.sceneCanvas = null;
+  photo.maskCanvas = blankMaskCanvas();
+  photo._meshKey = '';
+  photo._mesh = null;
+  photo.warpEpoch = (photo.warpEpoch || 0) + 1;
+  if (state.activeId === photo.id && renderer) {
+    uploadSource(photo);
+    uploadMask(photo);
+  }
+  queueDetection(photo, { resetHistory: true });
+  renderFilmstrip();
+  updateSpotUi();
+  updateMeta();
+  scheduleRender();
+}
+
 /** Rebuild the spot-healed copy of the photo (null when there are no spots). */
 function rebuildHealed(photo) {
   photo.healCanvas = photo.spots?.length ? buildHealedCanvas(photo.bitmap, photo.spots) : null;
@@ -282,20 +347,51 @@ function rebuildHealed(photo) {
   if (state.activeId === photo.id) uploadSource(photo);
 }
 
-/** Pass 0 cache: run auto pyramid PatchMatch blemish removal only when its slider changes. */
+/**
+ * Pass 0 cache: automatic pyramid PatchMatch blemish removal. It is heavy (seconds
+ * on a 12 MP photo), so it runs in a Worker, only after the slider is released,
+ * and a reply is applied only if nothing changed while it ran. Until then the
+ * previous result (or the plain photo) stays on screen.
+ */
 function ensurePyramidSource(photo) {
-  if (!photo || !photo.bitmap) return;
+  if (!photo || !photo.bitmap || state.pyramidHold) return;
   const maxPyr = Math.max(
     Number(photo.params?.pyramidBlemish) || 0,
     ...(photo.faceParams || []).map((f) => Number(f?.pyramidBlemish) || 0),
   );
-  const key = `${Math.round(maxPyr)}:${photo.spots?.length || 0}:${photo.hasFace ? 1 : 0}`;
+  const want = maxPyr > 5 && photo.hasFace && !!photo.maskCanvas && !photo.detecting;
+  const key = want
+    ? `${Math.round(maxPyr)}:${photo.spots?.length || 0}:${photo.sourceEpoch || 0}:${photo.warpEpoch || 0}`
+    : 'off';
   if (photo._lastPyramidKey === key) return;
   photo._lastPyramidKey = key;
-  photo.pyramidCanvas = (maxPyr > 5 && photo.hasFace && photo.maskCanvas)
-    ? buildAutoPyramidCanvas(photo.healCanvas || photo.bitmap, photo.maskCanvas, maxPyr)
-    : null;
-  if (state.activeId === photo.id) uploadSource(photo);
+  if (!want) {
+    photo.pyramidBusy = false;
+    if (photo.pyramidCanvas) {
+      photo.pyramidCanvas = null;
+      if (state.activeId === photo.id) uploadSource(photo);
+    }
+    return;
+  }
+  photo.pyramidBusy = true;
+  updateBadge();
+  photo._pyramidPromise = buildAutoPyramidCanvasAsync(photo.healCanvas || photo.bitmap, photo.maskCanvas, maxPyr)
+    .then((canvas) => {
+      if (photo._lastPyramidKey !== key) return;
+      photo.pyramidCanvas = canvas;
+      if (state.activeId === photo.id && renderer) {
+        uploadSource(photo);
+        scheduleRender();
+      }
+    })
+    .catch((err) => {
+      console.warn('pyramid blemish pass failed', err);
+    })
+    .finally(() => {
+      if (photo._lastPyramidKey !== key) return;
+      photo.pyramidBusy = false;
+      if (state.activeId === photo.id) updateBadge();
+    });
 }
 
 /* ------------------------------------------------------------ detection */
@@ -333,10 +429,23 @@ async function retryFaceOnHeadCrop(photo) {
   return sortFacesByArea(mapped);
 }
 
-async function queueDetection(photo) {
+/**
+ * Detection uses shared MediaPipe instances, so photos are processed one after
+ * another instead of all at once (several overlapping detect() calls on the same
+ * task can mix up results and spike memory).
+ */
+let detectionChain = Promise.resolve();
+function queueDetection(photo, opts = {}) {
   photo.detecting = true;
   updateBadge();
   renderFilmstrip();
+  const run = detectionChain.then(() => runDetection(photo, opts));
+  detectionChain = run.catch((err) => console.error('detection failed', err));
+  return run;
+}
+
+async function runDetection(photo, { resetHistory = false } = {}) {
+  const epoch = photo.sourceEpoch || 0;
 
   // --- 1) face landmarks ---
   try {
@@ -425,6 +534,9 @@ async function queueDetection(photo) {
     photo.hasMatte = false;
   }
 
+  // the photo's pixels were replaced while we ran: a newer run is queued
+  if ((photo.sourceEpoch || 0) !== epoch) return;
+
   // --- 4) masks ---
   photo.maskCanvas = photo.faces.length
     ? renderMaskCanvas(photo.faces, undefined, photo.bitmap)
@@ -433,7 +545,10 @@ async function queueDetection(photo) {
   photo.warpEpoch++;
   photo.detecting = false;
   photo.params = normalizeParams(photo.params);
-  photo.history.reset(snapshotDocument(photo));
+  // keep edits the user made while detection was running undoable
+  if (resetHistory || !photo.history.canUndo) photo.history.reset(snapshotDocument(photo));
+  else photo.history.push(snapshotDocument(photo));
+  if (state.activeId === photo.id) updateHistoryButtons();
 
   if (state.activeId === photo.id) {
     uploadMask(photo);
@@ -622,6 +737,7 @@ function updateBadge() {
   const extra = [];
   if (photo.hasPose) extra.push('포즈 인식');
   if (photo.hasMatte) extra.push('배경 분리');
+  if (photo.pyramidBusy) extra.push('잡티 계산 중…');
   const tail = extra.length ? ` · ${extra.join(' · ')}` : '';
   if (photo.faceCount > 0) {
     badge.dataset.state = 'face';
@@ -886,6 +1002,11 @@ function commitDoc(photo) {
 
 function restoreDoc(photo, doc) {
   const next = normalizeDocument(doc);
+  const slots = faceSlots(photo.faces?.length || 0);
+  if (next.faceParams.length !== slots) {
+    next.faceParams = normalizeFaceParamsList(next.faceParams, slots, next.params);
+    next.activeFace = Math.min(next.activeFace, next.faceParams.length - 1);
+  }
   const spotsChanged = JSON.stringify(photo.spots || []) !== JSON.stringify(next.spots);
   photo.params = next.params;
   photo.faceParams = next.faceParams;
@@ -930,6 +1051,7 @@ function applyParams(patch, { commit = true, presetId = null } = {}) {
 function onSliderInput(key, value) {
   const photo = activePhoto();
   if (!photo) return;
+  if (key === 'pyramidBlemish') state.pyramidHold = true;
   photo.params = normalizeParams({ ...photo.params, [key]: value });
   if (FACE_KEY_SET.has(key)) photo.faceParams[photo.activeFace] = pickFaceParams(photo.params);
   photo.activePreset = null;
@@ -941,6 +1063,10 @@ function onSliderInput(key, value) {
 function onSliderCommit(key, value) {
   const photo = activePhoto();
   if (!photo) return;
+  if (key === 'pyramidBlemish') {
+    state.pyramidHold = false;
+    scheduleRender();
+  }
   photo.params = normalizeParams({ ...photo.params, [key]: value });
   if (FACE_KEY_SET.has(key)) photo.faceParams[photo.activeFace] = pickFaceParams(photo.params);
   if (WARP_KEYS.includes(key)) invalidateWarp();
@@ -1108,10 +1234,22 @@ function setSplit(fraction) {
 }
 
 /* -------------------------------------------------------------- export */
+const EXPORT_MAX_SIDE = 6000;
+
+function exportSizeFor(photo, maxSide = EXPORT_MAX_SIDE) {
+  const scale = Math.min(1, maxSide / Math.max(photo.width, photo.height));
+  return { w: Math.round(photo.width * scale), h: Math.round(photo.height * scale) };
+}
+
 function openExport() {
   const photo = activePhoto();
   if (!photo) return;
-  $('exportSize').textContent = `${photo.width} × ${photo.height}px (원본)`;
+  const { w, h } = exportSizeFor(photo);
+  const ow = photo.origWidth || photo.width;
+  const oh = photo.origHeight || photo.height;
+  $('exportSize').textContent = (w === ow && h === oh)
+    ? `${w} × ${h}px (원본 크기)`
+    : `${w} × ${h}px (원본 ${ow} × ${oh}px에서 줄임)`;
   $('exportModal').hidden = false;
   $('btnExportRun').disabled = false;
 }
@@ -1127,25 +1265,45 @@ async function runExport() {
   btn.disabled = true;
   btn.textContent = '렌더링…';
   try {
-    const maxSide = 6000;
-    const scale = Math.min(1, maxSide / Math.max(photo.width, photo.height));
-    const outW = Math.round(photo.width * scale);
-    const outH = Math.round(photo.height * scale);
+    // the blemish pass may still be running in the background: wait for it
+    state.pyramidHold = false;
+    ensurePyramidSource(photo);
+    if (photo._pyramidPromise) {
+      btn.textContent = '잡티 계산 마무리 중…';
+      await photo._pyramidPromise.catch(() => {});
+      btn.textContent = '렌더링…';
+    }
+    uploadSource(photo);
     const mesh = meshFor(photo, 96);
     renderer.setWarpMesh(mesh);
     renderer.setFaceUniforms(buildFaceUniforms(photo.faceParams || []));
     const uniforms = buildUniforms(photo.params);
-    const imageData = renderer.readPixels(outW, outH, {
-      uniforms, split: 0, showOriginal: false, seed: 11,
-    });
+    // big exports can exceed what the GPU can allocate; step down instead of failing
+    let imageData = null;
+    let outW = 0;
+    let outH = 0;
+    for (const side of [EXPORT_MAX_SIDE, 4096, 2048]) {
+      const size = exportSizeFor(photo, side);
+      if (outW && size.w >= outW) continue;
+      outW = size.w;
+      outH = size.h;
+      imageData = renderer.readPixels(outW, outH, {
+        uniforms, split: 0, showOriginal: false, seed: 11,
+      });
+      if (imageData && imageData.width === outW && imageData.height === outH) break;
+      imageData = null;
+    }
+    if (!imageData) throw new Error('render failed');
+    const reduced = outW < exportSizeFor(photo).w;
     const canvas = document.createElement('canvas');
     canvas.width = outW;
     canvas.height = outH;
     canvas.getContext('2d').putImageData(imageData, 0, 0);
     const mime = state.exportFormat === 'png' ? 'image/png' : 'image/jpeg';
     const quality = state.exportQuality / 100;
-    const blob = await new Promise((resolve) => canvas.toBlob(resolve, mime, quality));
+    let blob = await new Promise((resolve) => canvas.toBlob(resolve, mime, quality));
     if (!blob) throw new Error('encode failed');
+    if (mime === 'image/jpeg') blob = await withOriginalExif(blob, photo, outW, outH);
     const base = (photo.name || 'xynxpix').replace(/\.[^.]+$/, '') || 'xynxpix';
     const ext = state.exportFormat === 'png' ? 'png' : 'jpg';
     const url = URL.createObjectURL(blob);
@@ -1157,7 +1315,8 @@ async function runExport() {
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 10000);
     state.lastExport = { name: a.download, size: blob.size, type: mime, width: outW, height: outH };
-    toast(`내보냈습니다 · ${outW}×${outH} ${ext.toUpperCase()} ${(blob.size / 1024).toFixed(0)}KB`);
+    toast(`내보냈습니다 · ${outW}×${outH} ${ext.toUpperCase()} ${(blob.size / 1024).toFixed(0)}KB`
+      + (reduced ? ' · GPU 메모리 한도로 크기를 줄였습니다' : ''), reduced ? 4000 : 2200);
     closeExport();
   } catch (err) {
     console.error('export failed', err);
@@ -1168,6 +1327,23 @@ async function runExport() {
     invalidateWarp();
     renderer.sourceId = photo.id;
     scheduleRender();
+  }
+}
+
+/** Copy the original JPEG's EXIF into the export (camera, date, GPS…); see core/exif.js. */
+async function withOriginalExif(blob, photo, width, height) {
+  try {
+    const file = photo.file;
+    if (!file || !/jpe?g$/i.test(file.type || file.name || '')) return blob;
+    const original = new Uint8Array(await file.arrayBuffer());
+    const seg = extractExifSegment(original);
+    const prepared = seg && prepareExifForExport(seg, { width, height });
+    if (!prepared) return blob;
+    const encoded = new Uint8Array(await blob.arrayBuffer());
+    return new Blob([insertExifSegment(encoded, prepared)], { type: blob.type });
+  } catch (err) {
+    console.warn('EXIF copy skipped', err);
+    return blob;
   }
 }
 
@@ -1308,19 +1484,13 @@ function bindEvents() {
   $('btnAutoLevel')?.addEventListener('click', () => {
     const photo = activePhoto();
     if (!photo || !photo.faces?.length) { toast('얼굴이 검출된 사진에서 눈 수평을 맞출 수 있습니다.'); return; }
-    const deg = autoEyeLevelAngle(photo.faces, photo.sourceCanvas.width, photo.sourceCanvas.height);
+    if (photo.detecting) { toast('얼굴 분석이 끝난 뒤에 다시 눌러 주세요.'); return; }
+    const src = photo.sourceCanvas || photo.bitmap;
+    const deg = autoEyeLevelAngle(photo.faces, src.width, src.height);
     if (Math.abs(deg) < 0.2) { toast('이미 눈 수평이 맞습니다.'); return; }
     const crop = { ...defaultCrop(), rotationDegrees: deg };
-    const leveled = applyCropToCanvas(photo.sourceCanvas, crop);
-    photo.sourceCanvas = leveled;
-    photo.width = leveled.width;
-    photo.height = leveled.height;
-    photo.thumb = makeThumb(leveled);
-    photo.stats = analyzeImage(leveled);
-    photo.healCanvas = null;
-    renderer.setSource(leveled);
-    queueDetection(photo);
-    scheduleRender();
+    const leveled = applyCropToCanvas(src, crop);
+    replacePhotoSource(photo, leveled);
     toast(`AI 눈 수평 자동 회전 적용 (${deg > 0 ? '+' : ''}${deg}°)`);
   });
   $('btnColorMatch')?.addEventListener('click', () => {
@@ -1339,7 +1509,7 @@ function bindEvents() {
       c.getContext('2d').drawImage(cnv, 0, 0, 96, 96);
       return c.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, 96, 96).data;
     };
-    const matched = matchColorLook(sample96(photo.sourceCanvas), sample96(refCanvas), 0.85);
+    const matched = matchColorLook(sample96(photo.sourceCanvas || photo.bitmap), sample96(refCanvas), 0.85);
     photo.params = normalizeParams({ ...photo.params, ...matched });
     commitDoc(photo);
     syncControls();
@@ -1407,6 +1577,19 @@ function boot() {
     return;
   }
 
+  renderer.onContextLost = () => {
+    toast('그래픽 메모리가 초기화되었습니다. 잠시 후 다시 그립니다.', 3000);
+  };
+  renderer.onContextRestored = () => {
+    const photo = activePhoto();
+    if (photo) {
+      uploadSource(photo);
+      uploadMask(photo);
+      invalidateWarp();
+    }
+    scheduleRender();
+  };
+
   const deskActions = {
     onSliderInput,
     onSliderCommit,
@@ -1429,15 +1612,7 @@ function boot() {
     onApply: (bakedCanvas, label) => {
       const photo = activePhoto();
       if (!photo || !bakedCanvas) return;
-      photo.sourceCanvas = bakedCanvas;
-      photo.width = bakedCanvas.width;
-      photo.height = bakedCanvas.height;
-      photo.thumb = makeThumb(bakedCanvas);
-      photo.stats = analyzeImage(bakedCanvas);
-      photo.healCanvas = null;
-      renderer.setSource(bakedCanvas);
-      queueDetection(photo);
-      scheduleRender();
+      replacePhotoSource(photo, bakedCanvas);
       toast(`AI Lab 배경 혼합 적용 완료 · ${label}`);
     },
   });

@@ -27,23 +27,40 @@ const MIME = {
   '.ico': 'image/x-icon',
   '.wasm': 'application/wasm',
   '.task': 'application/octet-stream',
+  '.tflite': 'application/octet-stream',
   '.map': 'application/json; charset=utf-8',
   '.txt': 'text/plain; charset=utf-8',
 };
 
-function resolveSafe(urlPath) {
-  const clean = decodeURIComponent(urlPath.split('?')[0].split('#')[0]);
+/**
+ * Map a request path to a file inside ROOT, or null when it is malformed
+ * (bad %-escape) or points outside ROOT (including sibling folders such as
+ * ../web-other, which a bare startsWith(ROOT) check would let through).
+ */
+export function resolveSafe(urlPath, root = ROOT) {
+  let clean;
+  try {
+    clean = decodeURIComponent(String(urlPath).split('?')[0].split('#')[0]);
+  } catch {
+    return null;
+  }
+  if (clean.includes('\0')) return null;
   const rel = clean === '/' ? '/index.html' : clean;
-  const full = path.normalize(path.join(ROOT, rel));
-  if (!full.startsWith(ROOT)) return null;
+  const full = path.normalize(path.join(root, rel));
+  if (full !== root && !full.startsWith(root + path.sep)) return null;
   return full;
 }
 
 export function createServer() {
   return http.createServer((req, res) => {
-    const full = resolveSafe(req.url || '/');
+    let full = null;
+    try {
+      full = resolveSafe(req.url || '/');
+    } catch {
+      full = null;
+    }
     if (!full) {
-      res.writeHead(403).end('Forbidden');
+      res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' }).end('Bad request');
       return;
     }
     fs.stat(full, (err, stat) => {

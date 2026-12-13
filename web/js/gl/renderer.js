@@ -69,10 +69,25 @@ function makeZeroTexture(gl) {
   return t;
 }
 
-function makeTarget(gl, w, h, filter = gl.LINEAR) {
+/**
+ * Render target. With half = true (needs EXT_color_buffer_float) the target is
+ * RGBA16F, so the intermediate passes keep more than 8 bits per channel and
+ * smooth gradients do not band; when the driver rejects it we fall back to RGBA8.
+ */
+function makeTarget(gl, w, h, filter = gl.LINEAR, half = false) {
+  if (half) {
+    const t = makeTargetFormat(gl, w, h, filter, gl.RGBA16F, gl.HALF_FLOAT);
+    if (t.ok) return t;
+    gl.deleteTexture(t.tex);
+    gl.deleteFramebuffer(t.fbo);
+  }
+  return makeTargetFormat(gl, w, h, filter, gl.RGBA8, gl.UNSIGNED_BYTE);
+}
+
+function makeTargetFormat(gl, w, h, filter, internalFormat, type) {
   const tex = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, tex);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.texImage2D(gl.TEXTURE_2D, 0, internalFormat, w, h, 0, gl.RGBA, type, null);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -227,7 +242,33 @@ export class XynxPixRenderer {
     });
     this.gl = gl;
     this.ok = !!gl;
+    this.lost = false;
+    this.onContextLost = null;
+    this.onContextRestored = null;
     if (!gl) return;
+    // The GPU can drop our context (driver reset, memory pressure, tab in the
+    // background on mobile). preventDefault() lets the browser restore it, and
+    // _init() then rebuilds every texture, buffer and program.
+    canvas.addEventListener('webglcontextlost', (e) => {
+      e.preventDefault();
+      this.lost = true;
+      this.ok = false;
+      this.hasSource = false;
+      this.onContextLost?.();
+    });
+    canvas.addEventListener('webglcontextrestored', () => {
+      this._init();
+      this.lost = false;
+      this.ok = true;
+      this.onContextRestored?.();
+    });
+    this._init();
+  }
+
+  _init() {
+    const gl = this.gl;
+    // RGBA16F render targets need this extension (widely available on desktop)
+    this.halfFloat = !!gl.getExtension('EXT_color_buffer_float');
     this.width = 0;
     this.height = 0;
     this.sourceTex = makeTexture(gl);
@@ -279,6 +320,7 @@ export class XynxPixRenderer {
     this._maskSize = 512;
     this._maskWarpDirty = true;
     this._hasStereoMask = false;
+    this._meshRef = null;
   }
 
   get ready() {
@@ -287,7 +329,7 @@ export class XynxPixRenderer {
 
   setSource(bitmap, origBitmap = null) {
     const gl = this.gl;
-    if (!gl || !bitmap) return;
+    if (!gl || !bitmap || this.lost) return;
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
     if (origBitmap && origBitmap !== bitmap) {
       gl.bindTexture(gl.TEXTURE_2D, this.sourceTex);
@@ -305,7 +347,7 @@ export class XynxPixRenderer {
 
   setMaskTexture(source, under, wrinkle, faceIdx, makeup, detail, scene, stereo) {
     const gl = this.gl;
-    if (!gl || !source) return;
+    if (!gl || !source || this.lost) return;
     const upload = (tex, canvas) => {
       if (!canvas) return;
       gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -334,9 +376,14 @@ export class XynxPixRenderer {
     if (faceUniforms) this.faceUniforms = faceUniforms;
   }
 
-  setWarpMesh({ positions, uvs, indices }) {
+  setWarpMesh(mesh) {
     const gl = this.gl;
-    if (!gl) return;
+    if (!gl || !mesh || this.lost) return;
+    // the app caches meshes per photo, so an unchanged mesh is the same object:
+    // skip the buffer upload and, more importantly, re-warping all 8 masks.
+    if (mesh === this._meshRef && this.meshIndexCount > 0) return;
+    this._meshRef = mesh;
+    const { positions, uvs, indices } = mesh;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.meshBuf);
     gl.bufferData(gl.ARRAY_BUFFER, positions, gl.DYNAMIC_DRAW);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.uvBuf);
@@ -386,7 +433,7 @@ export class XynxPixRenderer {
 
   _ensureSize(w, h) {
     const gl = this.gl;
-    if (this.width === w && this.height === h && this.warpTarget) return;
+    if (this.width === w && this.height === h && this.warpTarget) return this._targetsOk;
     this.width = w;
     this.height = h;
     this.canvas.width = w;
@@ -396,16 +443,31 @@ export class XynxPixRenderer {
       this.warpTarget, this.pingTarget, this.pongTarget,
       this.blurTarget, this.blurWideTarget, this.tmpTarget, this.wideTmpTarget, this.medianTarget,
     ]) drop(t);
+    // Half-float keeps gradients smooth between passes. Full-size targets use it
+    // only up to 16 MP (8 bytes per pixel adds up fast on a 24 MP export);
+    // quarter-size blur targets always do when the GPU allows it.
+    const halfFull = this.halfFloat && w * h <= 4096 * 4096;
+    const halfQuarter = this.halfFloat;
     this.warpTarget = makeTarget(gl, w, h);
-    this.pingTarget = makeTarget(gl, w, h);
-    this.pongTarget = makeTarget(gl, w, h);
+    this.pingTarget = makeTarget(gl, w, h, gl.LINEAR, halfFull);
+    this.pongTarget = makeTarget(gl, w, h, gl.LINEAR, halfFull);
     const bw = Math.max(2, Math.round(w / 4));
     const bh = Math.max(2, Math.round(h / 4));
-    this.tmpTarget = makeTarget(gl, bw, bh);
-    this.blurTarget = makeTarget(gl, bw, bh);
-    this.wideTmpTarget = makeTarget(gl, bw, bh);
-    this.blurWideTarget = makeTarget(gl, bw, bh);
-    this.medianTarget = makeTarget(gl, bw, bh);
+    this.tmpTarget = makeTarget(gl, bw, bh, gl.LINEAR, halfQuarter);
+    this.blurTarget = makeTarget(gl, bw, bh, gl.LINEAR, halfQuarter);
+    this.wideTmpTarget = makeTarget(gl, bw, bh, gl.LINEAR, halfQuarter);
+    this.blurWideTarget = makeTarget(gl, bw, bh, gl.LINEAR, halfQuarter);
+    this.medianTarget = makeTarget(gl, bw, bh, gl.LINEAR, halfQuarter);
+    this._targetsOk = [
+      this.warpTarget, this.pingTarget, this.pongTarget, this.tmpTarget,
+      this.blurTarget, this.wideTmpTarget, this.blurWideTarget, this.medianTarget,
+    ].every((t) => t && t.ok) && !gl.isContextLost();
+    if (!this._targetsOk) {
+      // leave width at 0 so the next call tries again (e.g. at a smaller size)
+      this.width = 0;
+      this.height = 0;
+    }
+    return this._targetsOk;
   }
 
   _drawQuad(prog) {
@@ -425,8 +487,8 @@ export class XynxPixRenderer {
 
   render({ width, height, uniforms, split = 0, showOriginal = false, seed = 0 }) {
     const gl = this.gl;
-    if (!gl || !this.hasSource) return false;
-    this._ensureSize(Math.max(2, Math.round(width)), Math.max(2, Math.round(height)));
+    if (!gl || !this.hasSource || this.lost) return false;
+    if (!this._ensureSize(Math.max(2, Math.round(width)), Math.max(2, Math.round(height)))) return false;
 
     gl.disable(gl.BLEND);
     gl.disable(gl.DEPTH_TEST);
@@ -444,7 +506,7 @@ export class XynxPixRenderer {
         this._hasStereoMask ? this.stereoTex : this.zeroTex,
       ];
       for (let i = 0; i < 8; i++) this._drawMeshInto(srcs[i], this.warpedMasks[i]);
-      this._maskWarpDirty = false;
+      this._maskWarpDirty = !this.warpedMasks.every((t) => t.ok);
     }
     const wm = this.warpedMasks && !this._maskWarpDirty ? this.warpedMasks : null;
     const tMask    = wm ? wm[0].tex : this.maskTex;
@@ -610,11 +672,18 @@ export class XynxPixRenderer {
 
   readPixels(width, height, opts) {
     const gl = this.gl;
-    if (!gl) return null;
-    this.render({ ...opts, width, height });
-    const buf = new Uint8Array(this.width * this.height * 4);
+    if (!gl || this.lost) return null;
+    // null when the GPU could not allocate targets this large or lost the context
+    if (!this.render({ ...opts, width, height })) return null;
+    let buf;
+    try {
+      buf = new Uint8Array(this.width * this.height * 4);
+    } catch {
+      return null;
+    }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.readPixels(0, 0, this.width, this.height, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+    if (gl.getError() === gl.OUT_OF_MEMORY || gl.isContextLost()) return null;
     const flipped = new Uint8ClampedArray(buf.length);
     const row = this.width * 4;
     for (let y = 0; y < this.height; y++) {
@@ -626,7 +695,7 @@ export class XynxPixRenderer {
 
   dispose() {
     const gl = this.gl;
-    if (!gl) return;
+    if (!gl || this.lost) return;
     for (const t of [
       this.warpTarget, this.pingTarget, this.pongTarget,
       this.blurTarget, this.blurWideTarget, this.tmpTarget, this.wideTmpTarget, this.medianTarget,
