@@ -38,9 +38,15 @@ const MIME = {
 function registerProtocol() {
   protocol.handle('xynxpix', async (request) => {
     const url = new URL(request.url);
-    const rel = decodeURIComponent(url.pathname).replace(/^\/+/, '') || 'index.html';
-    const filePath = path.join(WEB_ROOT, rel);
-    if (!filePath.startsWith(WEB_ROOT)) {
+    let rel;
+    try {
+      rel = decodeURIComponent(url.pathname).replace(/^\/+/, '') || 'index.html';
+    } catch {
+      return new Response('bad request', { status: 400 });
+    }
+    const filePath = path.normalize(path.join(WEB_ROOT, rel));
+    // a bare startsWith(WEB_ROOT) would also accept sibling folders like ../web-other
+    if (!filePath.startsWith(WEB_ROOT + path.sep)) {
       return new Response('forbidden', { status: 403 });
     }
     try {
