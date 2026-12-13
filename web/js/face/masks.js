@@ -9,7 +9,7 @@
  *   __makeup  R = lips, G = blush, B = eyelid shadow
  *   __detail  R = stray-hair ring, G = glasses lens, B = lash line
  *   __scene   R = person matte, G = hair, B = clothes (person segmentation)
- *   __index   R = per-person index code (0 = none, (i+1)/16), G/B = 0, A = 255
+ *   __index   R = per-person index code (0 = none, (i+1)*7 for person i, up to 32), G/B = 0, A = 255
  */
 import {
   buildMaskShapes, buildMaskShapesForFaces, expandPolygon,
@@ -18,6 +18,21 @@ import { skinScore, rgbToHsv } from '../core/retouch.js';
 
 export const MASK_SIZE = 512;
 export const FACE_INDEX_STEPS = 7;
+
+/**
+ * Write person i's exact index code wherever its coverage (alpha) is at least
+ * half. Pure, so the no-blending rule can be unit tested without a DOM.
+ * @param {Uint8Array} codes size*size index codes, updated in place
+ * @param {Uint8ClampedArray} coverageRGBA RGBA pixels of person i's shapes
+ */
+export function stampFaceIndex(codes, coverageRGBA, i) {
+  if (i < 0 || i >= 32) return codes;
+  const value = Math.min(255, (i + 1) * FACE_INDEX_STEPS);
+  for (let p = 0, q = 3; p < codes.length; p++, q += 4) {
+    if (coverageRGBA[q] >= 128) codes[p] = value;
+  }
+  return codes;
+}
 
 function canvas(size) {
   const c = document.createElement('canvas');
@@ -299,35 +314,48 @@ export function renderMaskCanvas(faces, size = MASK_SIZE, sourceCanvas = null, p
     applyFaceParsingRefinement(out, parsings, size);
   }
 
-  // per-person index (32 faces max, step=7: codes 7, 14, ..., 224; no antialias blur)
-  const indexCanvas = canvas(size);
-  const ictx = indexCanvas.getContext('2d', { willReadFrequently: true });
-  ictx.imageSmoothingEnabled = false;
-  ictx.fillStyle = '#000';
-  ictx.fillRect(0, 0, size, size);
-  const fillFaceValue = (i, draw) => {
-    if (i >= 32) return;
-    const value = Math.min(255, (i + 1) * FACE_INDEX_STEPS);
-    ictx.fillStyle = `rgb(${value},${value},${value})`;
-    draw();
-  };
-  perFace.forEach((s, i) => {
-    fillFaceValue(i, () => {
-      for (const poly of [...s.strayRing, ...s.hairSeam, ...s.glassesBridge]) {
-        if (tracePolygon(ictx, poly, size)) ictx.fill();
-      }
-      fillEllipses(ictx, s.glasses, size);
-    });
-  });
-  perFace.forEach((s, i) => {
-    fillFaceValue(i, () => {
-      for (const poly of [s.skinExpanded, ...s.neck]) {
-        if (tracePolygon(ictx, poly, size)) ictx.fill();
-      }
-    });
-  });
-  out.__index = packChannels(size, [indexCanvas]);
+  // per-person index (32 faces max, step=7: codes 7, 14, ..., 224).
+  // Canvas fill() always antialiases polygon edges, so drawing the codes
+  // directly would leave in-between grey values where two people touch, which
+  // the shader then decodes as a third person. Each person's shape is drawn on
+  // its own coverage canvas instead, thresholded at 50%, and the exact code is
+  // written into the pixel buffer. Later passes overwrite earlier ones, as before.
+  out.__index = buildFaceIndexCanvas(perFace, size);
 
+  return out;
+}
+
+function buildFaceIndexCanvas(perFace, size) {
+  const codes = new Uint8Array(size * size);
+  const cover = canvas(size);
+  const cctx = cover.getContext('2d', { willReadFrequently: true });
+  const stamp = (i, draw) => {
+    if (i >= 32) return;
+    cctx.clearRect(0, 0, size, size);
+    cctx.fillStyle = '#fff';
+    draw(cctx);
+    const data = cctx.getImageData(0, 0, size, size).data;
+    stampFaceIndex(codes, data, i);
+  };
+  perFace.forEach((s, i) => stamp(i, (ctx) => {
+    for (const poly of [...s.strayRing, ...s.hairSeam, ...s.glassesBridge]) {
+      if (tracePolygon(ctx, poly, size)) ctx.fill();
+    }
+    fillEllipses(ctx, s.glasses, size);
+  }));
+  perFace.forEach((s, i) => stamp(i, (ctx) => {
+    for (const poly of [s.skinExpanded, ...s.neck]) {
+      if (tracePolygon(ctx, poly, size)) ctx.fill();
+    }
+  }));
+  const out = canvas(size);
+  const octx = out.getContext('2d', { willReadFrequently: true });
+  const img = octx.createImageData(size, size);
+  for (let p = 0, q = 0; p < codes.length; p++, q += 4) {
+    img.data[q] = codes[p];
+    img.data[q + 3] = 255;
+  }
+  octx.putImageData(img, 0, 0);
   return out;
 }
 

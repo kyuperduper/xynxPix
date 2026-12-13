@@ -3,6 +3,11 @@
 XynxPix bundles the following third-party components locally so the app works
 offline without any CDN calls.
 
+The full text of the Apache License 2.0, which covers every MediaPipe component
+below, is included at `web/licenses/Apache-2.0.txt` (served with the app as
+`licenses/Apache-2.0.txt`). Apache-2.0 section 4(a) requires that copy to travel
+with any redistribution of these files.
+
 ## @mediapipe/tasks-vision 0.10.22-rc.20250304
 
 - Files: `web/vendor/mediapipe/vision_bundle.mjs`, `web/vendor/mediapipe/wasm/*`

@@ -615,8 +615,8 @@ def desktop_suite(browser, base, external_requests):
     }""")
     check("서비스워커 등록/활성", bool(sw and sw["active"]), str(sw))
     sw_text = page.evaluate("async () => (await fetch('./sw.js', {cache: 'no-store'})).text()")
-    check("sw.js 캐시 버전 xynxpix-v4", "xynxpix-v4" in sw_text,
-          "v4" if "xynxpix-v4" in sw_text else sw_text[:60])
+    check("sw.js 캐시 버전 xynxpix-v7", "xynxpix-v7" in sw_text,
+          "v7" if "xynxpix-v7" in sw_text else sw_text[:60])
 
     ctx.close()
     return console_errors, page_errors
@@ -1356,12 +1356,12 @@ def offline_suite(browser, base):
         }""")
         vendor_name = next((k for k in dict(keys) if k.startswith("xynxpix-v") and k.endswith("-vendor")), None)
         vendor = dict(keys).get(vendor_name, 0) if vendor_name else 0
-        if vendor >= 6:
+        if vendor >= 8:
             cached = True
             break
         page.wait_for_timeout(1500)
-    check("AI 런타임 오프라인 캐시 (wasm+3 models)", cached, f"vendor entries={vendor}")
-    check("오프라인 캐시가 최신 버전(xynxpix-v4)", vendor_name == "xynxpix-v4-vendor", str(vendor_name))
+    check("AI 런타임 오프라인 캐시 (wasm SIMD/non-SIMD + 3 models)", cached, f"vendor entries={vendor}")
+    check("오프라인 캐시가 최신 버전(xynxpix-v7)", vendor_name == "xynxpix-v7-vendor", str(vendor_name))
 
     ctx.set_offline(True)
     page.reload(wait_until="load")
