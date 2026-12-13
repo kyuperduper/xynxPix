@@ -9,6 +9,22 @@ import {
 
 const PRESET_STORE_KEY = 'xynxpix_ailab_presets_v1';
 
+/** Scene and preset names come from file names and localStorage: never trust them as HTML. */
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (ch) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  })[ch]);
+}
+
+/** The app stores the segmentation result as photo.seg (older code read photo.segmentation). */
+function segOf(photo) {
+  return photo?.seg || photo?.segmentation || null;
+}
+
+function sourceOf(photo) {
+  return photo?.sourceCanvas || photo?.bitmap || null;
+}
+
 export class AILabWorkspace {
   constructor({ onApply, onToast }) {
     this.onApply = onApply;
@@ -64,8 +80,12 @@ export class AILabWorkspace {
   }
 
   open(photo) {
-    if (!photo || !photo.sourceCanvas) {
+    if (!photo || !sourceOf(photo)) {
       this.onToast('먼저 사진을 열어 주세요.');
+      return;
+    }
+    if (photo.detecting) {
+      this.onToast('인물·배경 분석이 끝난 뒤에 다시 열어 주세요.');
       return;
     }
     this.photo = photo;
@@ -73,7 +93,7 @@ export class AILabWorkspace {
     this.cutoutMode = '피사체만';
     this.selectedSceneId = null;
     this.brushOn = false;
-    this.mask = new EditableCutoutMask(photo.segmentation || null, this.cutoutMode, 256);
+    this.mask = new EditableCutoutMask(segOf(photo), this.cutoutMode, 256);
     this._el.hidden = false;
     this._syncToolbar();
     this._renderRightPanel();
@@ -167,7 +187,7 @@ export class AILabWorkspace {
     });
     q('ailabCutoutMode').addEventListener('change', (e) => {
       this.cutoutMode = e.target.value;
-      this.mask = new EditableCutoutMask(this.photo?.segmentation || null, this.cutoutMode, 256);
+      this.mask = new EditableCutoutMask(segOf(this.photo), this.cutoutMode, 256);
       this._renderCanvas();
     });
     q('ailabFlipH').addEventListener('click', () => { this.transform.flipH = !this.transform.flipH; this._renderCanvas(); });
@@ -228,7 +248,7 @@ export class AILabWorkspace {
 
     q('ailabApply').addEventListener('click', () => {
       if (!this.photo || !this.mask) return;
-      const src = this.photo.sourceCanvas;
+      const src = sourceOf(this.photo);
       const baked = compositeAILab(src, this.mask, this.transform, this._selectedScene(), {
         harmonizeStrength: this.harmonize,
         edgeFeather: this.edgeFeather,
@@ -315,7 +335,7 @@ export class AILabWorkspace {
 
   _renderCanvas() {
     if (!this.photo || !this.mask) return;
-    const out = compositeAILab(this.photo.sourceCanvas, this.mask, this.transform, this._selectedScene(), {
+    const out = compositeAILab(sourceOf(this.photo), this.mask, this.transform, this._selectedScene(), {
       harmonizeStrength: this.harmonize,
       edgeFeather: this.edgeFeather,
       shadowStrength: this.shadow,
@@ -390,7 +410,7 @@ export class AILabWorkspace {
           const card = document.createElement('button');
           card.type = 'button';
           card.className = `ailab-scene-card${this.selectedSceneId === s.id ? ' active' : ''}`;
-          card.innerHTML = `<img src="${this._sceneThumbURL(s)}" alt="${s.name}" /><span>${s.name}</span>`;
+          card.innerHTML = `<img src="${this._sceneThumbURL(s)}" alt="${escapeHtml(s.name)}" /><span>${escapeHtml(s.name)}</span>`;
           card.addEventListener('click', () => {
             this.selectedSceneId = (this.selectedSceneId === s.id) ? null : s.id;
             this._renderRightPanel();
@@ -434,7 +454,7 @@ export class AILabWorkspace {
           const card = document.createElement('button');
           card.type = 'button';
           card.className = 'ailab-scene-card';
-          card.innerHTML = `${sc ? `<img src="${this._sceneThumbURL(sc)}" alt="${p.name}" />` : ''}<span>${p.name}</span>`;
+          card.innerHTML = `${sc ? `<img src="${this._sceneThumbURL(sc)}" alt="${escapeHtml(p.name)}" />` : ''}<span>${escapeHtml(p.name)}</span>`;
           card.addEventListener('click', () => {
             this.selectedSceneId = p.sceneId;
             this.cutoutMode = p.cutoutMode || '피사체만';
