@@ -45,9 +45,10 @@ export function resolveSafe(urlPath, root = ROOT) {
     return null;
   }
   if (clean.includes('\0')) return null;
+  const base = path.resolve(root);
   const rel = clean === '/' ? '/index.html' : clean;
-  const full = path.normalize(path.join(root, rel));
-  if (full !== root && !full.startsWith(root + path.sep)) return null;
+  const full = path.resolve(path.join(base, rel));
+  if (full !== base && !full.startsWith(base + path.sep)) return null;
   return full;
 }
 

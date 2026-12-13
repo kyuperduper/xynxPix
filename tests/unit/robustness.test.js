@@ -146,17 +146,22 @@ test('exif: missing or broken data is skipped safely', () => {
 });
 
 /* --------------------------------------------------------------- server */
+// an absolute root on every OS (C:\\srv\\web on Windows, /srv/web elsewhere)
+const SRV = path.resolve('/srv/web');
+
 test('server: malformed escapes are rejected instead of crashing', () => {
-  assert.equal(resolveSafe('/%E0%A4%A', '/srv/web'), null);
-  assert.equal(resolveSafe('/%', '/srv/web'), null);
+  assert.equal(resolveSafe('/%E0%A4%A', SRV), null);
+  assert.equal(resolveSafe('/%', SRV), null);
 });
 
 test('server: paths outside the root (including sibling folders) are rejected', () => {
-  assert.equal(resolveSafe('/../web-private/secret.txt', '/srv/web'), null);
-  assert.equal(resolveSafe('/%2e%2e/web-private/x', '/srv/web'), null);
-  assert.equal(resolveSafe('/../../etc/passwd', '/srv/web'), null);
-  assert.equal(resolveSafe('/', '/srv/web'), path.normalize('/srv/web/index.html'));
-  assert.equal(resolveSafe('/js/app.js?v=1', '/srv/web'), path.normalize('/srv/web/js/app.js'));
+  assert.equal(resolveSafe('/../web-private/secret.txt', SRV), null);
+  assert.equal(resolveSafe('/%2e%2e/web-private/x', SRV), null);
+  assert.equal(resolveSafe('/../../etc/passwd', SRV), null);
+  assert.equal(resolveSafe('/', SRV), path.join(SRV, 'index.html'));
+  assert.equal(resolveSafe('/js/app.js?v=1', SRV), path.join(SRV, 'js', 'app.js'));
+  // the root may be given unnormalized (e.g. forward slashes on Windows)
+  assert.equal(resolveSafe('/js/app.js', '/srv/web/'), path.join(SRV, 'js', 'app.js'));
 });
 
 /* ------------------------------------------------------- service worker */
