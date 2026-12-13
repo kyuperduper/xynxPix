@@ -1,5 +1,5 @@
 /* XynxPix service worker — offline app shell + locally bundled AI models */
-const VERSION = 'xynxpix-v6';
+const VERSION = 'xynxpix-v7';
 const SHELL_CACHE = `${VERSION}-shell`;
 const RUNTIME_CACHE = `${VERSION}-runtime`;
 const VENDOR_CACHE = `${VERSION}-vendor`;
@@ -19,6 +19,9 @@ const SHELL = [
   './js/core/face_state.js',
   './js/core/heal.js',
   './js/core/pyramid_inpaint.js',
+  './js/core/pyramid_async.js',
+  './js/core/pyramid_worker.js',
+  './js/core/exif.js',
   './js/core/crop_transform.js',
   './js/core/ailab_compositor.js',
   './js/core/history.js',
@@ -44,6 +47,8 @@ const VENDOR = [
   './vendor/mediapipe/vision_bundle.mjs',
   './vendor/mediapipe/wasm/vision_wasm_internal.js',
   './vendor/mediapipe/wasm/vision_wasm_internal.wasm',
+  './vendor/mediapipe/wasm/vision_wasm_nosimd_internal.js',
+  './vendor/mediapipe/wasm/vision_wasm_nosimd_internal.wasm',
   './vendor/models/face_landmarker.task',
   './vendor/models/pose_landmarker_lite.task',
   './vendor/models/selfie_multiclass_256x256.tflite',
@@ -52,8 +57,10 @@ const VENDOR = [
 self.addEventListener('install', (event) => {
   event.waitUntil((async () => {
     const cache = await caches.open(SHELL_CACHE);
-    await Promise.all(SHELL.map((url) => cache.add(url).catch(() => {})));
-    self.skipWaiting();
+    // all-or-nothing: a half-cached shell would break the first offline start.
+    // 'reload' bypasses the HTTP cache so a new version never caches old files.
+    await cache.addAll(SHELL.map((url) => new Request(url, { cache: 'reload' })));
+    await self.skipWaiting();
   })());
 });
 
@@ -62,35 +69,56 @@ self.addEventListener('activate', (event) => {
     const keys = await caches.keys();
     await Promise.all(keys.filter((k) => !k.startsWith(VERSION)).map((k) => caches.delete(k)));
     await self.clients.claim();
-    // warm the AI runtime in the background so the app also works offline
-    const cache = await caches.open(VENDOR_CACHE);
-    for (const url of VENDOR) {
-      try {
-        if (!(await cache.match(url))) await cache.add(url);
-      } catch (err) {
-        /* ignore — retried on next fetch */
-      }
-    }
   })());
+  // warm the AI runtime in the background so the app also works offline.
+  // Not awaited by activate: a slow model download must not hold up the page.
+  warmVendor();
 });
 
+async function warmVendor() {
+  const cache = await caches.open(VENDOR_CACHE);
+  for (const url of VENDOR) {
+    try {
+      if (!(await cache.match(url))) await cache.add(url);
+    } catch {
+      /* ignore — retried on next fetch */
+    }
+  }
+}
+
+/** Any cache of this version (shell, runtime or vendor). */
+async function fromCache(request) {
+  const keys = await caches.keys();
+  for (const key of keys) {
+    if (!key.startsWith(VERSION)) continue;
+    const cache = await caches.open(key);
+    const hit = await cache.match(request, { ignoreSearch: true });
+    if (hit) return hit;
+  }
+  return null;
+}
+
 async function cacheFirst(request, cacheName) {
-  const cache = await caches.open(cacheName);
-  const hit = await cache.match(request);
+  const hit = await fromCache(request);
   if (hit) return hit;
   const res = await fetch(request);
-  if (res && res.ok) cache.put(request, res.clone());
+  if (res && res.ok) (await caches.open(cacheName)).put(request, res.clone());
   return res;
 }
 
-async function staleWhileRevalidate(request, cacheName) {
-  const cache = await caches.open(cacheName);
-  const hit = await cache.match(request);
-  const network = fetch(request).then((res) => {
-    if (res && res.ok) cache.put(request, res.clone());
+/**
+ * App code: network first so every module comes from the same version, then the
+ * cached copy when offline. (Shell files live in the shell cache, so the lookup
+ * has to cover every cache, not only the runtime one.)
+ */
+async function networkFirst(request, cacheName) {
+  try {
+    const res = await fetch(request);
+    if (res && res.ok) (await caches.open(cacheName)).put(request, res.clone());
     return res;
-  }).catch(() => null);
-  return hit || (await network) || Response.error();
+  } catch {
+    return (await fromCache(request)) || Response.error();
+  }
 }
 
 self.addEventListener('fetch', (event) => {
@@ -116,5 +144,5 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  event.respondWith(staleWhileRevalidate(req, RUNTIME_CACHE));
+  event.respondWith(networkFirst(req, RUNTIME_CACHE));
 });
