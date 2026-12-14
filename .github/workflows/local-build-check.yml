@@ -4,7 +4,11 @@ on:
     branches: [claude/local-build-check]
 jobs:
   build:
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel, macos-15]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - run: swift --version
@@ -14,7 +18,8 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          swift build 2>&1 | grep -E "error|warning: .*(ColorManagement|Pipeline|MetalRenderer|GUIApp|SelfTest|AILab|Crop|Presets)|Compiling|Build complete|Linking" | head -200
+          swift build --arch arm64 2>&1 | grep -E "error|warning: .*(ColorManagement|Pipeline|MetalRenderer|GUIApp|SelfTest|AILab|Crop|Presets)|Compiling|Build complete|Linking" | head -200
       - name: Selftest
         continue-on-error: true
-        run: .build/debug/XynxPixPro selftest
+        if: runner.arch == 'ARM64'
+        run: .build/arm64-apple-macosx/debug/XynxPixPro selftest
