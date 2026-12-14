@@ -101,6 +101,58 @@ final class Pipeline {
                             maskBitmaps: bmp, detectorName: detectorName)
     }
 
+    /// Mask side used for a full-size export: the preview's 512px masks are
+    /// stretched over the whole photo, so lips, eyes and hairline edges go soft on
+    /// large exports. Scale with the image, capped to keep CPU time reasonable.
+    static func exportMaskSize(forImageMaxDim maxDim: Int) -> Int {
+        let base = MaskRasterizer.maskSize
+        guard maxDim > 1600 else { return base }
+        let scaled = Int((Double(base) * Double(maxDim) / 1600.0).rounded())
+        return min(2048, max(base, (scaled / 64) * 64))
+    }
+
+    /// Reuse a preview cache's detections (normalised landmarks, segmentation,
+    /// face parsing) and re-rasterise its masks at a resolution that suits
+    /// `image`. Detection is not run again, so the export matches the preview.
+    func exportCache(from base: FaceROICache, for image: CGImage) -> FaceROICache {
+        let size = Pipeline.exportMaskSize(forImageMaxDim: max(image.width, image.height))
+        guard buildMasks, size > MaskRasterizer.maskSize, base.maskBitmaps != nil else { return base }
+        let segData = base.segmentation.map {
+            SegData(width: $0.width, height: $0.height, person: $0.person,
+                    hair: $0.hair.isEmpty ? nil : $0.hair,
+                    clothes: $0.clothes.isEmpty ? nil : $0.clothes,
+                    bodySkin: $0.bodySkin.isEmpty ? nil : $0.bodySkin,
+                    faceSkin: $0.faceSkin.isEmpty ? nil : $0.faceSkin)
+        }
+        // The skin refine samples colour from the source; a mask-sized decode is enough.
+        let sample = Pipeline.scaled(image, maxDim: size)
+        guard let rgba = try? Pipeline.cgToRGBA(sample) else { return base }
+        var cache = base
+        cache.id = UUID()   // never share the preview's GPU session
+        cache.maskBitmaps = MaskRasterizer.build(
+            faces: Detection.facesForWarp(base.faces), size: size,
+            source: (rgba, sample.width, sample.height),
+            seg: segData, parsings: base.parsings)
+        return cache
+    }
+
+    /// Aspect-preserving downscale that keeps the image's working colour space.
+    static func scaled(_ img: CGImage, maxDim: Int) -> CGImage {
+        let w = img.width, h = img.height
+        let scale = min(1.0, Double(maxDim) / Double(max(w, h)))
+        if scale >= 1 { return img }
+        let nw = max(1, Int((Double(w) * scale).rounded()))
+        let nh = max(1, Int((Double(h) * scale).rounded()))
+        guard let ctx = CGContext(
+            data: nil, width: nw, height: nh, bitsPerComponent: 8, bytesPerRow: 0,
+            space: ColorManagement.workingSpace(for: img),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return img }
+        ctx.interpolationQuality = .high
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: nw, height: nh))
+        return ctx.makeImage() ?? img
+    }
+
     /// Run the full pipeline using a prebuilt FaceROICache (fast path for GUI & export).
     /// Preview-size frames reuse GPU source/mask/inpaint textures cached per `cache.id`
     /// so interactive slider drags hit GPU directly with zero CPU re-decode or re-upload.
@@ -109,6 +161,10 @@ final class Pipeline {
                  params: PipelineParams = PipelineParams(),
                  faceEnabled: Bool = true) throws -> CGImage {
         let w = image.width, h = image.height
+        guard max(w, h) <= MetalRenderer.maxTextureDimension else {
+            throw MetalRendererError.pipeline("image \(w)×\(h) exceeds the GPU texture limit")
+        }
+        let space = ColorManagement.workingSpace(for: image)
         let activeFaces = faceEnabled ? cache.faces : []
         let activeLM = Detection.facesForWarp(activeFaces)
 
@@ -131,7 +187,7 @@ final class Pipeline {
             origRGBA = s.origRGBA
             sourceTex = s.sourceTex
         } else {
-            origRGBA = try Pipeline.cgToRGBA(image)
+            origRGBA = try Pipeline.cgToRGBA(image, in: space)
             sourceTex = try renderer.makeImageTexture(rgba: origRGBA, width: w, height: h)
             if isPreviewSized {
                 let fresh = GPUSession(width: w, height: h, origRGBA: origRGBA, sourceTex: sourceTex)
@@ -233,7 +289,7 @@ final class Pipeline {
             if let s = session, s.bgImageRef == ref, let cachedBg = s.bgTex {
                 bgTex = cachedBg
             } else {
-                let bgRGBA = try Pipeline.cgToRGBA(bgImg)
+                let bgRGBA = try Pipeline.cgToRGBA(bgImg, in: space)
                 let uploaded = try renderer.makeImageTexture(rgba: bgRGBA, width: bgImg.width, height: bgImg.height)
                 session?.bgImageRef = ref
                 session?.bgTex = uploaded
@@ -241,12 +297,12 @@ final class Pipeline {
             }
         }
 
-        let out = try renderer.render(
+        let outRGBA = try renderer.renderRGBA(
             source: sourceTex, workSource: workTex, bgTexture: bgTex,
             mesh: mesh, isIdentityWarp: isIdentityWarp,
             masks: maskTex, globals: globals, faces: faceU, pal: pal, hsl: hsl,
             split: params.split, showOriginal: params.showOriginal, seed: params.seed)
-        let cg = try Pipeline.rgbaToCG(renderer.readRGBA(out), width: w, height: h)
+        let cg = try Pipeline.rgbaToCG(outRGBA, width: w, height: h, colorSpace: space)
         return params.crop.isIdentity ? cg : CropTransform.apply(cg, transform: params.crop)
     }
 
@@ -258,7 +314,8 @@ final class Pipeline {
         if let masks {
             // Explicit pre-supplied MaskTextures bypass cache rasterization
             let w = image.width, h = image.height
-            let rgba = try Pipeline.cgToRGBA(image)
+            let space = ColorManagement.workingSpace(for: image)
+            let rgba = try Pipeline.cgToRGBA(image, in: space)
             let source = try renderer.makeImageTexture(rgba: rgba, width: w, height: h)
             let faces = Detection.facesForWarp(try detector.detectFaces(image))
             let splats = Warp.buildWarpSplats(faces, params: .perFace(params.facesWarp))
@@ -266,11 +323,11 @@ final class Pipeline {
             let faceU = MetalUniforms.buildFaceUniforms(params.facesRetouch)
             let globals = MetalUniforms.buildGlobals(params.globals)
             let pal = Palette.metalPalette()
-            let out = try renderer.render(
+            let outRGBA = try renderer.renderRGBA(
                 source: source, mesh: mesh, masks: masks, globals: globals,
                 faces: faceU, pal: pal, split: params.split,
                 showOriginal: params.showOriginal, seed: params.seed)
-            return try Pipeline.rgbaToCG(renderer.readRGBA(out), width: w, height: h)
+            return try Pipeline.rgbaToCG(outRGBA, width: w, height: h, colorSpace: space)
         }
         let cache = try prepareCache(image, detector: detector)
         return try process(image, cache: cache, params: params, faceEnabled: true)
@@ -278,9 +335,11 @@ final class Pipeline {
 
     // MARK: - CGImage <-> RGBA8 (top-left origin, premultiplied last)
 
-    static func cgToRGBA(_ image: CGImage) throws -> [UInt8] {
+    /// Decode into 8-bit RGBA in `space` (default: the image's own working space,
+    /// Display P3 for wide-gamut sources, sRGB otherwise).
+    static func cgToRGBA(_ image: CGImage, in space: CGColorSpace? = nil) throws -> [UInt8] {
         let w = image.width, h = image.height
-        let cs = CGColorSpaceCreateDeviceRGB()
+        let cs = space ?? ColorManagement.workingSpace(for: image)
         guard let ctx = CGContext(
             data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
             space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
@@ -291,8 +350,10 @@ final class Pipeline {
         return Array(UnsafeBufferPointer(start: p, count: w * h * 4))
     }
 
-    static func rgbaToCG(_ rgba: [UInt8], width: Int, height: Int) throws -> CGImage {
-        let cs = CGColorSpaceCreateDeviceRGB()
+    /// Wrap 8-bit RGBA as a CGImage tagged with `colorSpace`.
+    static func rgbaToCG(_ rgba: [UInt8], width: Int, height: Int,
+                         colorSpace: CGColorSpace = ColorManagement.sRGB) throws -> CGImage {
+        let cs = colorSpace
         let data = Data(rgba)
         guard let provider = CGDataProvider(data: data as CFData) else {
             throw MetalRendererError.noDevice

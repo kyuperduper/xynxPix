@@ -4,6 +4,7 @@
 
 import Foundation
 import CoreGraphics
+import ImageIO
 
 enum SelfTest {
     private static var passed = 0
@@ -38,6 +39,7 @@ enum SelfTest {
         step("Presets + HeadSize Warp") { testPresetsAndHeadSize() }
         step("EXIF + Histogram + Profiles") { testExifHistogramProfiles() }
         step("Crop + Rotate + AutoLevel") { testCropTransform() }
+        step("Color space + Metadata") { testColorAndMetadata() }
         #if canImport(Metal)
         step("Metal 6-pass GPU + Cache") { testMetalMultiPass() }
         #endif
@@ -311,6 +313,76 @@ enum SelfTest {
             }
         }
         return try! Pipeline.rgbaToCG(rgba, width: w, height: h)
+    }
+
+    private static func testColorAndMetadata() {
+        // Working space follows the source: P3 stays P3, everything else is sRGB.
+        func solid(_ space: CGColorSpace) -> CGImage? {
+            guard let ctx = CGContext(data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            else { return nil }
+            ctx.setFillColor(CGColor(colorSpace: space, components: [0.9, 0.2, 0.1, 1])!)
+            ctx.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+            return ctx.makeImage()
+        }
+        if let p3 = solid(ColorManagement.displayP3), let srgb = solid(ColorManagement.sRGB) {
+            check(ColorManagement.label(for: ColorManagement.workingSpace(for: p3)) == "Display P3",
+                  "Display P3 source keeps a P3 working space")
+            check(ColorManagement.label(for: ColorManagement.workingSpace(for: srgb)) == "sRGB",
+                  "sRGB source keeps an sRGB working space")
+            #if canImport(Metal)
+            if let rgba = try? Pipeline.cgToRGBA(p3),
+               let back = try? Pipeline.rgbaToCG(rgba, width: 8, height: 8,
+                                                 colorSpace: ColorManagement.workingSpace(for: p3)) {
+                check(back.colorSpace.map { ColorManagement.label(for: $0) } == "Display P3",
+                      "RGBA round trip keeps the P3 tag")
+                let again = (try? Pipeline.cgToRGBA(back)) ?? []
+                check(again.count == rgba.count && zip(again, rgba).allSatisfy { abs(Int($0) - Int($1)) <= 1 },
+                      "RGBA round trip in P3 doesn't shift values")
+            } else {
+                check(false, "P3 RGBA round trip")
+            }
+            check(ColorManagement.label(for: ColorManagement.workingSpace(for: Pipeline.scaled(p3, maxDim: 4))) == "Display P3",
+                  "Downscale keeps the P3 working space")
+            #endif
+        } else {
+            check(false, "colour space test images")
+        }
+
+        // Metadata: orientation reset to 1, camera fields kept, pixel size updated.
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xynxpix-selftest-\(UUID().uuidString).jpg")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        if let img = solid(ColorManagement.sRGB),
+           let dest = CGImageDestinationCreateWithURL(tmp as CFURL, "public.jpeg" as CFString, 1, nil) {
+            let props: [CFString: Any] = [
+                kCGImagePropertyOrientation: 6,
+                kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFMake: "SelfTestCam",
+                                                 kCGImagePropertyTIFFOrientation: 6] as [CFString: Any],
+                kCGImagePropertyExifDictionary: [kCGImagePropertyExifLensModel: "SelfTestLens"] as [CFString: Any],
+            ]
+            CGImageDestinationAddImage(dest, img, props as CFDictionary)
+            _ = CGImageDestinationFinalize(dest)
+            let out = ImageMetadata.exportProperties(from: tmp, width: 120, height: 80)
+            check((out[kCGImagePropertyOrientation] as? Int) == 1, "export metadata orientation reset to 1")
+            let tiff = out[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+            check((tiff?[kCGImagePropertyTIFFMake] as? String) == "SelfTestCam", "export metadata keeps camera make")
+            check((tiff?[kCGImagePropertyTIFFOrientation] as? Int) == 1, "export metadata TIFF orientation reset")
+            let exif = out[kCGImagePropertyExifDictionary] as? [CFString: Any]
+            check((exif?[kCGImagePropertyExifLensModel] as? String) == "SelfTestLens", "export metadata keeps lens")
+            check((exif?[kCGImagePropertyExifPixelXDimension] as? Int) == 120, "export metadata pixel width updated")
+        } else {
+            check(false, "metadata test file")
+        }
+        check(ImageMetadata.exportProperties(from: nil, width: 1, height: 1).isEmpty,
+              "no source file means no copied metadata")
+
+        #if canImport(Metal)
+        // Export masks scale with the photo but never below the preview size.
+        check(Pipeline.exportMaskSize(forImageMaxDim: 1200) == MaskRasterizer.maskSize, "small export keeps 512 masks")
+        check(Pipeline.exportMaskSize(forImageMaxDim: 6000) == 1920, "6000px export uses 1920 masks")
+        check(Pipeline.exportMaskSize(forImageMaxDim: 20000) == 2048, "export masks capped at 2048")
+        #endif
     }
 
     private static func testMetalMultiPass() {

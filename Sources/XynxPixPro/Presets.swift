@@ -727,7 +727,7 @@ enum Presets {
         let swapAxes = (orientation >= 5 && orientation <= 8)
         let outW = swapAxes ? h : w
         let outH = swapAxes ? w : h
-        let cs = CGColorSpaceCreateDeviceRGB()
+        let cs = ColorManagement.workingSpace(for: img)
         guard let ctx = CGContext(
             data: nil, width: outW, height: outH, bitsPerComponent: 8, bytesPerRow: 0,
             space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue

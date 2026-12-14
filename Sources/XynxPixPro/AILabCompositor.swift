@@ -336,7 +336,7 @@ enum AILabCompositor {
             }
         }
         let w = max(8, width), h = max(8, height)
-        let cs = CGColorSpaceCreateDeviceRGB()
+        let cs = ColorManagement.sRGB
         guard let ctx = CGContext(
             data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
             space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
@@ -546,12 +546,13 @@ enum AILabCompositor {
         let outH = max(16, Int((Double(srcH) * scaleDown).rounded()))
 
         // Decode source at output dimensions for fast per-pixel compositing
-        guard let srcRGBA = decodeScaledRGBA(source, width: outW, height: outH) else { return nil }
+        let space = ColorManagement.workingSpace(for: source)
+        guard let srcRGBA = decodeScaledRGBA(source, width: outW, height: outH, space: space) else { return nil }
 
         // Background pixels: either scene backdrop or neutral transparency checkerboard
         let bgRGBA: [UInt8]
         if let scene, let bgImg = renderBackdrop(scene: scene, width: outW, height: outH, customDir: customDir),
-           let decoded = decodeScaledRGBA(bgImg, width: outW, height: outH) {
+           let decoded = decodeScaledRGBA(bgImg, width: outW, height: outH, space: space) {
             bgRGBA = decoded
         } else {
             bgRGBA = makeCheckerboardRGBA(width: outW, height: outH, cell: max(8, outW / 44))
@@ -681,7 +682,7 @@ enum AILabCompositor {
                 out[idx + 3] = 255
             }
         }
-        return try? Pipeline.rgbaToCG(out, width: outW, height: outH)
+        return try? Pipeline.rgbaToCG(out, width: outW, height: outH, colorSpace: space)
     }
 
     // MARK: - Persistence (Custom Backgrounds & AI Lab Scene Presets)
@@ -761,9 +762,10 @@ enum AILabCompositor {
 
     // MARK: - Helpers
 
-    private static func decodeScaledRGBA(_ img: CGImage, width: Int, height: Int) -> [UInt8]? {
+    private static func decodeScaledRGBA(_ img: CGImage, width: Int, height: Int,
+                                         space: CGColorSpace = ColorManagement.sRGB) -> [UInt8]? {
         var rgba = [UInt8](repeating: 0, count: width * height * 4)
-        let cs = CGColorSpaceCreateDeviceRGB()
+        let cs = space
         guard let ctx = CGContext(
             data: &rgba, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
             space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
@@ -774,7 +776,7 @@ enum AILabCompositor {
     }
 
     private static func coverCrop(_ img: CGImage, width: Int, height: Int) -> CGImage? {
-        let cs = CGColorSpaceCreateDeviceRGB()
+        let cs = ColorManagement.workingSpace(for: img)
         guard let ctx = CGContext(
             data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
             space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue

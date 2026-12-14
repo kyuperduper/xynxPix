@@ -217,8 +217,13 @@ struct EditSnapshot: Identifiable, Equatable {
     var masterStrength: Double
     var disabledSections: Set<String>
     var crop: CropTransform = CropTransform()
+    /// Working image at this point. AI Lab bakes replace the photo's pixels, so
+    /// undo has to bring the earlier image back, not only the slider values.
+    /// Only a reference: identical images share memory across snapshots.
+    var source: CGImage? = nil
 
     static func == (lhs: EditSnapshot, rhs: EditSnapshot) -> Bool {
+        lhs.source === rhs.source &&
         lhs.globals == rhs.globals &&
         lhs.facesRetouch == rhs.facesRetouch &&
         lhs.facesWarp == rhs.facesWarp &&
@@ -373,6 +378,8 @@ final class AppModel: ObservableObject {
     #endif
     private let queue = DispatchQueue(label: "pro.xynxpix.render", qos: .userInitiated)
     private let thumbQueue = DispatchQueue(label: "pro.xynxpix.presetthumbs", qos: .utility)
+    /// Exports run here so the preview keeps rendering during a long batch.
+    private let exportQueue = DispatchQueue(label: "pro.xynxpix.export", qos: .userInitiated)
     private var generation = 0
     private var presetThumbGen = 0
     private var aiLabGen = 0
@@ -510,7 +517,7 @@ final class AppModel: ObservableObject {
             facesWarp: p.facesWarp, healSpots: p.healSpots,
             pyramidBlemish: p.pyramidBlemish, removeMoles: p.removeMoles,
             masterStrength: p.masterStrength, disabledSections: p.disabledSections,
-            crop: p.crop)
+            crop: p.crop, source: p.sourceImage)
     }
 
     func pushHistory(_ label: String = "조정") {
@@ -539,6 +546,9 @@ final class AppModel: ObservableObject {
     }
 
     private func applySnapshot(_ s: EditSnapshot, at idx: Int) {
+        if let src = s.source, src !== photos[idx].sourceImage {
+            replaceWorkingImage(src, at: idx)
+        }
         photos[idx].globals = s.globals
         photos[idx].facesRetouch = s.facesRetouch.isEmpty ? [["skinTexture": 55]] : s.facesRetouch
         photos[idx].facesWarp = s.facesWarp.isEmpty ? [[:]] : s.facesWarp
@@ -550,6 +560,18 @@ final class AppModel: ObservableObject {
         photos[idx].crop = s.crop
         photos[idx].selectedFaceIndex = min(photos[idx].selectedFaceIndex, max(0, photos[idx].facesRetouch.count - 1))
         scheduleRender()
+    }
+
+    /// Swap the photo's working pixels (AI Lab bake, undo/redo across a bake,
+    /// reset) and rebuild everything derived from them.
+    private func replaceWorkingImage(_ img: CGImage, at idx: Int) {
+        pipeline?.evictCache(photos[idx].roiCache.id)
+        photos[idx].sourceImage = img
+        photos[idx].previewSource = Self.downscale(img, maxDim: 1600)
+        photos[idx].thumbnail = Self.downscale(img, maxDim: 160)
+        photos[idx].stats = Presets.analyzeStats(photos[idx].thumbnail)
+        photos[idx].renderedPreview = nil
+        analyzePhoto(id: photos[idx].id)
     }
 
     func undo() {
@@ -1420,17 +1442,15 @@ final class AppModel: ObservableObject {
                     self.status = "AI Lab 합성에 실패했습니다"
                     return
                 }
-                self.pipeline?.evictCache(self.photos[curIdx].roiCache.id)
-                self.photos[curIdx].sourceImage = baked
-                self.photos[curIdx].previewSource = Self.downscale(baked, maxDim: 1600)
-                self.photos[curIdx].thumbnail = Self.downscale(baked, maxDim: 160)
-                self.photos[curIdx].stats = Presets.analyzeStats(self.photos[curIdx].thumbnail)
-                self.photos[curIdx].renderedPreview = nil
+                if self.photos[curIdx].history.isEmpty {
+                    self.photos[curIdx].history = [self.makeSnapshot(for: self.photos[curIdx], label: "원본")]
+                    self.photos[curIdx].historyIndex = 0
+                }
                 self.photos[curIdx].globals["bgReplaceMode"] = 0
+                self.replaceWorkingImage(baked, at: curIdx)
                 self.aiLabModeOpen = false
                 self.pushHistory("AI Lab: \(sceneTitle)")
-                self.status = "AI Lab 배경 혼합 적용 완료 · \(sceneTitle)"
-                self.analyzePhoto(id: targetID)
+                self.status = "AI Lab 배경 혼합 적용 완료 · \(sceneTitle) · ⌘Z로 되돌릴 수 있어요"
             }
         }
     }
@@ -1638,13 +1658,7 @@ final class AppModel: ObservableObject {
         guard let idx = activeIndex else { return }
         // If AI Lab replaced the working image, restore original untouched image cleanly
         if photos[idx].sourceImage !== photos[idx].originalSourceImage {
-            let orig = photos[idx].originalSourceImage
-            photos[idx].sourceImage = orig
-            photos[idx].previewSource = Self.downscale(orig, maxDim: 1600)
-            photos[idx].thumbnail = Self.downscale(orig, maxDim: 160)
-            photos[idx].stats = Presets.analyzeStats(photos[idx].thumbnail)
-            pipeline?.evictCache(photos[idx].roiCache.id)
-            analyzePhoto(id: photos[idx].id)
+            replaceWorkingImage(photos[idx].originalSourceImage, at: idx)
         }
         let count = max(1, photos[idx].faceCount)
         photos[idx].globals.removeAll()
@@ -1794,17 +1808,21 @@ final class AppModel: ObservableObject {
         let cache = photo.roiCache
         let faceOn = faceRetouchOn
         let full = photo.sourceImage
+        let sourceURL = photo.url
         status = "원본 해상도 내보내는 중…"
-        queue.async {
-            guard var out = try? pipeline.process(full, cache: cache, params: params, faceEnabled: faceOn) else {
-                DispatchQueue.main.async { self.status = "내보내기 렌더 실패" }
+        exportQueue.async {
+            guard let rendered = Self.renderForExport(
+                pipeline: pipeline, source: full, cache: cache, params: params, faceEnabled: faceOn) else {
+                DispatchQueue.main.async { self.status = "내보내기 렌더 실패 · 메모리가 부족해요" }
                 return
             }
+            var out = rendered.image
             if resizeDim > 0 { out = Self.downscale(out, maxDim: resizeDim) }
-            let ok = Self.write(out, to: url, type: fmt.uti, quality: quality)
-            DispatchQueue.main.async {
-                self.status = ok ? "내보내기 완료 · \(url.lastPathComponent)" : "저장 실패"
-            }
+            let ok = Self.write(out, to: url, type: fmt.uti, quality: quality, metadataFrom: sourceURL)
+            var msg = "내보내기 완료 · \(url.lastPathComponent) · \(ColorManagement.label(for: out.colorSpace ?? ColorManagement.sRGB))"
+            if let dim = rendered.reducedTo { msg += " · 메모리가 부족해 긴 변 \(dim)px로 저장" }
+            let finalMsg = ok ? msg : "저장 실패"
+            DispatchQueue.main.async { self.status = finalMsg }
         }
     }
 
@@ -1825,6 +1843,7 @@ final class AppModel: ObservableObject {
         let jobs = targets.map { photo in
             (
                 fileName: photo.fileName,
+                url: photo.url,
                 image: photo.sourceImage,
                 cache: photo.roiCache,
                 params: buildPipelineParams(for: photo, exportMode: true)
@@ -1832,23 +1851,31 @@ final class AppModel: ObservableObject {
         }
         let faceOn = faceRetouchOn
         status = "\(jobs.count)장 일괄 내보내는 중…"
-        queue.async {
+        exportQueue.async {
             var saved = 0
+            var reduced = 0
             for (i, job) in jobs.enumerated() {
-                if var out = try? pipeline.process(job.image, cache: job.cache, params: job.params, faceEnabled: faceOn) {
+                if let rendered = Self.renderForExport(
+                    pipeline: pipeline, source: job.image, cache: job.cache,
+                    params: job.params, faceEnabled: faceOn) {
+                    var out = rendered.image
                     if resizeDim > 0 { out = Self.downscale(out, maxDim: resizeDim) }
                     let base = (job.fileName as NSString).deletingPathExtension
                     let dst = dirURL.appendingPathComponent("\(base)\(suffix).\(fmt.ext)")
-                    if Self.write(out, to: dst, type: fmt.uti, quality: quality) { saved += 1 }
+                    if Self.write(out, to: dst, type: fmt.uti, quality: quality, metadataFrom: job.url) {
+                        saved += 1
+                        if rendered.reducedTo != nil { reduced += 1 }
+                    }
                 }
                 let done = i + 1
                 DispatchQueue.main.async {
                     self.status = "일괄 내보내기 \(done)/\(jobs.count)…"
                 }
             }
-            DispatchQueue.main.async {
-                self.status = "일괄 내보내기 완료 · \(saved)/\(jobs.count)장 저장됨 (\(fmt.rawValue))"
-            }
+            var msg = "일괄 내보내기 완료 · \(saved)/\(jobs.count)장 저장됨 (\(fmt.rawValue))"
+            if reduced > 0 { msg += " · \(reduced)장은 메모리가 부족해 줄여서 저장" }
+            let finalMsg = msg
+            DispatchQueue.main.async { self.status = finalMsg }
         }
     }
 
@@ -1949,7 +1976,7 @@ final class AppModel: ObservableObject {
         let scale = min(1.0, Double(maxDim) / Double(max(w, h)))
         if scale >= 1 { return img }
         let nw = max(1, Int(Double(w) * scale)), nh = max(1, Int(Double(h) * scale))
-        let cs = CGColorSpaceCreateDeviceRGB()
+        let cs = ColorManagement.workingSpace(for: img)
         guard let ctx = CGContext(
             data: nil, width: nw, height: nh, bitsPerComponent: 8, bytesPerRow: 0,
             space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
@@ -1959,14 +1986,44 @@ final class AppModel: ObservableObject {
         return ctx.makeImage() ?? img
     }
 
-    nonisolated static func write(_ img: CGImage, to url: URL, type: String, quality: Double = 0.94) -> Bool {
+    /// Encode `img` to `url`. The colour profile comes from the image's own tag
+    /// (sRGB or Display P3); EXIF/TIFF/GPS/IPTC are copied from `metadataFrom`
+    /// with orientation reset to 1, because the pixels are already upright.
+    nonisolated static func write(_ img: CGImage, to url: URL, type: String, quality: Double = 0.94,
+                                  metadataFrom sourceURL: URL? = nil) -> Bool {
         guard let dest = CGImageDestinationCreateWithURL(
             url as CFURL, type as CFString, 1, nil) else { return false }
-        let opts: CFDictionary? = (type == "public.png")
-            ? nil
-            : ([kCGImageDestinationLossyCompressionQuality: max(0.5, min(1.0, quality))] as CFDictionary)
-        CGImageDestinationAddImage(dest, img, opts)
+        var props = ImageMetadata.exportProperties(from: sourceURL, width: img.width, height: img.height)
+        if type != "public.png" {
+            props[kCGImageDestinationLossyCompressionQuality] = max(0.5, min(1.0, quality))
+        }
+        CGImageDestinationAddImage(dest, img, props.isEmpty ? nil : (props as CFDictionary))
         return CGImageDestinationFinalize(dest)
+    }
+
+    /// Render one photo at full size for export. When the GPU can't hold it
+    /// (over the texture limit, or out of memory) the input is stepped down and
+    /// tried again; `reducedTo` is the long side used in that case.
+    nonisolated static func renderForExport(pipeline: Pipeline, source: CGImage, cache: FaceROICache,
+                                            params: PipelineParams,
+                                            faceEnabled: Bool) -> (image: CGImage, reducedTo: Int?)? {
+        let fullMax = max(source.width, source.height)
+        let first = min(fullMax, MetalRenderer.maxTextureDimension)
+        var sizes = [first]
+        for step in [8192, 6000, 4096, 2048] where step < first { sizes.append(step) }
+        defer { pipeline.renderer.releaseTargets(largerThan: 2200) }
+        for dim in sizes {
+            let input = dim < fullMax ? Pipeline.scaled(source, maxDim: dim) : source
+            var exportCache = pipeline.exportCache(from: cache, for: input)
+            // Own GPU session: the preview may be rendering the same photo on the
+            // render queue right now.
+            if exportCache.id == cache.id { exportCache.id = UUID() }
+            let out = try? pipeline.process(input, cache: exportCache, params: params, faceEnabled: faceEnabled)
+            pipeline.evictCache(exportCache.id)
+            if let out { return (out, dim < fullMax ? dim : nil) }
+            pipeline.renderer.releaseTargets(largerThan: 2200)
+        }
+        return nil
     }
 }
 

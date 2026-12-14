@@ -69,6 +69,8 @@ final class MetalRenderer {
     private let pixelFormat: MTLPixelFormat = .rgba8Unorm
     private let medianInterval: Float
     private let renderLock = NSLock()
+    /// Largest texture side every macOS 14 GPU supports (Apple family / Mac2).
+    static let maxTextureDimension = 16384
 
     /// Reusable GPU render targets & buffers pooled per (width, height) so live
     /// slider drags incur zero MTLTexture / MTLBuffer allocation overhead.
@@ -94,7 +96,7 @@ final class MetalRenderer {
         let wStereo: MTLTexture
     }
 
-    private var pool: TargetPool?
+    private var pools: [TargetPool] = []
     private var meshPosBuf: MTLBuffer?
     private var meshUvBuf: MTLBuffer?
     private var meshIdxBuf: MTLBuffer?
@@ -168,7 +170,14 @@ final class MetalRenderer {
     }
 
     private func acquirePool(width w: Int, height h: Int) throws -> TargetPool {
-        if let p = pool, p.width == w, p.height == h { return p }
+        if let i = pools.firstIndex(where: { $0.width == w && $0.height == h }) {
+            let p = pools.remove(at: i)
+            pools.append(p)
+            return p
+        }
+        // Keep at most two sizes (preview + export) so alternating between them
+        // doesn't reallocate every frame; free the oldest before allocating.
+        while pools.count >= 2 { pools.removeFirst() }
         let bw = max(2, Int((Double(w) / 4).rounded()))
         let bh = max(2, Int((Double(h) / 4).rounded()))
         let built = TargetPool(
@@ -191,7 +200,7 @@ final class MetalRenderer {
             wScene:   try makeTarget(width: w, height: h),
             wStereo:  try makeTarget(width: w, height: h)
         )
-        pool = built
+        pools.append(built)
         return built
     }
 
@@ -227,6 +236,9 @@ final class MetalRenderer {
     /// (optional) carries pre-inpainted pixels when PyramidInpainter ran.
     /// When `isIdentityWarp` is true (no warp splats), skips the 9 redundant mesh-warp
     /// passes and binds `workSource` and mask textures directly for ~2x faster interactive fps.
+    /// The returned texture belongs to a shared pool and can be overwritten by the
+    /// next render on another thread; use `renderRGBA` when rendering off the main
+    /// render queue (export).
     func render(source: MTLTexture, workSource: MTLTexture? = nil,
                 bgTexture: MTLTexture? = nil,
                 mesh: WarpMesh, isIdentityWarp: Bool = false,
@@ -236,7 +248,48 @@ final class MetalRenderer {
                 split: Float = 0, showOriginal: Bool = false, seed: Float = 0) throws -> MTLTexture {
         renderLock.lock()
         defer { renderLock.unlock() }
+        return try renderUnlocked(
+            source: source, workSource: workSource, bgTexture: bgTexture,
+            mesh: mesh, isIdentityWarp: isIdentityWarp, masks: masks,
+            globals: globals, faces: faces, pal: pal, hsl: hsl,
+            split: split, showOriginal: showOriginal, seed: seed)
+    }
 
+    /// Render and read the result back while still holding the render lock, so a
+    /// preview render and an export running on different queues never read each
+    /// other's output.
+    func renderRGBA(source: MTLTexture, workSource: MTLTexture? = nil,
+                    bgTexture: MTLTexture? = nil,
+                    mesh: WarpMesh, isIdentityWarp: Bool = false,
+                    masks: MaskTextures = MaskTextures(),
+                    globals: MetalGlobals = MetalGlobals(), faces: [Float], pal: [Float],
+                    hsl: [Float] = [],
+                    split: Float = 0, showOriginal: Bool = false, seed: Float = 0) throws -> [UInt8] {
+        renderLock.lock()
+        defer { renderLock.unlock() }
+        let out = try renderUnlocked(
+            source: source, workSource: workSource, bgTexture: bgTexture,
+            mesh: mesh, isIdentityWarp: isIdentityWarp, masks: masks,
+            globals: globals, faces: faces, pal: pal, hsl: hsl,
+            split: split, showOriginal: showOriginal, seed: seed)
+        return readRGBA(out)
+    }
+
+    /// Drop pooled render targets larger than `maxDim` (called after a full-size
+    /// export so its gigabyte-scale targets don't stay resident).
+    func releaseTargets(largerThan maxDim: Int) {
+        renderLock.lock()
+        defer { renderLock.unlock() }
+        pools.removeAll { max($0.width, $0.height) > maxDim }
+    }
+
+    private func renderUnlocked(source: MTLTexture, workSource: MTLTexture?,
+                                bgTexture: MTLTexture?,
+                                mesh: WarpMesh, isIdentityWarp: Bool,
+                                masks: MaskTextures,
+                                globals: MetalGlobals, faces: [Float], pal: [Float],
+                                hsl: [Float],
+                                split: Float, showOriginal: Bool, seed: Float) throws -> MTLTexture {
         let w = source.width, h = source.height
         let p = try acquirePool(width: w, height: h)
         let activeSource = workSource ?? source

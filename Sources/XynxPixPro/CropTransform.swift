@@ -149,7 +149,7 @@ struct CropTransform: Equatable, Codable {
             let scaleX = (fw * absCos + fh * absSin) / max(1.0, fw)
             let scaleY = (fw * absSin + fh * absCos) / max(1.0, fh)
             let fillScale = max(scaleX, scaleY)
-            let cs = CGColorSpaceCreateDeviceRGB()
+            let cs = ColorManagement.workingSpace(for: cur)
             if let ctx = CGContext(
                 data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
                 space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
