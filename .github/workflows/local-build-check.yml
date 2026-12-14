@@ -1,0 +1,20 @@
+name: local build check (temporary)
+on:
+  push:
+    branches: [claude/local-build-check]
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift --version
+      - name: Fetch ONNX Runtime
+        run: bash scripts/fetch-onnxruntime.sh || echo "ORT fetch failed"
+      - name: Build
+        shell: bash
+        run: |
+          set -o pipefail
+          swift build 2>&1 | grep -E "error|warning: .*(ColorManagement|Pipeline|MetalRenderer|GUIApp|SelfTest|AILab|Crop|Presets)|Compiling|Build complete|Linking" | head -200
+      - name: Selftest
+        continue-on-error: true
+        run: .build/debug/XynxPixPro selftest
