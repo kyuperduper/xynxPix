@@ -35,7 +35,7 @@ private struct RecentPhoto: Codable {
     var flagged: Bool
     var held: Bool
     var wasApproved: Bool
-    var needsShapeSchema: Bool { current.needsShapeSchema || history.contains(where: \.needsShapeSchema) }
+    var requiredVersion: Int { max(current.requiredVersion, history.map(\.requiredVersion).max() ?? 1) }
 }
 
 /// Keep the existing JSON array representation, but reject oversized or
@@ -93,8 +93,11 @@ private struct RecentEdit: Codable {
     // Missing in the earliest version-1 checkpoints; JSON stays an array.
     var manualProtectionRegions: RecentProtectionEntries?
     var manualRegions: [ManualProtectionRegion] { manualProtectionRegions?.items ?? [] }
-    var needsShapeSchema: Bool {
-        manualRegions.contains { $0.shape != .rectangle || $0.feather != 0.15 }
+    var faceTone: FaceToneEdits?
+    var tonalEdits: FaceToneEdits { faceTone ?? FaceToneEdits() }
+    var requiredVersion: Int {
+        if !tonalEdits.isEmpty { return 3 }
+        return manualRegions.contains { $0.shape != .rectangle || $0.feather != 0.15 } ? 2 : 1
     }
     var layout: PhotoFaceLayout?
     var needsProtectionReview: Bool
@@ -117,6 +120,7 @@ private struct RecentEdit: Codable {
         protectedFaces = snapshot.protectedFaceIndices
         manualProtectionRegions = snapshot.manualProtectionRegions.isEmpty
             ? nil : RecentProtectionEntries(snapshot.manualProtectionRegions)
+        faceTone = snapshot.faceTone.isEmpty ? nil : snapshot.faceTone
         layout = snapshot.protectionLayout
         needsProtectionReview = snapshot.protectionNeedsReview
     }
@@ -132,6 +136,7 @@ private struct RecentEdit: Codable {
             protectionNeedsReview: needsProtectionReview
         )
         snapshot.manualProtectionRegions = manualRegions
+        snapshot.faceTone = tonalEdits
         return snapshot
     }
 }
@@ -143,7 +148,7 @@ struct ProjectPhotoInput {
 }
 
 private enum RecentProjectIssue: LocalizedError {
-    case missingSource(String), decode(String), invalidProtection(String), version, unresolved([String])
+    case missingSource(String), decode(String), invalidProtection(String), invalidFaceTone(String), version, unresolved([String])
 
     var errorDescription: String? {
         switch self {
@@ -151,6 +156,8 @@ private enum RecentProjectIssue: LocalizedError {
         case .decode(let name): return "\(name): 이미지 파일을 열 수 없습니다."
         case .invalidProtection(let name):
             return "\(name): 저장된 수동 보호 영역을 원본에 안전하게 적용할 수 없습니다."
+        case .invalidFaceTone(let name):
+            return "\(name): 저장된 얼굴별 톤을 원본에 안전하게 적용할 수 없습니다."
         case .version: return "지원하지 않는 최근 작업 형식입니다."
         case .unresolved(let names):
             return "원본이 없거나 내용이 바뀐 사진 \(names.count)장: \(names.prefix(3).joined(separator: ", "))"
@@ -187,6 +194,7 @@ final class ProjectCheckpointWorker: @unchecked Sendable {
         func encode(_ snapshot: EditSnapshot, original: CGImage, name: String) throws -> RecentEdit {
             let baked = snapshot.source === original ? nil : snapshot.source
             try validateManualProtection(snapshot.manualProtectionRegions, originalOnly: baked == nil, name: name)
+            guard baked == nil || snapshot.faceTone.isEmpty else { throw RecentProjectIssue.invalidFaceTone(name) }
             return RecentEdit(snapshot, sourceAsset: try assetID(baked),
                               backgroundAsset: try assetID(snapshot.background))
         }
@@ -201,10 +209,10 @@ final class ProjectCheckpointWorker: @unchecked Sendable {
                 held: photo.heldForDelivery, wasApproved: input.approved
             )
         }
-        // An older build would otherwise turn a future shape into its bounding
-        // rectangle. Its existing version guard refuses that instead of changing protection.
-        let hasNewMasks = documents.contains(where: \.needsShapeSchema)
-        try store.save(RecentProject(version: hasNewMasks ? 2 : 1, activeID: activeID,
+        // Older builds must refuse newer masks/tones, not silently render
+        // them differently or strip them when they save this history again.
+        let version = documents.map(\.requiredVersion).max() ?? 1
+        try store.save(RecentProject(version: version, activeID: activeID,
                                      portraitOn: portraitOn, photos: documents))
         media = nextMedia
     }
@@ -212,8 +220,8 @@ final class ProjectCheckpointWorker: @unchecked Sendable {
     func reopen(candidateURLs: [URL]) throws -> (photos: [PhotoItem], active: UUID?, portraitOn: Bool, toReview: Int)? {
         let store = try LocalProjectStore()
         guard let document = try store.load(RecentProject.self) else { return nil }
-        guard (1...2).contains(document.version),
-              document.version == 2 || !document.photos.contains(where: \.needsShapeSchema),
+        guard (1...3).contains(document.version),
+              document.photos.allSatisfy({ $0.requiredVersion <= document.version }),
               Set(document.photos.map(\.id)).count == document.photos.count else { throw RecentProjectIssue.version }
         // Hash selected replacement candidates first; never select based on name.
         var candidates: [String: LocalProjectStore.SourceReference] = [:]
@@ -250,6 +258,9 @@ final class ProjectCheckpointWorker: @unchecked Sendable {
                 try validateManualProtection(edit.manualRegions,
                                              originalOnly: edit.sourceAsset == nil,
                                              name: reference.url.lastPathComponent)
+                guard edit.sourceAsset == nil || edit.tonalEdits.isEmpty else {
+                    throw RecentProjectIssue.invalidFaceTone(reference.url.lastPathComponent)
+                }
                 return try edit.snapshot(source: asset(edit.sourceAsset) ?? original,
                                   background: asset(edit.backgroundAsset))
             }
@@ -275,6 +286,7 @@ final class ProjectCheckpointWorker: @unchecked Sendable {
             photo.identitySafe = current.identitySafe
             photo.protectedFaceIndices = current.protectedFaceIndices
             photo.manualProtectionRegions = current.manualProtectionRegions
+            photo.faceTone = current.faceTone
             photo.protectionLayout = current.protectionLayout
             photo.protectionNeedsReview = current.protectionNeedsReview
             photo.flagged = record.flagged

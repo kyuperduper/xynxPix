@@ -1296,7 +1296,7 @@ private struct RightInspectorView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(model.photos.count < 2)
-                .help("현재 보정값을 필름스트립의 모든 사진에 일괄 적용")
+                .help("공통 보정값만 다른 사진에 적용합니다. 얼굴별 톤과 보호 영역은 복사하지 않습니다.")
             }
             .padding(10)
             .background(StudioTheme.barBg)
@@ -1359,6 +1359,10 @@ private struct RightInspectorView: View {
                         }
                     }
                 }
+            }
+
+            if let photo = model.activePhoto {
+                LocalFaceToneCard(photo: photo)
             }
 
             // Master Portrait Strength Slider
@@ -2648,6 +2652,204 @@ private struct DeliveryReviewLane: View {
     }
 }
 
+/// Keep edits in a small draft until Apply. Mouse and keyboard make the same
+/// exact change, and one undo step covers both controls.
+private struct LocalFaceToneCard: View {
+    @EnvironmentObject var model: AppModel
+    let photo: PhotoItem
+    @State private var expanded = false
+    @State private var slot = -1
+    @State private var draft = FaceLocalTone.zero
+    @State private var feedback: String? = nil
+    @State private var confirmReset = false
+    @State private var resetPhotoID: UUID? = nil
+
+    private var current: FaceLocalTone { photo.faceTone.tone(for: slot) }
+    private var available: Bool {
+        photo.canEditSourceProtection && photo.isAnalyzed && photo.analysisSucceeded && !photo.protectionNeedsReview
+    }
+    private var isLocked: Bool { photo.protectedFaceIndices.contains(slot) }
+    private var placementIssue: String? {
+        guard slot >= 0 else { return nil }
+        do {
+            _ = try FaceToneEdits.area(for: slot, in: photo.roiCache)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    var body: some View {
+        let issue = model.faceToneIssue(for: photo)
+        VStack(alignment: .leading, spacing: 8) {
+            DisclosureGroup(isExpanded: $expanded) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("이 사진에서 선택한 얼굴의 밝기만 조정합니다. 얼굴 형태나 다른 사진의 보정값은 바꾸지 않습니다.")
+                        .font(.caption2).foregroundStyle(StudioTheme.textMuted)
+                    if !photo.canEditSourceProtection {
+                        Text("AI Lab 합성 없이 원본에 연결된 사진에서만 사용할 수 있습니다.")
+                            .font(.caption2).foregroundStyle(.orange)
+                    } else if available && photo.faceCount > 0 {
+                        sourceMap
+                        Picker("원본 사진 속 얼굴", selection: $slot) {
+                            Text("얼굴 선택").tag(-1)
+                            ForEach(0..<photo.faceCount, id: \.self) { index in
+                                let mark = photo.protectedFaceIndices.contains(index) ? " · 보호" :
+                                    (photo.faceTone.tone(for: index).isZero ? "" : " · 보정됨")
+                                Text("인물 \(index + 1)\(mark)").tag(index)
+                            }
+                        }
+                        .controlSize(.small)
+                        if slot >= 0 {
+                            if isLocked {
+                                Text("이 얼굴은 자동 보호 중입니다. 저장된 톤이 있어도 적용하지 않습니다.")
+                                    .font(.caption2).foregroundStyle(.orange)
+                            } else if let placementIssue {
+                                Text(placementIssue).font(.caption2).foregroundStyle(.orange)
+                            }
+                            let needsResolution = (try? photo.faceTone.resolved(in: photo.roiCache)) == nil
+                            VStack(alignment: .leading, spacing: 7) {
+                                toneSlider("얼굴 밝기", value: $draft.light, range: FaceLocalTone.lightRange)
+                                toneSlider("얼굴 그림자", value: $draft.shadow, range: FaceLocalTone.shadowRange)
+                            }
+                            .disabled(isLocked || placementIssue != nil || needsResolution || model.deliveryInProgress)
+                            HStack {
+                                Button("이 얼굴에 적용") { apply(draft) }
+                                    .buttonStyle(.borderedProminent)
+                                    .disabled(draft == current || isLocked || placementIssue != nil ||
+                                              needsResolution || model.deliveryInProgress)
+                                if !current.isZero {
+                                    Button("이 얼굴 톤 지우기") { apply(.zero) }
+                                        .disabled(needsResolution || model.deliveryInProgress)
+                                }
+                            }
+                            .controlSize(.small)
+                            if !photo.manualProtectionRegions.isEmpty {
+                                Text("직접 보호한 영역에서는 원본 보호가 얼굴 톤보다 우선합니다.")
+                                    .font(.caption2).foregroundStyle(StudioTheme.textMuted)
+                            }
+                        }
+                    } else {
+                        Text(photo.isAnalyzed ? "안전하게 선택할 수 있는 얼굴이 없습니다." : "얼굴 위치를 확인하는 중입니다.")
+                            .font(.caption2).foregroundStyle(StudioTheme.textMuted)
+                    }
+                    if let feedback {
+                        Text(feedback).font(.caption2).foregroundStyle(StudioTheme.textPrimary)
+                    }
+                }
+                .padding(.top, 5)
+            } label: {
+                Label("얼굴별 톤", systemImage: "person.crop.circle")
+                    .font(.caption.weight(.semibold))
+                if !photo.faceTone.isEmpty {
+                    Text("\(photo.faceTone.count)명 설정")
+                        .font(.caption2).foregroundStyle(StudioTheme.textMuted)
+                }
+            }
+            if let issue {
+                Label(issue, systemImage: "exclamationmark.triangle")
+                    .font(.caption2).foregroundStyle(.orange)
+            }
+            if !photo.faceTone.isEmpty && (expanded || issue != nil) {
+                Button("모든 얼굴 톤 지우기…") {
+                    resetPhotoID = photo.id
+                    confirmReset = true
+                }
+                .controlSize(.small)
+                .disabled(model.deliveryInProgress)
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(StudioTheme.cardBg, in: RoundedRectangle(cornerRadius: 7))
+        .confirmationDialog("이 사진의 얼굴별 톤을 모두 지울까요?", isPresented: $confirmReset) {
+            Button("얼굴별 톤 지우기", role: .destructive) {
+                if let resetPhotoID { model.resetFaceTone(in: resetPhotoID) }
+            }
+        } message: {
+            Text("이 사진의 얼굴별 톤만 지웁니다. 전체 보정이나 보호 영역은 유지됩니다.")
+        }
+        .onChange(of: slot) { _, _ in draft = current; feedback = nil }
+        .onChange(of: current) { _, tone in draft = tone }
+        .onChange(of: photo.roiCache.id) { _, _ in clearSelection() }
+        .onChange(of: photo.id) { _, _ in clearSelection() }
+    }
+
+    private var sourceMap: some View {
+        GeometryReader { g in
+            let thumb = photo.thumbnail
+            let scale = min(g.size.width / CGFloat(thumb.width), g.size.height / CGFloat(thumb.height))
+            let w = CGFloat(thumb.width) * scale, h = CGFloat(thumb.height) * scale
+            let x0 = (g.size.width - w) / 2, y0 = (g.size.height - h) / 2
+            ZStack {
+                Image(decorative: thumb, scale: 1)
+                    .resizable()
+                    .frame(width: w, height: h)
+                    .position(x: x0 + w / 2, y: y0 + h / 2)
+                ForEach(Array(photo.roiCache.faceBounds().enumerated()), id: \.offset) { index, rect in
+                    let color = slot == index ? StudioTheme.accentGold : Color.white.opacity(0.9)
+                    let box = CGRect(x: x0 + rect.minX * w, y: y0 + rect.minY * h,
+                                     width: rect.width * w, height: rect.height * h)
+                    ZStack(alignment: .topLeading) {
+                        RoundedRectangle(cornerRadius: 3).strokeBorder(color, lineWidth: slot == index ? 2 : 1)
+                        Text("\(index + 1)")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 3)
+                            .foregroundStyle(.white)
+                            .background(.black.opacity(0.80), in: RoundedRectangle(cornerRadius: 3))
+                    }
+                    .frame(width: box.width, height: box.height)
+                    .position(x: box.midX, y: box.midY)
+                }
+            }
+        }
+        .frame(height: 90)
+        .background(Color.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 5))
+        .clipped()
+        .accessibilityHidden(true) // the labeled picker is the keyboard/VoiceOver equivalent
+    }
+
+    private func toneSlider(_ name: String, value: Binding<Int>, range: ClosedRange<Int>) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Text(name)
+                Spacer()
+                Text(value.wrappedValue > 0 ? "+\(value.wrappedValue)" : "\(value.wrappedValue)")
+                    .monospacedDigit()
+            }
+            .font(.caption2)
+            .accessibilityHidden(true)
+            Slider(value: Binding(get: { Double(value.wrappedValue) },
+                                  set: { value.wrappedValue = Int($0.rounded()) }),
+                   in: Double(range.lowerBound)...Double(range.upperBound), step: 1) {
+                Text(name)
+            }
+            .labelsHidden()
+            .controlSize(.small)
+            .tint(StudioTheme.accentGold)
+            .accessibilityLabel(name)
+            .accessibilityValue("\(value.wrappedValue)")
+        }
+    }
+
+    private func clearSelection() {
+        slot = -1
+        draft = .zero
+        feedback = nil
+        confirmReset = false
+        resetPhotoID = nil
+    }
+
+    private func apply(_ tone: FaceLocalTone) {
+        guard model.saveFaceTone(tone, slot: slot, photoID: photo.id, detectionID: photo.roiCache.id) else {
+            feedback = model.status
+            return
+        }
+        draft = tone
+        feedback = tone.isZero ? "지웠습니다. 변경한 사진은 다시 승인하세요." : "보정 화면에 반영합니다. 변경한 사진은 다시 승인하세요."
+    }
+}
+
 private struct DeliveryReviewInspector: View {
     @EnvironmentObject var model: AppModel
     @State private var confirmProtectionReset = false
@@ -2680,6 +2882,9 @@ private struct DeliveryReviewInspector: View {
                             .font(.caption2).foregroundStyle(StudioTheme.textMuted)
                         Divider()
                         protectionCard(photo)
+                        if !photo.faceTone.isEmpty {
+                            LocalFaceToneCard(photo: photo)
+                        }
                         Divider()
                         Text("출고 전 확인").font(.caption.weight(.semibold))
                         Text("화면에서 모든 사람을 확인하세요. 감지되지 않은 얼굴은 자동으로 보호되지 않습니다. 수정한 사진은 다시 승인해야 합니다.")

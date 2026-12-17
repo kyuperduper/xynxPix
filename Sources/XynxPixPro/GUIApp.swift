@@ -246,6 +246,7 @@ struct EditSnapshot: Identifiable, Equatable {
     var identitySafe = false
     var protectedFaceIndices: Set<Int> = []
     var manualProtectionRegions: [ManualProtectionRegion] = []
+    var faceTone = FaceToneEdits()
     var protectionLayout: PhotoFaceLayout? = nil
     var protectionNeedsReview = false
 
@@ -256,6 +257,7 @@ struct EditSnapshot: Identifiable, Equatable {
         lhs.identitySafe == rhs.identitySafe &&
         lhs.protectedFaceIndices == rhs.protectedFaceIndices &&
         lhs.manualProtectionRegions == rhs.manualProtectionRegions &&
+        lhs.faceTone == rhs.faceTone &&
         lhs.protectionLayout == rhs.protectionLayout &&
         lhs.protectionNeedsReview == rhs.protectionNeedsReview &&
         lhs.globals == rhs.globals &&
@@ -289,6 +291,7 @@ struct PhotoItem: Identifiable {
     var identitySafe = false
     var protectedFaceIndices: Set<Int> = []
     var manualProtectionRegions: [ManualProtectionRegion] = []
+    var faceTone = FaceToneEdits()
     var protectionLayout: PhotoFaceLayout? = nil
     var protectionNeedsReview = false
     var heldForDelivery = false
@@ -329,7 +332,7 @@ struct PhotoItem: Identifiable {
     var hasBodySkin: Bool { !(roiCache.segmentation?.bodySkin.isEmpty ?? true) }
     var isEdited: Bool {
         !globals.values.allSatisfy({ $0 == 0 }) ||
-        !healSpots.isEmpty || pyramidBlemish > 0 || removeMoles || !crop.isIdentity ||
+        !healSpots.isEmpty || pyramidBlemish > 0 || removeMoles || !crop.isIdentity || !faceTone.isEmpty ||
         facesRetouch.contains(where: { dict in dict.contains(where: { $0.key != "skinTexture" && $0.value != 0 }) }) ||
         facesWarp.contains(where: { dict in dict.values.contains(where: { $0 != 0 }) })
     }
@@ -655,7 +658,7 @@ final class AppModel: ObservableObject {
             crop: p.crop, source: p.sourceImage, background: p.customBgImage,
             backgroundName: p.customBgName, identitySafe: p.identitySafe,
             protectedFaceIndices: p.protectedFaceIndices, manualProtectionRegions: p.manualProtectionRegions,
-            protectionLayout: p.protectionLayout,
+            faceTone: p.faceTone, protectionLayout: p.protectionLayout,
             protectionNeedsReview: p.protectionNeedsReview)
     }
 
@@ -691,6 +694,7 @@ final class AppModel: ObservableObject {
 
     private func applySnapshot(_ s: EditSnapshot, at idx: Int) {
         let manualChanged = photos[idx].manualProtectionRegions != s.manualProtectionRegions
+        let faceToneChanged = photos[idx].faceTone != s.faceTone
         let automaticChanged = photos[idx].protectedFaceIndices != s.protectedFaceIndices ||
             photos[idx].protectionLayout != s.protectionLayout ||
             photos[idx].protectionNeedsReview != s.protectionNeedsReview
@@ -715,10 +719,11 @@ final class AppModel: ObservableObject {
              s.protectedFaceIndices.allSatisfy { PeopleProtection.canProtect($0, in: photos[idx].roiCache) })
         photos[idx].protectedFaceIndices = sameOriginal && validAutomatic ? s.protectedFaceIndices : []
         photos[idx].manualProtectionRegions = sameOriginal ? s.manualProtectionRegions : []
+        photos[idx].faceTone = sameOriginal ? s.faceTone : FaceToneEdits()
         photos[idx].protectionLayout = photos[idx].protectedFaceIndices.isEmpty ? nil : s.protectionLayout
         photos[idx].protectionNeedsReview = s.protectionNeedsReview || !validAutomatic ||
             (!sameOriginal && (!s.manualProtectionRegions.isEmpty || !s.protectedFaceIndices.isEmpty))
-        if manualChanged || automaticChanged { invalidateProtectionApproval(at: idx) }
+        if manualChanged || automaticChanged || faceToneChanged { invalidateProtectionApproval(at: idx) }
         queueProjectCheckpoint()
         photos[idx].selectedFaceIndex = min(photos[idx].selectedFaceIndex, max(0, photos[idx].facesRetouch.count - 1))
         scheduleRender()
@@ -730,6 +735,8 @@ final class AppModel: ObservableObject {
         pipeline?.evictCache(photos[idx].roiCache.id)
         if img !== photos[idx].originalSourceImage {
             photos[idx].identitySafe = false
+            photos[idx].faceTone = FaceToneEdits()
+            invalidateProtectionApproval(at: idx)
         }
         if photos[idx].hasFaceProtection {
             photos[idx].protectionNeedsReview = true
@@ -1605,8 +1612,8 @@ final class AppModel: ObservableObject {
     func aiLabApplyToPhoto() {
         guard let idx = activeIndex, let mask = aiLabMask else { return }
         guard !photos[idx].hasFaceProtection, !photos[idx].protectionNeedsReview,
-              !photos[idx].identitySafe else {
-            status = "얼굴 보호 또는 자연 보정이 적용된 사진에는 배경을 합성할 수 없습니다."
+              !photos[idx].identitySafe, photos[idx].faceTone.isEmpty else {
+            status = "얼굴 보호, 자연 보정 또는 얼굴별 톤이 적용된 사진에는 배경을 합성할 수 없습니다."
             return
         }
         let targetID = photos[idx].id
@@ -1631,7 +1638,7 @@ final class AppModel: ObservableObject {
                       self.photos[curIdx].sourceImage === fullSrc,
                       !self.photos[curIdx].hasFaceProtection,
                       !self.photos[curIdx].protectionNeedsReview,
-                      !self.photos[curIdx].identitySafe else {
+                      !self.photos[curIdx].identitySafe, self.photos[curIdx].faceTone.isEmpty else {
                     self.status = "AI Lab 합성에 실패했습니다"
                     return
                 }
@@ -1873,6 +1880,7 @@ final class AppModel: ObservableObject {
         photos[idx].identitySafe = false
         photos[idx].protectedFaceIndices = []
         photos[idx].manualProtectionRegions = []
+        photos[idx].faceTone = FaceToneEdits()
         photos[idx].protectionLayout = nil
         photos[idx].protectionNeedsReview = false
         invalidateProtectionApproval(at: idx)
@@ -1994,6 +2002,7 @@ final class AppModel: ObservableObject {
 
     func deliveryApproved(_ photo: PhotoItem) -> Bool {
         guard !photo.heldForDelivery, photo.isAnalyzed, !photo.protectionNeedsReview,
+              faceToneIssue(for: photo) == nil,
               let approved = photo.approval else { return false }
         return approved == deliveryStamp(for: photo)
     }
@@ -2001,7 +2010,8 @@ final class AppModel: ObservableObject {
     var canApproveDelivery: Bool {
         guard protectionEditorPhotoID == nil,
               let photo = activePhoto, photo.isAnalyzed, photo.sourceReference != nil,
-              !photo.protectionNeedsReview, !showOriginal, !compareSplitOn, !isRendering,
+              !photo.protectionNeedsReview, faceToneIssue(for: photo) == nil,
+              !showOriginal, !compareSplitOn, !isRendering,
               photo.renderedPreview != nil, let preview = photo.previewStamp else { return false }
         return preview == deliveryStamp(for: photo)
     }
@@ -2150,6 +2160,69 @@ final class AppModel: ObservableObject {
         photos[i].protectionLayout = nil
         photos[i].protectionNeedsReview = false
         finishProtectionEdit("이전 자동 얼굴 보호 해제", at: i)
+    }
+
+    // Face tone is a separate photo-local colour step, not the legacy portrait
+    // retouch toggle or master strength. Nothing is copied to other photos.
+    func faceToneIssue(for photo: PhotoItem) -> String? {
+        guard !photo.faceTone.isEmpty else { return nil }
+        return faceToneIssue(for: photo, params: buildPipelineParams(for: photo, exportMode: true,
+                                                                    includeFaceTone: false))
+    }
+
+    private func faceToneIssue(for photo: PhotoItem, params raw: PipelineParams) -> String? {
+        guard !photo.faceTone.isEmpty else { return nil }
+        guard photo.canEditSourceProtection, photo.isAnalyzed, photo.analysisSucceeded,
+              let patches = try? photo.faceTone.resolved(in: photo.roiCache) else {
+            return "이전 얼굴 위치를 다시 확인할 수 없어 얼굴별 톤을 적용하거나 출고할 수 없습니다. 이전 톤을 지운 뒤 현재 얼굴을 선택하세요."
+        }
+        guard patches.contains(where: { !raw.protectedFaceIndices.contains($0.slot) }) else { return nil }
+        let warp = PeopleProtection.effectiveParams(raw).facesWarp
+        if !warp.isEmpty &&
+            !Warp.buildWarpSplats(Detection.facesForWarp(photo.roiCache.faces), params: .perFace(warp)).isEmpty {
+            return "얼굴 형태 보정과 얼굴별 톤은 함께 적용할 수 없습니다. 형태 보정을 끄거나 얼굴별 톤을 지운 뒤 다시 확인하세요."
+        }
+        return nil
+    }
+
+    @discardableResult
+    func saveFaceTone(_ tone: FaceLocalTone, slot: Int, photoID: UUID, detectionID: UUID) -> Bool {
+        guard activePhotoID == photoID, !deliveryInProgress, let i = activeIndex,
+              photos[i].roiCache.id == detectionID, photos[i].canEditSourceProtection,
+              photos[i].isAnalyzed, photos[i].analysisSucceeded, !photos[i].protectionNeedsReview,
+              tone.isZero || !photos[i].protectedFaceIndices.contains(slot) else {
+            status = "얼굴이나 원본이 바뀌었거나 보호 중입니다. 화면의 얼굴을 다시 선택하세요."
+            return false
+        }
+        var changes = photos[i].faceTone
+        // Clearing a stale selection must not infer a new face from the old slot.
+        // The separate reset below can clear all unresolved records explicitly.
+        guard (try? changes.resolved(in: photos[i].roiCache)) != nil else {
+            status = "이전 얼굴별 톤을 지운 뒤 현재 얼굴을 선택하세요."
+            return false
+        }
+        do {
+            try changes.set(tone, for: slot, in: photos[i].roiCache)
+        } catch {
+            status = error.localizedDescription
+            return false
+        }
+        guard changes != photos[i].faceTone else { return true }
+        if !tone.isZero {
+            var draft = photos[i]
+            draft.faceTone = changes
+            if let issue = faceToneIssue(for: draft) { status = issue; return false }
+        }
+        photos[i].faceTone = changes
+        finishProtectionEdit("인물 \(slot + 1) · 얼굴 톤", at: i)
+        return true
+    }
+
+    func resetFaceTone(in photoID: UUID) {
+        guard activePhotoID == photoID, !deliveryInProgress, let i = activeIndex,
+              !photos[i].faceTone.isEmpty else { return }
+        photos[i].faceTone = FaceToneEdits()
+        finishProtectionEdit("얼굴별 톤 지우기", at: i)
     }
 
     /// Apply a subtle, photo-local recipe only to visible, unheld draft photos.
@@ -2379,7 +2452,8 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func buildPipelineParams(for photo: PhotoItem, exportMode: Bool) -> PipelineParams {
+    private func buildPipelineParams(for photo: PhotoItem, exportMode: Bool,
+                                     includeFaceTone: Bool = true) -> PipelineParams {
         var p = PipelineParams()
         p.globals = photo.globals
         p.showOriginal = exportMode ? false : showOriginal
@@ -2442,6 +2516,9 @@ final class AppModel: ObservableObject {
             if maxHairGloss > 0 {
                 p.globals["hairGlossGlobal"] = max(p.globals["hairGlossGlobal"] ?? 0, maxHairGloss)
             }
+        }
+        if includeFaceTone, faceToneIssue(for: photo, params: p) == nil {
+            p.faceTone = photo.faceTone
         }
         return p
     }

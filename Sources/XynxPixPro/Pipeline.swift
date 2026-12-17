@@ -23,6 +23,7 @@ struct PipelineParams {
     var protectedFaceIndices: Set<Int> = []     // photo-local detection slots, never identities
     var manualProtectionRegions: [ManualProtectionRegion] = [] // source raster, not detector slots
     var identitySafe = false                    // mild, constrained natural profile
+    var faceTone = FaceToneEdits()              // one original raster, photo-local face anchors
     var split: Float = 0
     var showOriginal: Bool = false
     var seed: Float = 0
@@ -298,6 +299,12 @@ final class Pipeline {
 
         let splats = Warp.buildWarpSplats(activeLM, params: .perFace(params.facesWarp))
         let isIdentityWarp = splats.isEmpty
+        let tonePatches = try requested.faceTone.resolved(in: cache).filter {
+            !requested.protectedFaceIndices.contains($0.slot)
+        }
+        guard isIdentityWarp || tonePatches.isEmpty else {
+            throw MetalRendererError.pipeline("얼굴 형태 보정과 개별 얼굴 톤을 같은 사진에 적용할 수 없습니다.")
+        }
         let mesh = isIdentityWarp ? identityMesh : Warp.buildWarpMesh(splats)
 
         let faceU = MetalUniforms.buildFaceUniforms(faceEnabled ? params.facesRetouch : [])
@@ -324,6 +331,9 @@ final class Pipeline {
             mesh: mesh, isIdentityWarp: isIdentityWarp,
             masks: maskTex, globals: globals, faces: faceU, pal: pal, hsl: hsl,
             split: params.split, showOriginal: params.showOriginal, seed: params.seed)
+        if !params.showOriginal {
+            FaceToneEdits.apply(tonePatches, into: &outRGBA, width: w, height: h, split: params.split)
+        }
         PeopleProtection.restore(regions: protection, from: origRGBA, into: &outRGBA, width: w, height: h)
         let cg = try Pipeline.rgbaToCG(outRGBA, width: w, height: h, colorSpace: space)
         return params.crop.isIdentity ? cg : CropTransform.apply(cg, transform: params.crop)
@@ -336,7 +346,7 @@ final class Pipeline {
                  masks: MaskTextures? = nil) throws -> CGImage {
         if let masks {
             guard params.protectedFaceIndices.isEmpty, params.manualProtectionRegions.isEmpty,
-                  !params.identitySafe else {
+                  !params.identitySafe, params.faceTone.isEmpty else {
                 throw MetalRendererError.pipeline("보호 영역은 일반 사진 렌더 경로에서만 적용할 수 있습니다.")
             }
             // Explicit pre-supplied MaskTextures bypass cache rasterization
@@ -362,7 +372,8 @@ final class Pipeline {
         } catch {
             // A manually marked rectangle is valid even without a working detector.
             // Never use this fallback for protection tied to a requested detector slot.
-            guard !params.manualProtectionRegions.isEmpty, params.protectedFaceIndices.isEmpty else { throw error }
+            guard !params.manualProtectionRegions.isEmpty, params.protectedFaceIndices.isEmpty,
+                  params.faceTone.isEmpty else { throw error }
             cache = FaceROICache()
         }
         defer { evictCache(cache.id) }
