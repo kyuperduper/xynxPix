@@ -85,15 +85,17 @@ final class DeliveryReceiptStore {
         let directory = try store.privateDeliveryReceiptDirectory()
         let lock = directory.appendingPathComponent("Writer.lock").withUnsafeFileSystemRepresentation { pointer in
             guard let pointer else { return Int32(-1) }
-            return Darwin.open(pointer, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            return Darwin.open(pointer, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_EXLOCK | O_NONBLOCK, 0o600)
         }
-        guard lock >= 0 else { throw DeliveryReceipt.Issue.unreadable }
+        guard lock >= 0 else {
+            if errno == EWOULDBLOCK || errno == EAGAIN { throw DeliveryReceipt.Issue.locked }
+            throw DeliveryReceipt.Issue.unreadable
+        }
         var info = stat()
         guard Darwin.fstat(lock, &info) == 0, info.st_uid == geteuid(),
-              (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
-              Darwin.flock(lock, LOCK_EX | LOCK_NB) == 0 else {
+              (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
             Darwin.close(lock)
-            throw DeliveryReceipt.Issue.locked
+            throw DeliveryReceipt.Issue.unreadable
         }
         self.store = store
         self.directory = directory

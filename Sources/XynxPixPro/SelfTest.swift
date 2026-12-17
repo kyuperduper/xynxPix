@@ -455,7 +455,8 @@ enum SelfTest {
 
             let width = 80, height = 50
             let renderer = try Pipeline()
-            let original = Array(repeating: [UInt8(105), 91, 76, 255], count: width * height).flatMap { $0 }
+            let texel: [UInt8] = [105, 91, 76, 255]
+            let original = Array(repeating: texel, count: width * height).flatMap { $0 }
             let image = try Pipeline.rgbaToCG(original, width: width, height: height)
             let pixels = { (params: PipelineParams) in
                 try Pipeline.cgToRGBA(renderer.process(image, cache: cache, params: params))
@@ -470,9 +471,9 @@ enum SelfTest {
             let baseline = try pixels(plain)
             let result = try pixels(adjusted)
             check(result[left] > baseline[left], "Tone lifts only the selected face center")
-            check(result[right..<(right + 4)] == baseline[right..<(right + 4)] &&
-                  result[background..<(background + 4)] == baseline[background..<(background + 4)],
-                  "The other face and background samples match the same unlocalized render")
+            let sameNeighbor = result[right..<(right + 4)] == baseline[right..<(right + 4)]
+            let sameBackground = result[background..<(background + 4)] == baseline[background..<(background + 4)]
+            check(sameNeighbor && sameBackground, "The other face and background samples match the same unlocalized render")
 
             if let mask = ManualProtectionRegion(unitRect: CGRect(x: 0.20, y: 0.45, width: 0.10, height: 0.10),
                                                  shape: .ellipse) {
