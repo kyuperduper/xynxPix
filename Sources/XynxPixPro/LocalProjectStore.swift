@@ -14,12 +14,21 @@ struct LocalProjectStore: Sendable {
         let url: URL
         let sha256: String
         let byteCount: Int64
+        /// Absent for normal images or legacy opens that did not use the RAW workflow.
+        var rawDevelopment: RAWPhotoDevelopment.Recipe? = nil
+
+        func moved(to candidate: SourceReference) -> SourceReference {
+            var result = candidate
+            result.rawDevelopment = rawDevelopment
+            return result
+        }
     }
 
     enum StoreError: LocalizedError {
         case missingSource(String)
         case changedSource(String)
         case invalidSource(String)
+        case sourceTooLarge(String)
         case invalidStorage
         case unreadableCheckpoint
         case unsupportedVersion(Int)
@@ -35,6 +44,7 @@ struct LocalProjectStore: Sendable {
                 return "저장 당시 원본과 바이트가 달라 열지 않았습니다: \(name)"
             case .invalidSource(let name):
                 return "일반 이미지 파일이 아닌 원본은 연결할 수 없습니다: \(name)"
+            case .sourceTooLarge(let name): return "\(name): 512 MiB를 넘는 RAW 원본은 열 수 없습니다."
             case .invalidStorage:
                 return "현재 macOS 계정의 안전한 프로젝트 저장 폴더를 열 수 없습니다."
             case .unreadableCheckpoint:
@@ -153,13 +163,15 @@ struct LocalProjectStore: Sendable {
     /// Bind the bytes actually decoded on import. Keeping decoded CGImages is
     /// the application's concern; the original file itself remains external.
     static func captureSourceWithData(_ url: URL) throws -> (reference: SourceReference, data: Data) {
-        try readSource(url, keepBytes: true)
+        let limit = RAWPhotoDevelopment.hasRAWExtension(url) ? RAWPhotoDevelopment.maximumBytes : nil
+        return try readSource(url, keepBytes: true, maximumBytes: limit)
     }
 
     /// The decoder should consume the returned bytes, not open the URL again.
     /// This deliberately avoids mapped Data whose bytes could change afterward.
     static func readVerifiedSource(_ source: SourceReference) throws -> Data {
-        let captured = try readSource(source.url, keepBytes: true)
+        let limit = source.rawDevelopment != nil ? RAWPhotoDevelopment.maximumBytes : nil
+        let captured = try readSource(source.url, keepBytes: true, maximumBytes: limit)
         guard captured.reference.sha256 == source.sha256,
               captured.reference.byteCount == source.byteCount else {
             throw StoreError.changedSource(source.url.lastPathComponent)
@@ -174,7 +186,8 @@ struct LocalProjectStore: Sendable {
         }
     }
 
-    private static func readSource(_ url: URL, keepBytes: Bool) throws -> (reference: SourceReference, data: Data) {
+    private static func readSource(_ url: URL, keepBytes: Bool, maximumBytes: Int64? = nil)
+        throws -> (reference: SourceReference, data: Data) {
         let name = url.lastPathComponent
         guard url.isFileURL else { throw StoreError.invalidSource(name) }
         let scoped = url.startAccessingSecurityScopedResource()
@@ -194,15 +207,19 @@ struct LocalProjectStore: Sendable {
             throw StoreError.invalidSource(name)
         }
 
+        if let maximumBytes, before.st_size > maximumBytes { throw StoreError.sourceTooLarge(name) }
         var digest = SHA256()
         var count: Int64 = 0
         var bytes = Data()
         do {
             while let chunk = try handle.read(upToCount: 1_048_576), !chunk.isEmpty {
-                digest.update(data: chunk)
                 count += Int64(chunk.count)
+                if let maximumBytes, count > maximumBytes { throw StoreError.sourceTooLarge(name) }
+                digest.update(data: chunk)
                 if keepBytes { bytes.append(chunk) }
             }
+        } catch let issue as StoreError {
+            throw issue
         } catch {
             throw StoreError.missingSource(name)
         }

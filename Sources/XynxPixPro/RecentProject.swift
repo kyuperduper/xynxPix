@@ -35,7 +35,10 @@ private struct RecentPhoto: Codable {
     var flagged: Bool
     var held: Bool
     var wasApproved: Bool
-    var requiredVersion: Int { max(current.requiredVersion, history.map(\.requiredVersion).max() ?? 1) }
+    var requiredVersion: Int {
+        if source.rawDevelopment != nil { return 4 }
+        return max(current.requiredVersion, history.map(\.requiredVersion).max() ?? 1)
+    }
 }
 
 /// Keep the existing JSON array representation, but reject oversized or
@@ -148,12 +151,13 @@ struct ProjectPhotoInput {
 }
 
 private enum RecentProjectIssue: LocalizedError {
-    case missingSource(String), decode(String), invalidProtection(String), invalidFaceTone(String), version, unresolved([String])
+    case missingSource(String), decode(String), rawDecode(String, String), invalidProtection(String), invalidFaceTone(String), version, unresolved([String])
 
     var errorDescription: String? {
         switch self {
         case .missingSource(let name): return "\(name): 원본을 확인할 수 없습니다."
         case .decode(let name): return "\(name): 이미지 파일을 열 수 없습니다."
+        case .rawDecode(let name, let detail): return "\(name): \(detail)"
         case .invalidProtection(let name):
             return "\(name): 저장된 수동 보호 영역을 원본에 안전하게 적용할 수 없습니다."
         case .invalidFaceTone(let name):
@@ -220,7 +224,7 @@ final class ProjectCheckpointWorker: @unchecked Sendable {
     func reopen(candidateURLs: [URL]) throws -> (photos: [PhotoItem], active: UUID?, portraitOn: Bool, toReview: Int)? {
         let store = try LocalProjectStore()
         guard let document = try store.load(RecentProject.self) else { return nil }
-        guard (1...3).contains(document.version),
+        guard (1...4).contains(document.version),
               document.photos.allSatisfy({ $0.requiredVersion <= document.version }),
               Set(document.photos.map(\.id)).count == document.photos.count else { throw RecentProjectIssue.version }
         // Hash selected replacement candidates first; never select based on name.
@@ -245,10 +249,25 @@ final class ProjectCheckpointWorker: @unchecked Sendable {
             var data = try? LocalProjectStore.readVerifiedSource(reference)
             if data == nil, let candidate = candidates[reference.sha256],
                candidate.byteCount == reference.byteCount {
-                reference = candidate
-                data = try? LocalProjectStore.readVerifiedSource(candidate)
+                reference = reference.moved(to: candidate)
+                data = try? LocalProjectStore.readVerifiedSource(reference)
             }
-            guard let data, let original = Presets.loadOrientedImage(data: data) else {
+            guard let data else {
+                unavailable.append(record.source.url.lastPathComponent)
+                continue
+            }
+            let original: CGImage
+            if let recipe = reference.rawDevelopment {
+                do {
+                    original = try RAWPhotoDevelopment.restore(data, recipe: recipe)
+                } catch {
+                    throw RecentProjectIssue.rawDecode(reference.url.lastPathComponent, error.localizedDescription)
+                }
+            } else if let image = Presets.loadOrientedImage(data: data) {
+                // Existing checkpoints without a RAW recipe keep their old decoder;
+                // upgrading an original must not silently move protection regions.
+                original = image
+            } else {
                 unavailable.append(record.source.url.lastPathComponent)
                 continue
             }
@@ -306,12 +325,23 @@ final class ProjectCheckpointWorker: @unchecked Sendable {
 
     func capture(_ url: URL) throws -> PhotoItem {
         let capture = try LocalProjectStore.captureSourceWithData(url)
-        guard let image = Presets.loadOrientedImage(data: capture.data) else {
-            throw RecentProjectIssue.decode(url.lastPathComponent)
+        var reference = capture.reference
+        let image: CGImage
+        do {
+            if let raw = try RAWPhotoDevelopment.developIfRAW(capture.data, named: url) {
+                reference.rawDevelopment = raw.recipe
+                image = raw.image
+            } else if let raster = Presets.loadOrientedImage(data: capture.data) {
+                image = raster
+            } else {
+                throw RecentProjectIssue.decode(url.lastPathComponent)
+            }
+        } catch let error as RAWPhotoDevelopment.Issue {
+            throw RecentProjectIssue.rawDecode(url.lastPathComponent, error.localizedDescription)
         }
         let preview = AppModel.downscale(image, maxDim: 1600)
         let thumb = AppModel.downscale(image, maxDim: 160)
-        return PhotoItem(url: capture.reference.url, sourceReference: capture.reference,
+        return PhotoItem(url: reference.url, sourceReference: reference,
                          fileName: url.lastPathComponent, originalSourceImage: image, sourceImage: image,
                          previewSource: preview, thumbnail: thumb, renderedPreview: nil,
                          stats: Presets.analyzeStats(thumb))
@@ -389,7 +419,7 @@ extension AppModel {
             var missing: [String] = []
             for url in urls {
                 do { captured.append(try worker.capture(url)) }
-                catch { missing.append(url.lastPathComponent) }
+                catch { missing.append(error.localizedDescription) }
             }
             DispatchQueue.main.async {
                 self.pendingProjectImports -= 1
@@ -406,7 +436,12 @@ extension AppModel {
                     for id in ids { self.analyzePhoto(id: id) }
                 }
                 if !missing.isEmpty {
-                    self.projectSaveLabel = "가져오지 못한 사진 \(missing.count)장 · \(missing.prefix(3).joined(separator: ", "))"
+                    self.status = "가져오지 못한 사진 \(missing.count)장 · \(missing.prefix(2).joined(separator: " / "))"
+                } else {
+                    let rawCount = captured.filter { $0.sourceReference?.rawDevelopment != nil }.count
+                    if rawCount > 0 {
+                        self.status = "RAW \(rawCount)장 현상 · 원본은 그대로, 편집·내보내기는 RGB 8비트"
+                    }
                 }
             }
         }
