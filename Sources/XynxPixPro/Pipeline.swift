@@ -21,6 +21,7 @@ struct PipelineParams {
     var bgImage: CGImage? = nil                 // optional custom replacement background (bgReplaceMode==3)
     var crop: CropTransform = CropTransform()   // non-destructive crop / rotate / flip
     var protectedFaceIndices: Set<Int> = []     // photo-local detection slots, never identities
+    var manualProtectionRegions: [ManualProtectionRegion] = [] // source raster, not detector slots
     var identitySafe = false                    // mild, constrained natural profile
     var split: Float = 0
     var showOriginal: Bool = false
@@ -162,12 +163,24 @@ final class Pipeline {
                  cache: FaceROICache,
                  params requested: PipelineParams = PipelineParams(),
                  faceEnabled: Bool = true) throws -> CGImage {
-        let protection = try requested.protectedFaceIndices.sorted().map { index in
+        let manual = requested.manualProtectionRegions
+        guard manual.count <= ManualProtectionRegion.limit,
+              Set(manual.map(\.id)).count == manual.count else {
+            throw MetalRendererError.pipeline("수동 보호 영역의 개수나 식별자가 잘못되었습니다. 영역을 다시 지정해 주세요.")
+        }
+        var protection = try requested.protectedFaceIndices.sorted().map { index in
             guard let region = PeopleProtection.region(index, in: cache) else {
                 throw MetalRendererError.pipeline("보호할 인물 위치를 확인할 수 없습니다. 인물을 다시 검토해 주세요.")
             }
             return region
         }
+        let manualProtection = try manual.map { item in
+            guard let region = PeopleProtection.region(item) else {
+                throw MetalRendererError.pipeline("수동 보호 영역을 확인할 수 없습니다. 영역을 다시 지정해 주세요.")
+            }
+            return region
+        }
+        protection += manualProtection
         let params = PeopleProtection.effectiveParams(requested)
         let w = image.width, h = image.height
         guard max(w, h) <= MetalRenderer.maxTextureDimension else {
@@ -322,8 +335,9 @@ final class Pipeline {
                  params: PipelineParams = PipelineParams(),
                  masks: MaskTextures? = nil) throws -> CGImage {
         if let masks {
-            guard params.protectedFaceIndices.isEmpty, !params.identitySafe else {
-                throw MetalRendererError.pipeline("인물 보호에는 사진별 분석 캐시가 필요합니다.")
+            guard params.protectedFaceIndices.isEmpty, params.manualProtectionRegions.isEmpty,
+                  !params.identitySafe else {
+                throw MetalRendererError.pipeline("보호 영역은 일반 사진 렌더 경로에서만 적용할 수 있습니다.")
             }
             // Explicit pre-supplied MaskTextures bypass cache rasterization
             let w = image.width, h = image.height
@@ -342,7 +356,16 @@ final class Pipeline {
                 showOriginal: params.showOriginal, seed: params.seed)
             return try Pipeline.rgbaToCG(outRGBA, width: w, height: h, colorSpace: space)
         }
-        let cache = try prepareCache(image, detector: detector)
+        let cache: FaceROICache
+        do {
+            cache = try prepareCache(image, detector: detector)
+        } catch {
+            // A manually marked rectangle is valid even without a working detector.
+            // Never use this fallback for protection tied to a requested detector slot.
+            guard !params.manualProtectionRegions.isEmpty, params.protectedFaceIndices.isEmpty else { throw error }
+            cache = FaceROICache()
+        }
+        defer { evictCache(cache.id) }
         return try process(image, cache: cache, params: params, faceEnabled: true)
     }
 

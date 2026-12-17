@@ -3,6 +3,45 @@
 import CoreGraphics
 import Foundation
 
+/// A user-marked rectangle in the upright source raster, before output crop or rotation.
+struct ManualProtectionRegion: Identifiable, Codable, Equatable, Sendable {
+    static let limit = 32
+    static let minimumSide = 0.005
+
+    let id: UUID
+    private let x: Double, y: Double, width: Double, height: Double
+    var unitRect: CGRect { CGRect(x: x, y: y, width: width, height: height) }
+
+    init?(id: UUID = UUID(), unitRect: CGRect) {
+        let x = Double(unitRect.origin.x), y = Double(unitRect.origin.y)
+        let width = Double(unitRect.size.width), height = Double(unitRect.size.height)
+        guard [x, y, width, height].allSatisfy({ $0.isFinite }),
+              x >= 0, y >= 0, width >= Self.minimumSide, height >= Self.minimumSide,
+              x + width <= 1, y + height <= 1 else { return nil }
+        self.id = id
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, x, y, width, height }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try values.decode(UUID.self, forKey: .id)
+        let rect = CGRect(x: try values.decode(Double.self, forKey: .x),
+                          y: try values.decode(Double.self, forKey: .y),
+                          width: try values.decode(Double.self, forKey: .width),
+                          height: try values.decode(Double.self, forKey: .height))
+        guard let safe = Self(id: id, unitRect: rect) else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath,
+                                                     debugDescription: "Invalid manual source protection rectangle"))
+        }
+        self = safe
+    }
+}
+
 enum PeopleProtection {
     struct Region {
         let inner: CGRect
@@ -32,6 +71,15 @@ enum PeopleProtection {
         let inner = CGRect(x: left - width * 0.16, y: top - height * 0.25,
                            width: width * 1.32, height: height * 1.43)
         let outer = inner.insetBy(dx: -width * 0.15, dy: -height * 0.15)
+        return Region(inner: inner, outer: outer)
+    }
+
+    static func region(_ manual: ManualProtectionRegion) -> Region? {
+        guard let valid = ManualProtectionRegion(id: manual.id, unitRect: manual.unitRect) else { return nil }
+        let inner = valid.unitRect
+        // Full source pixels inside the rectangle. Fade only outside, clipped
+        // by the raster at the photo edge, exactly like a detected region.
+        let outer = inner.insetBy(dx: -inner.width * 0.15, dy: -inner.height * 0.15)
         return Region(inner: inner, outer: outer)
     }
 
@@ -111,7 +159,7 @@ enum PeopleProtection {
             p.pyramidBlemish = 0
             p.bgImage = nil
         }
-        if !requested.protectedFaceIndices.isEmpty {
+        if !requested.protectedFaceIndices.isEmpty || !requested.manualProtectionRegions.isEmpty {
             // Mesh displacement and whole-subject mattes cannot safely be attributed
             // to one person. Don't run them on this photo while protection is active.
             p.facesWarp = []

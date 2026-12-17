@@ -245,6 +245,7 @@ struct EditSnapshot: Identifiable, Equatable {
     var backgroundName: String? = nil
     var identitySafe = false
     var protectedFaceIndices: Set<Int> = []
+    var manualProtectionRegions: [ManualProtectionRegion] = []
     var protectionLayout: PhotoFaceLayout? = nil
     var protectionNeedsReview = false
 
@@ -254,6 +255,7 @@ struct EditSnapshot: Identifiable, Equatable {
         lhs.backgroundName == rhs.backgroundName &&
         lhs.identitySafe == rhs.identitySafe &&
         lhs.protectedFaceIndices == rhs.protectedFaceIndices &&
+        lhs.manualProtectionRegions == rhs.manualProtectionRegions &&
         lhs.protectionLayout == rhs.protectionLayout &&
         lhs.protectionNeedsReview == rhs.protectionNeedsReview &&
         lhs.globals == rhs.globals &&
@@ -286,6 +288,7 @@ struct PhotoItem: Identifiable {
     var analysisRequestID = UUID()
     var identitySafe = false
     var protectedFaceIndices: Set<Int> = []
+    var manualProtectionRegions: [ManualProtectionRegion] = []
     var protectionLayout: PhotoFaceLayout? = nil
     var protectionNeedsReview = false
     var heldForDelivery = false
@@ -320,6 +323,8 @@ struct PhotoItem: Identifiable {
 
     var faceCount: Int { roiCache.faces.count }
     var hasSegmentation: Bool { roiCache.segmentation != nil }
+    var hasFaceProtection: Bool { !protectedFaceIndices.isEmpty || !manualProtectionRegions.isEmpty }
+    var canEditSourceProtection: Bool { sourceImage === originalSourceImage && sourceReference != nil }
     var hasFaceParsing: Bool { roiCache.hasFaceParsing }
     var hasBodySkin: Bool { !(roiCache.segmentation?.bodySkin.isEmpty ?? true) }
     var isEdited: Bool {
@@ -482,6 +487,9 @@ final class AppModel: ObservableObject {
     @Published var projectBusy = true
     @Published var projectRestoreBlocked = false
     @Published var projectLoadingPhotos = false
+    /// A region editing action always references this original photo, not whatever
+    /// happens to become active during a drop, keyboard navigation or project change.
+    @Published private(set) var protectionEditorPhotoID: UUID? = nil
 
     let projectQueue = DispatchQueue(label: "pro.xynxpix.project", qos: .utility)
     let projectCheckpointWorker = ProjectCheckpointWorker()
@@ -564,6 +572,7 @@ final class AppModel: ObservableObject {
 
     func removePhoto(_ id: UUID) {
         guard let idx = photos.firstIndex(where: { $0.id == id }) else { return }
+        if protectionEditorPhotoID == id { closeProtectionEditor() }
         let removed = photos.remove(at: idx)
         queueProjectCheckpoint()
         if activePhotoID == id { generation += 1 }
@@ -588,6 +597,7 @@ final class AppModel: ObservableObject {
 
     func selectPhoto(_ id: UUID) {
         guard activePhotoID != id else { return }
+        if protectionEditorPhotoID != nil { closeProtectionEditor() }
         activePhotoID = id
         queueProjectCheckpoint()
         resetZoom()
@@ -644,7 +654,8 @@ final class AppModel: ObservableObject {
             masterStrength: p.masterStrength, disabledSections: p.disabledSections,
             crop: p.crop, source: p.sourceImage, background: p.customBgImage,
             backgroundName: p.customBgName, identitySafe: p.identitySafe,
-            protectedFaceIndices: p.protectedFaceIndices, protectionLayout: p.protectionLayout,
+            protectedFaceIndices: p.protectedFaceIndices, manualProtectionRegions: p.manualProtectionRegions,
+            protectionLayout: p.protectionLayout,
             protectionNeedsReview: p.protectionNeedsReview)
     }
 
@@ -679,6 +690,10 @@ final class AppModel: ObservableObject {
     }
 
     private func applySnapshot(_ s: EditSnapshot, at idx: Int) {
+        let manualChanged = photos[idx].manualProtectionRegions != s.manualProtectionRegions
+        let automaticChanged = photos[idx].protectedFaceIndices != s.protectedFaceIndices ||
+            photos[idx].protectionLayout != s.protectionLayout ||
+            photos[idx].protectionNeedsReview != s.protectionNeedsReview
         if let src = s.source, src !== photos[idx].sourceImage {
             replaceWorkingImage(src, at: idx)
         }
@@ -694,9 +709,16 @@ final class AppModel: ObservableObject {
         photos[idx].customBgImage = s.background
         photos[idx].customBgName = s.backgroundName
         photos[idx].identitySafe = s.identitySafe
-        photos[idx].protectedFaceIndices = s.protectedFaceIndices
-        photos[idx].protectionLayout = s.protectionLayout
-        photos[idx].protectionNeedsReview = s.protectionNeedsReview
+        let sameOriginal = photos[idx].canEditSourceProtection
+        let validAutomatic = s.protectedFaceIndices.isEmpty || !photos[idx].isAnalyzed ||
+            (s.protectionLayout == PhotoFaceLayout(cache: photos[idx].roiCache) &&
+             s.protectedFaceIndices.allSatisfy { PeopleProtection.canProtect($0, in: photos[idx].roiCache) })
+        photos[idx].protectedFaceIndices = sameOriginal && validAutomatic ? s.protectedFaceIndices : []
+        photos[idx].manualProtectionRegions = sameOriginal ? s.manualProtectionRegions : []
+        photos[idx].protectionLayout = photos[idx].protectedFaceIndices.isEmpty ? nil : s.protectionLayout
+        photos[idx].protectionNeedsReview = s.protectionNeedsReview || !validAutomatic ||
+            (!sameOriginal && (!s.manualProtectionRegions.isEmpty || !s.protectedFaceIndices.isEmpty))
+        if manualChanged || automaticChanged { invalidateProtectionApproval(at: idx) }
         queueProjectCheckpoint()
         photos[idx].selectedFaceIndex = min(photos[idx].selectedFaceIndex, max(0, photos[idx].facesRetouch.count - 1))
         scheduleRender()
@@ -709,10 +731,12 @@ final class AppModel: ObservableObject {
         if img !== photos[idx].originalSourceImage {
             photos[idx].identitySafe = false
         }
-        if !photos[idx].protectedFaceIndices.isEmpty {
+        if photos[idx].hasFaceProtection {
             photos[idx].protectionNeedsReview = true
             photos[idx].protectedFaceIndices = []
+            photos[idx].manualProtectionRegions = []
             photos[idx].protectionLayout = nil
+            invalidateProtectionApproval(at: idx)
         }
         photos[idx].isAnalyzed = false
         photos[idx].analysisSucceeded = false
@@ -1580,7 +1604,8 @@ final class AppModel: ObservableObject {
     /// and return cleanly to the main Retouch workspace.
     func aiLabApplyToPhoto() {
         guard let idx = activeIndex, let mask = aiLabMask else { return }
-        guard photos[idx].protectedFaceIndices.isEmpty && !photos[idx].identitySafe else {
+        guard !photos[idx].hasFaceProtection, !photos[idx].protectionNeedsReview,
+              !photos[idx].identitySafe else {
             status = "얼굴 보호 또는 자연 보정이 적용된 사진에는 배경을 합성할 수 없습니다."
             return
         }
@@ -1604,7 +1629,8 @@ final class AppModel: ObservableObject {
                 self.aiLabRendering = false
                 guard let baked, let curIdx = self.photos.firstIndex(where: { $0.id == targetID }),
                       self.photos[curIdx].sourceImage === fullSrc,
-                      self.photos[curIdx].protectedFaceIndices.isEmpty,
+                      !self.photos[curIdx].hasFaceProtection,
+                      !self.photos[curIdx].protectionNeedsReview,
                       !self.photos[curIdx].identitySafe else {
                     self.status = "AI Lab 합성에 실패했습니다"
                     return
@@ -1846,8 +1872,10 @@ final class AppModel: ObservableObject {
         photos[idx].customBgName = nil
         photos[idx].identitySafe = false
         photos[idx].protectedFaceIndices = []
+        photos[idx].manualProtectionRegions = []
         photos[idx].protectionLayout = nil
         photos[idx].protectionNeedsReview = false
+        invalidateProtectionApproval(at: idx)
         showOriginal = false
         pushHistory("전체 초기화")
         scheduleRender()
@@ -1920,6 +1948,7 @@ final class AppModel: ObservableObject {
                     self.photos[curIdx].protectedFaceIndices = []
                     self.photos[curIdx].protectionLayout = nil
                     self.photos[curIdx].protectionNeedsReview = true
+                    self.invalidateProtectionApproval(at: curIdx)
                     self.queueProjectCheckpoint()
                 }
                 let count = max(1, builtCache.faces.count)
@@ -1970,7 +1999,8 @@ final class AppModel: ObservableObject {
     }
 
     var canApproveDelivery: Bool {
-        guard let photo = activePhoto, photo.isAnalyzed, photo.sourceReference != nil,
+        guard protectionEditorPhotoID == nil,
+              let photo = activePhoto, photo.isAnalyzed, photo.sourceReference != nil,
               !photo.protectionNeedsReview, !showOriginal, !compareSplitOn, !isRendering,
               photo.renderedPreview != nil, let preview = photo.previewStamp else { return false }
         return preview == deliveryStamp(for: photo)
@@ -2015,11 +2045,28 @@ final class AppModel: ObservableObject {
         scheduleRender()
     }
 
+    func openProtectionEditor() {
+        guard let photo = activePhoto, photo.canEditSourceProtection else {
+            status = "원본에 연결된 사진에서만 얼굴 보호를 지정할 수 있습니다. 합성 전 원본으로 돌아가세요."
+            return
+        }
+        protectionEditorPhotoID = photo.id
+    }
+
+    func closeProtectionEditor() {
+        protectionEditorPhotoID = nil
+    }
+
     func protectFace(_ index: Int) {
-        guard let i = activeIndex, photos[i].analysisSucceeded,
-              photos[i].sourceImage === photos[i].originalSourceImage,
+        guard let id = activePhotoID else { return }
+        protectFace(index, in: id)
+    }
+
+    func protectFace(_ index: Int, in photoID: UUID) {
+        guard photoID == activePhotoID, let i = activeIndex, photos[i].analysisSucceeded,
+              photos[i].canEditSourceProtection,
               PeopleProtection.canProtect(index, in: photos[i].roiCache) else {
-            status = "유효한 얼굴 위치가 없는 사진이나 합성된 사진에는 얼굴 보호를 적용할 수 없습니다."
+            status = "현재 원본의 유효한 얼굴 위치를 확인할 수 없습니다. 수동 영역을 사용할 수 있습니다."
             return
         }
         if photos[i].protectedFaceIndices.contains(index) {
@@ -2029,18 +2076,67 @@ final class AppModel: ObservableObject {
         }
         photos[i].protectionLayout = photos[i].protectedFaceIndices.isEmpty ? nil : PhotoFaceLayout(cache: photos[i].roiCache)
         photos[i].protectionNeedsReview = false
-        pushHistory("얼굴 보호 변경")
+        finishProtectionEdit("자동 얼굴 보호 변경", at: i)
+    }
+
+    /// Original top-left coordinates, independent of the display's zoom, crop,
+    /// or the detector/analyzer's face count. An edit replaces only its own UUID.
+    @discardableResult
+    func saveManualProtection(in photoID: UUID, id: UUID? = nil, unitRect: CGRect) -> Bool {
+        guard protectionEditorPhotoID == photoID, activePhotoID == photoID, let i = activeIndex,
+              photos[i].canEditSourceProtection else {
+            status = "보호 영역을 추가할 원본이 바뀌었습니다. 해당 사진의 보호 편집기를 다시 여세요."
+            return false
+        }
+        guard let region = ManualProtectionRegion(id: id ?? UUID(), unitRect: unitRect) else {
+            status = "사진 안에 충분한 크기로 보호 영역을 다시 지정하세요."
+            return false
+        }
+        if let id {
+            guard let regionIndex = photos[i].manualProtectionRegions.firstIndex(where: { $0.id == id }) else {
+                status = "수정할 영역이 이미 제거됐습니다."
+                return false
+            }
+            if photos[i].manualProtectionRegions[regionIndex] == region { return true }
+            photos[i].manualProtectionRegions[regionIndex] = region
+        } else {
+            guard photos[i].manualProtectionRegions.count < ManualProtectionRegion.limit else {
+                status = "이 사진에 수동 보호 영역을 더 추가할 수 없습니다."
+                return false
+            }
+            photos[i].manualProtectionRegions.append(region)
+        }
+        finishProtectionEdit(id == nil ? "수동 얼굴 보호 추가" : "수동 얼굴 보호 수정", at: i)
+        return true
+    }
+
+    func removeManualProtection(in photoID: UUID, id: UUID) {
+        guard protectionEditorPhotoID == photoID, activePhotoID == photoID, let i = activeIndex,
+              let j = photos[i].manualProtectionRegions.firstIndex(where: { $0.id == id }) else { return }
+        photos[i].manualProtectionRegions.remove(at: j)
+        finishProtectionEdit("수동 얼굴 보호 제거", at: i)
+    }
+
+    private func invalidateProtectionApproval(at i: Int) {
+        photos[i].approval = nil
+        photos[i].wasApprovedBeforeRestore = false
+        photos[i].previewStamp = nil
+    }
+
+    private func finishProtectionEdit(_ label: String, at i: Int) {
+        invalidateProtectionApproval(at: i)
+        pushHistory(label, at: i)
+        queueProjectCheckpoint()
         scheduleRender()
     }
 
-    /// Explicit release of a protection request that could not be remapped.
+    /// Release unmatched detector slots only. Source-anchored manual regions stay.
     func acknowledgeProtectionReview() {
         guard let i = activeIndex, photos[i].protectionNeedsReview else { return }
         photos[i].protectedFaceIndices = []
         photos[i].protectionLayout = nil
         photos[i].protectionNeedsReview = false
-        pushHistory("이전 얼굴 보호 해제")
-        scheduleRender()
+        finishProtectionEdit("이전 자동 얼굴 보호 해제", at: i)
     }
 
     /// Apply a subtle, photo-local recipe only to visible, unheld draft photos.
@@ -2070,7 +2166,8 @@ final class AppModel: ObservableObject {
     var canExportCurrent: Bool { activePhoto.map(deliveryApproved) ?? false }
     var deliveryTargetCount: Int { exportIsBatch ? approvedVisibleCount : (canExportCurrent ? 1 : 0) }
     var deliveryCanStart: Bool {
-        guard !deliveryInProgress, let plan = frozenDelivery, !plan.entries.isEmpty else { return false }
+        guard protectionEditorPhotoID == nil, !deliveryInProgress,
+              let plan = frozenDelivery, !plan.entries.isEmpty else { return false }
         return plan.entries.allSatisfy { entry in deliveryResults.contains { $0.id == entry.id && $0.state == .ready } }
     }
     var deliveryCanRetry: Bool {
@@ -2078,6 +2175,7 @@ final class AppModel: ObservableObject {
     }
 
     func openExportSheet(batch: Bool) {
+        guard protectionEditorPhotoID == nil else { return }
         guard !deliveryInProgress else { showDeliveryResults = true; return }
         exportIsBatch = batch
         exportKeepOriginalMetadata = false
@@ -2085,7 +2183,7 @@ final class AppModel: ObservableObject {
     }
 
     func executeExport() {
-        guard !deliveryInProgress else { return }
+        guard protectionEditorPhotoID == nil, !deliveryInProgress else { return }
         let approved: [PhotoItem]
         if exportIsBatch {
             approved = filteredPhotos.filter(deliveryApproved)
@@ -2279,6 +2377,8 @@ final class AppModel: ObservableObject {
         if !photo.protectionNeedsReview {
             p.protectedFaceIndices = photo.protectedFaceIndices
         }
+        // Manual source regions do not depend on the current detector layout.
+        p.manualProtectionRegions = photo.manualProtectionRegions
         p.identitySafe = photo.identitySafe
 
         let master = max(0, min(1, photo.masterStrength / 100))

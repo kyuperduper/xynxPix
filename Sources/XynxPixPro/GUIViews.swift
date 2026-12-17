@@ -125,6 +125,14 @@ struct ContentView: View {
         .sheet(isPresented: $model.showDeliveryResults) {
             DeliveryResultsSheet().environmentObject(model)
         }
+        .sheet(isPresented: Binding(
+            get: { model.protectionEditorPhotoID != nil },
+            set: { if !$0 { model.closeProtectionEditor() } }
+        )) {
+            if let id = model.protectionEditorPhotoID {
+                FaceProtectionEditor(photoID: id).id(id).environmentObject(model)
+            }
+        }
     }
 
     private func handleFileDrop(_ providers: [NSItemProvider]) -> Bool {
@@ -754,6 +762,25 @@ private struct StudioCanvasViewport: View {
                             }
                         }
 
+                        if model.showFaceOverlay && photo.crop.isIdentity && model.canvasTool != .heal {
+                            ForEach(Array(photo.manualProtectionRegions.enumerated()), id: \.element.id) { index, region in
+                                let box = region.unitRect
+                                RoundedRectangle(cornerRadius: 5)
+                                    .strokeBorder(.orange, style: StrokeStyle(lineWidth: 2, dash: [5, 3]))
+                                    .overlay(alignment: .topLeading) {
+                                        Text("직접 \(index + 1) · 보호")
+                                            .font(.caption2.weight(.bold)).foregroundStyle(.white)
+                                            .padding(.horizontal, 5).padding(.vertical, 2)
+                                            .background(.black.opacity(0.76), in: Capsule())
+                                            .fixedSize()
+                                    }
+                                    .frame(width: box.width * activeRect.width, height: box.height * activeRect.height)
+                                    .position(x: activeRect.minX + box.midX * activeRect.width,
+                                              y: activeRect.minY + box.midY * activeRect.height)
+                                    .allowsHitTesting(false).accessibilityHidden(true)
+                            }
+                        }
+
                         // Interactive Spot Healing Overlay + Live Brush Hover Ring
                         if model.canvasTool == .heal {
                             ForEach(Array(photo.healSpots.enumerated()), id: \.offset) { _, s in
@@ -940,7 +967,20 @@ private struct StudioCanvasViewport: View {
                     Spacer()
                     if let p = model.activePhoto {
                         HStack(spacing: 6) {
-                            if p.faceCount > 0 {
+                            if p.sourceImage === p.originalSourceImage {
+                                Button { model.openProtectionEditor() } label: {
+                                    Image(systemName: "lock.shield")
+                                        .font(.caption)
+                                        .foregroundStyle(p.manualProtectionRegions.isEmpty && p.protectedFaceIndices.isEmpty
+                                                         ? .white : StudioTheme.accentGold)
+                                        .frame(width: 28, height: 26)
+                                        .background(StudioTheme.barBg.opacity(0.9), in: RoundedRectangle(cornerRadius: 6))
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("얼굴 보호 편집")
+                                .help("감지한 얼굴을 선택하거나 놓친 얼굴을 원본 위에서 직접 지정")
+                            }
+                            if p.crop.isIdentity && (p.faceCount > 0 || !p.manualProtectionRegions.isEmpty) {
                                 Button { model.showFaceOverlay.toggle() } label: {
                                     Image(systemName: "person.viewfinder")
                                         .font(.caption)
@@ -2728,23 +2768,32 @@ private struct DeliveryReviewInspector: View {
             HStack {
                 Text("얼굴 보호").font(.caption.weight(.semibold))
                 Spacer()
-                if photo.crop.isIdentity && photo.faceCount > 0 {
-                    Button(model.showFaceOverlay ? "번호 숨기기" : "얼굴 번호 표시") {
+                if photo.crop.isIdentity && (photo.faceCount > 0 || !photo.manualProtectionRegions.isEmpty) {
+                    Button(model.showFaceOverlay ? "영역 숨기기" : "보호 영역 표시") {
                         model.canvasTool = .hand
                         model.showFaceOverlay.toggle()
                     }
                     .controlSize(.small)
                 }
             }
-            Text("선택한 얼굴 주변에 보정을 적용하지 않습니다. 몸 전체나 다른 사진 속 같은 사람을 보호하는 기능은 아닙니다.")
+            Button { model.openProtectionEditor() } label: {
+                Label("얼굴 보호 편집…", systemImage: "person.crop.rectangle")
+            }
+            .disabled(photo.sourceImage !== photo.originalSourceImage)
+            .help("원본 사진 위에서 감지한 얼굴을 선택하거나 놓친 얼굴의 영역을 직접 지정합니다.")
+            if !photo.manualProtectionRegions.isEmpty {
+                Label("직접 지정한 영역 \(photo.manualProtectionRegions.count)개", systemImage: "rectangle.dashed")
+                    .font(.caption2).foregroundStyle(.orange)
+            }
+            Text("선택한 얼굴 주변에 보정을 적용하지 않습니다. 감지하지 못한 얼굴은 직접 영역을 지정하세요. 몸 전체나 다른 사진 속 같은 사람을 보호하는 기능은 아닙니다.")
                 .font(.caption2).foregroundStyle(StudioTheme.textMuted)
             if photo.protectionNeedsReview {
                 Label("이전 얼굴 보호를 다시 지정해야 합니다.", systemImage: "exclamationmark.triangle")
                     .font(.caption2).foregroundStyle(.orange)
                 Button("화면 보고 보호 다시 설정…") { confirmProtectionReset = true }
             }
-            if !photo.crop.isIdentity && photo.faceCount > 0 {
-                Text("크롭·회전이 적용된 상태에서는 얼굴 번호의 위치를 표시하지 않습니다.")
+            if !photo.crop.isIdentity && (photo.faceCount > 0 || !photo.manualProtectionRegions.isEmpty) {
+                Text("크롭·회전 후에는 편집 창의 원본에서 영역을 표시합니다.")
                     .font(.caption2).foregroundStyle(StudioTheme.textMuted)
             }
             if photo.faceCount > 0 {

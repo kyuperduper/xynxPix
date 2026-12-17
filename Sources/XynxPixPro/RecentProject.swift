@@ -59,6 +59,8 @@ private struct RecentEdit: Codable {
     var backgroundName: String?
     var identitySafe: Bool
     var protectedFaces: Set<Int>
+    // Absent in version-1 checkpoints written before manual protection.
+    var manualProtectionRegions: [ManualProtectionRegion]?
     var layout: PhotoFaceLayout?
     var needsProtectionReview: Bool
 
@@ -78,12 +80,13 @@ private struct RecentEdit: Codable {
         backgroundName = snapshot.backgroundName
         identitySafe = snapshot.identitySafe
         protectedFaces = snapshot.protectedFaceIndices
+        manualProtectionRegions = snapshot.manualProtectionRegions.isEmpty ? nil : snapshot.manualProtectionRegions
         layout = snapshot.protectionLayout
         needsProtectionReview = snapshot.protectionNeedsReview
     }
 
     func snapshot(source: CGImage, background: CGImage?) -> EditSnapshot {
-        EditSnapshot(
+        var snapshot = EditSnapshot(
             label: label, globals: globals, facesRetouch: retouch, facesWarp: warp,
             healSpots: spots.map { HealSpot(x: $0.x, y: $0.y, radius: $0.radius) },
             pyramidBlemish: blemish, removeMoles: moles, masterStrength: strength,
@@ -92,6 +95,8 @@ private struct RecentEdit: Codable {
             protectedFaceIndices: protectedFaces, protectionLayout: layout,
             protectionNeedsReview: needsProtectionReview
         )
+        snapshot.manualProtectionRegions = manualProtectionRegions ?? []
+        return snapshot
     }
 }
 
@@ -102,16 +107,27 @@ struct ProjectPhotoInput {
 }
 
 private enum RecentProjectIssue: LocalizedError {
-    case missingSource(String), decode(String), version, unresolved([String])
+    case missingSource(String), decode(String), invalidProtection(String), version, unresolved([String])
 
     var errorDescription: String? {
         switch self {
         case .missingSource(let name): return "\(name): 원본을 확인할 수 없습니다."
         case .decode(let name): return "\(name): 이미지 파일을 열 수 없습니다."
+        case .invalidProtection(let name):
+            return "\(name): 저장된 수동 보호 영역을 원본에 안전하게 적용할 수 없습니다."
         case .version: return "지원하지 않는 최근 작업 형식입니다."
         case .unresolved(let names):
             return "원본이 없거나 내용이 바뀐 사진 \(names.count)장: \(names.prefix(3).joined(separator: ", "))"
         }
+    }
+}
+
+private func validateManualProtection(_ regions: [ManualProtectionRegion], originalOnly: Bool, name: String) throws {
+    guard !regions.isEmpty else { return }
+    guard originalOnly, regions.count <= ManualProtectionRegion.limit,
+          Set(regions.map(\.id)).count == regions.count,
+          regions.allSatisfy({ PeopleProtection.region($0) != nil }) else {
+        throw RecentProjectIssue.invalidProtection(name)
     }
 }
 
@@ -132,8 +148,9 @@ final class ProjectCheckpointWorker: @unchecked Sendable {
             nextMedia[key] = (image, value)
             return value
         }
-        func encode(_ snapshot: EditSnapshot, original: CGImage) throws -> RecentEdit {
+        func encode(_ snapshot: EditSnapshot, original: CGImage, name: String) throws -> RecentEdit {
             let baked = snapshot.source === original ? nil : snapshot.source
+            try validateManualProtection(snapshot.manualProtectionRegions, originalOnly: baked == nil, name: name)
             return RecentEdit(snapshot, sourceAsset: try assetID(baked),
                               backgroundAsset: try assetID(snapshot.background))
         }
@@ -142,8 +159,8 @@ final class ProjectCheckpointWorker: @unchecked Sendable {
             guard let source = photo.sourceReference else { throw RecentProjectIssue.missingSource(photo.fileName) }
             return RecentPhoto(
                 id: photo.id, source: source,
-                current: try encode(input.current, original: photo.originalSourceImage),
-                history: try photo.history.map { try encode($0, original: photo.originalSourceImage) },
+                current: try encode(input.current, original: photo.originalSourceImage, name: photo.fileName),
+                history: try photo.history.map { try encode($0, original: photo.originalSourceImage, name: photo.fileName) },
                 cursor: photo.historyIndex, rating: photo.rating, flagged: photo.flagged,
                 held: photo.heldForDelivery, wasApproved: input.approved
             )
@@ -187,7 +204,12 @@ final class ProjectCheckpointWorker: @unchecked Sendable {
                 continue
             }
             func decode(_ edit: RecentEdit) throws -> EditSnapshot {
-                try edit.snapshot(source: asset(edit.sourceAsset) ?? original,
+                // The caller has verified the original bytes; a baked edit has a
+                // different raster and must never inherit original-image regions.
+                try validateManualProtection(edit.manualProtectionRegions ?? [],
+                                             originalOnly: edit.sourceAsset == nil,
+                                             name: reference.url.lastPathComponent)
+                return try edit.snapshot(source: asset(edit.sourceAsset) ?? original,
                                   background: asset(edit.backgroundAsset))
             }
             let current = try decode(record.current)
@@ -211,6 +233,7 @@ final class ProjectCheckpointWorker: @unchecked Sendable {
             photo.customBgName = current.backgroundName
             photo.identitySafe = current.identitySafe
             photo.protectedFaceIndices = current.protectedFaceIndices
+            photo.manualProtectionRegions = current.manualProtectionRegions
             photo.protectionLayout = current.protectionLayout
             photo.protectionNeedsReview = current.protectionNeedsReview
             photo.flagged = record.flagged
