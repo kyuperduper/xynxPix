@@ -19,13 +19,14 @@ enum RAWPhotoDevelopment {
     }
 
     enum Issue: LocalizedError {
-        case unsupported, geometry, tooLarge, invalidRecipe, decoderUnavailable, render
+        case unsupported, geometry, tooLarge, fileTooLarge, invalidRecipe, decoderUnavailable, render
 
         var errorDescription: String? {
             switch self {
             case .unsupported: return "이 Mac의 RAW 현상기가 이 파일을 열 수 없습니다. 손상, 카메라·파일 형식 지원 여부를 확인해 주세요."
             case .geometry: return "RAW의 전체 해상도 또는 방향을 확인할 수 없습니다. 미리보기로 대체하지 않았습니다."
             case .tooLarge: return "이 RAW의 크기가 지원 범위(최대 8천만 픽셀)를 넘습니다."
+            case .fileTooLarge: return "512 MiB를 넘는 RAW 원본은 열 수 없습니다."
             case .invalidRecipe: return "저장된 RAW 현상 정보가 맞지 않습니다."
             case .decoderUnavailable: return "이전 작업에 사용한 RAW 현상기가 이 Mac에 없어 복구할 수 없습니다."
             case .render: return "RAW 원본을 현상하지 못했습니다. 내장 JPEG로 대체하지 않았습니다."
@@ -77,11 +78,11 @@ enum RAWPhotoDevelopment {
     }
 
     private static func develop(_ bytes: Data, hint: String?, recipe: Recipe?) throws -> (image: CGImage, recipe: Recipe) {
-        guard Int64(bytes.count) <= maximumBytes else { throw Issue.tooLarge }
+        guard Int64(bytes.count) <= maximumBytes else { throw Issue.fileTooLarge }
         if let recipe {
             guard recipe.schema == 1, !recipe.decoder.isEmpty,
                   (1...8).contains(recipe.orientation),
-                  recipe.identifierHint?.utf8.count ?? 0 <= 128 else { throw Issue.invalidRecipe }
+                  (recipe.identifierHint?.utf8.count ?? 0) <= 128 else { throw Issue.invalidRecipe }
             try validateSize(width: recipe.width, height: recipe.height)
         }
         guard let filter = CIRAWFilter(imageData: bytes, identifierHint: hint),
