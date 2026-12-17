@@ -312,7 +312,7 @@ struct FaceProtectionEditor: View {
 
     private func coordinateEditor(_ photo: PhotoItem) -> some View {
         VStack(alignment: .leading, spacing: 7) {
-            Text("(toolName(draftShape)) (editingID == nil ? "추가" : "편집")")
+            Text("\(toolName(draftShape)) \(editingID == nil ? "추가" : "편집")")
                 .font(.subheadline.weight(.semibold))
             if draftShape != .brush || draftStroke.isEmpty {
                 HStack {
@@ -332,13 +332,13 @@ struct FaceProtectionEditor: View {
                 Slider(value: $radius, in: ManualProtectionRegion.radiusRange) {
                     Text("브러시 크기")
                 }
-                .accessibilityValue("(Int((radius * 200).rounded()))%, 사진 짧은 변 기준 지름")
+                .accessibilityValue("\(Int((radius * 200).rounded()))%, 사진 짧은 변 기준 지름")
             }
             Slider(value: $feather, in: ManualProtectionRegion.featherRange, step: 0.01) {
                 Text("가장자리 부드러움")
             }
-            .accessibilityValue("(Int((feather * 100).rounded()))%")
-            Text("가장자리 (Int((feather * 100).rounded()))% · 영역 안쪽은 원본 유지")
+            .accessibilityValue("\(Int((feather * 100).rounded()))%")
+            Text("가장자리 \(Int((feather * 100).rounded()))% · 영역 안쪽은 원본 유지")
                 .font(.caption2).foregroundStyle(.secondary)
             if saveError || draftRegion == nil {
                 Text(saveError ? "영역을 저장하지 못했습니다. 원본과 사진 상태를 확인하세요." : "사진 안의 유효한 영역을 지정하세요.")
