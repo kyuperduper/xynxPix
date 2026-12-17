@@ -1,0 +1,25 @@
+{
+  "note": "Synthetic normalized coordinates; expected comparisons only, not an execution log.",
+  "raster": {"width": 680, "height": 420, "transform": "upright source; output rotation follows protection"},
+  "legacyRectangle": {
+    "region": {"id": "01000000-0000-0000-0000-000000000001", "x": 0.2, "y": 0.25, "width": 0.4, "height": 0.5},
+    "expected": {"shape": "rectangle", "outsideFeather": 0.15, "checkpointPayloadVersion": 1}
+  },
+  "hardEllipse": {
+    "region": {"id": "01000000-0000-0000-0000-000000000002", "shape": "ellipse", "x": 0.25, "y": 0.30, "width": 0.50, "height": 0.40, "feather": 0.0},
+    "probes": [{"u": 0.5, "v": 0.5, "weight": "equal-to-original"}, {"u": 0.26, "v": 0.31, "weight": "equal-to-normal-render"}]
+  },
+  "softEllipse": {
+    "region": {"id": "01000000-0000-0000-0000-000000000003", "shape": "ellipse", "x": 0.25, "y": 0.30, "width": 0.50, "height": 0.40, "feather": 0.30},
+    "probes": [{"u": 0.5, "v": 0.5, "weight": "equal-to-original"}, {"u": 0.79, "v": 0.50, "weight": "between-original-and-normal-render"}]
+  },
+  "continuousBrush": {
+    "region": {"id": "01000000-0000-0000-0000-000000000004", "shape": "brush", "points": [{"x": 0.2, "y": 0.5}, {"x": 0.8, "y": 0.5}], "radius": 0.05, "feather": 0.30},
+    "expected": {"coreRadiusPixels": 21, "checkpointPayloadVersion": 2},
+    "probes": [{"u": 0.5, "v": 0.50, "weight": "equal-to-original"}, {"u": 0.5, "v": 0.55, "weight": "inspect-at-core-edge"}, {"u": 0.5, "v": 0.565, "weight": "between-original-and-normal-render"}, {"u": 0.5, "v": 0.60, "weight": "equal-to-normal-render"}]
+  },
+  "malformedMixedGeometry": {
+    "region": {"id": "01000000-0000-0000-0000-000000000005", "x": 0.15, "y": 0.25, "width": 0.25, "height": 0.4, "points": [{"x": 0.5, "y": 0.5}], "radius": 0.05},
+    "expected": "reject-checkpoint"
+  }
+}
