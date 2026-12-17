@@ -257,7 +257,7 @@ enum SafeDelivery {
         }, releaseConsumer: { raw in
             if let raw { Unmanaged<Writer>.fromOpaque(raw).release() }
         })
-        guard let consumer = CGDataConsumer(info: context, callbacks: &callbacks) else {
+        guard let consumer = CGDataConsumer(info: context, cbks: &callbacks) else {
             Unmanaged<Writer>.fromOpaque(context).release()
             throw Failure.encode
         }
