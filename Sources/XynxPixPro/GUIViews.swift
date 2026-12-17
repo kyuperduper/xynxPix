@@ -41,6 +41,7 @@ private enum StudioTheme {
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
     @State private var isDropTargeted = false
+    @State private var wantsDeliveryPlan = false
 
     var body: some View {
         Group {
@@ -51,7 +52,20 @@ struct ContentView: View {
                     TopStudioBar()
                     Divider().background(StudioTheme.border)
 
-                    if model.workspaceMode == .library {
+                    ProjectRecoveryBanner()
+                    if model.workspaceMode == .delivery {
+                        HStack(spacing: 0) {
+                            DeliveryReviewLane().frame(width: 252)
+                            Divider()
+                            VStack(spacing: 0) {
+                                StudioCanvasViewport()
+                                Divider()
+                                FilmstripBar().frame(height: 112)
+                            }
+                            Divider()
+                            DeliveryReviewInspector().frame(width: 306)
+                        }
+                    } else if model.workspaceMode == .library {
                         LibraryGridView()
                     } else {
                         HStack(spacing: 0) {
@@ -100,9 +114,16 @@ struct ContentView: View {
             SavePresetSheet()
                 .environmentObject(model)
         }
-        .sheet(isPresented: $model.showExportSheet) {
-            ExportOptionsSheet()
+        .sheet(isPresented: $model.showExportSheet, onDismiss: {
+            guard wantsDeliveryPlan else { return }
+            wantsDeliveryPlan = false
+            model.executeExport()
+        }) {
+            ExportOptionsSheet { wantsDeliveryPlan = true }
                 .environmentObject(model)
+        }
+        .sheet(isPresented: $model.showDeliveryResults) {
+            DeliveryResultsSheet().environmentObject(model)
         }
     }
 
@@ -217,6 +238,10 @@ private struct TopStudioBar: View {
                 ForEach(WorkspaceMode.allCases, id: \.self) { mode in
                     Button {
                         model.workspaceMode = mode
+                        if mode == .delivery {
+                            model.canvasTool = .hand
+                            model.showFaceOverlay = true
+                        }
                     } label: {
                         VStack(spacing: 4) {
                             Text(mode.rawValue)
@@ -254,33 +279,30 @@ private struct TopStudioBar: View {
                 .buttonStyle(.plain)
                 .disabled(model.activePhoto == nil)
 
-                if model.photos.count > 1 {
-                    Menu {
-                        Button("현재 사진 내보내기… (⌘E)") { model.openExportSheet(batch: false) }
-                        Button("전체 \(model.filteredPhotos.count)장 일괄 내보내기… (⇧⌘E)") { model.openExportSheet(batch: true) }
-                    } label: {
-                        Text("내보내기 ▾")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 14).padding(.vertical, 6)
-                            .background(StudioTheme.accentGold, in: RoundedRectangle(cornerRadius: 7))
+                Menu {
+                    Button("현재 승인 사진 내보내기…") { model.openExportSheet(batch: false) }
+                        .disabled(!model.canExportCurrent || model.deliveryInProgress)
+                    Button("필터 내 승인 \(model.approvedVisibleCount)장 내보내기…") { model.openExportSheet(batch: true) }
+                        .disabled(model.approvedVisibleCount == 0 || !model.isReady || model.deliveryInProgress)
+                    Button("검토·출고 열기") {
+                        model.workspaceMode = .delivery
+                        model.canvasTool = .hand
+                        model.showFaceOverlay = true
                     }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                    .disabled(!model.isReady)
-                } else {
-                    Button {
-                        model.openExportSheet(batch: false)
-                    } label: {
-                        Text("내보내기")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 14).padding(.vertical, 6)
-                            .background(StudioTheme.accentGold, in: RoundedRectangle(cornerRadius: 7))
+                    if !model.deliveryResults.isEmpty {
+                        Button(model.deliveryInProgress ? "저장 진행률 보기" : "최근 저장 결과 보기") {
+                            model.showDeliveryResults = true
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .disabled(model.activePhoto == nil || !model.isReady)
+                } label: {
+                    Text("출고 ▾")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 14).padding(.vertical, 6)
+                        .background(StudioTheme.accentGold, in: RoundedRectangle(cornerRadius: 7))
                 }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
             }
         }
         .padding(.leading, 78)
@@ -697,25 +719,27 @@ private struct StudioCanvasViewport: View {
                             )
 
                         // Interactive Clickable Face Bounding Box Overlay (Individual mode or Face Overlay toggle)
-                        if model.canvasTool != .heal && (model.showFaceOverlay || (!photo.applyAllFaces && photo.faceCount > 0)) {
+                        if model.canvasTool != .heal && photo.crop.isIdentity &&
+                            (model.showFaceOverlay || (model.workspaceMode != .delivery && !photo.applyAllFaces && photo.faceCount > 0)) {
                             let bounds = photo.roiCache.faceBounds()
                             ForEach(Array(bounds.enumerated()), id: \.offset) { fi, box in
                                 let isSelectedFace = (!photo.applyAllFaces && photo.selectedFaceIndex == fi)
+                                let isProtected = photo.protectedFaceIndices.contains(fi) && !photo.protectionNeedsReview
+                                let outline = isProtected ? StudioTheme.accentBlue : (isSelectedFace ? StudioTheme.accentGold : Color.white.opacity(0.65))
                                 let rx = activeRect.minX + box.minX * activeRect.width
                                 let ry = activeRect.minY + box.minY * activeRect.height
                                 let rw = box.width * activeRect.width
                                 let rh = box.height * activeRect.height
                                 ZStack(alignment: .topLeading) {
                                     RoundedRectangle(cornerRadius: 6)
-                                        .stroke(isSelectedFace ? StudioTheme.accentGold : Color.white.opacity(0.65),
-                                                style: StrokeStyle(lineWidth: isSelectedFace ? 2.2 : 1.3,
-                                                                   dash: isSelectedFace ? [] : [5, 3]))
-                                    Text("인물 \(fi + 1)")
+                                        .stroke(outline, style: StrokeStyle(lineWidth: isProtected || isSelectedFace ? 2.2 : 1.3,
+                                                                              dash: isProtected || isSelectedFace ? [] : [5, 3]))
+                                    Text(isProtected ? "인물 \(fi + 1) · 보호" : "인물 \(fi + 1)")
                                         .font(.system(size: 10, weight: .bold))
                                         .foregroundStyle(isSelectedFace ? .black : .white)
                                         .padding(.horizontal, 6).padding(.vertical, 2)
-                                        .background(isSelectedFace ? StudioTheme.accentGold : Color.black.opacity(0.72),
-                                                    in: Capsule())
+                                        .background(isProtected ? StudioTheme.accentBlue.opacity(0.7) :
+                                                        (isSelectedFace ? StudioTheme.accentGold : Color.black.opacity(0.72)), in: Capsule())
                                         .offset(x: 4, y: -18)
                                 }
                                 .frame(width: max(20, rw), height: max(20, rh))
@@ -2351,6 +2375,7 @@ private struct LiveHistogramView: View {
 // MARK: - Pro Export Options Sheet (Format, Quality, Resize, Batch)
 
 private struct ExportOptionsSheet: View {
+    let finish: () -> Void
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
 
@@ -2360,11 +2385,11 @@ private struct ExportOptionsSheet: View {
                 Image(systemName: "square.and.arrow.up.on.square")
                     .foregroundStyle(StudioTheme.accentGold)
                 Text(model.exportIsBatch
-                     ? "일괄 내보내기 설정 (\(model.filteredPhotos.count)장)"
-                     : "고해상도 내보내기 설정")
+                     ? "필터 내 승인 \(model.deliveryTargetCount)장"
+                     : "현재 사진 출고 계획")
                     .font(.headline)
                 Spacer()
-                Text("워터마크 없음 · 100% 로컬")
+                Text("승인한 사진만 · 로컬 저장")
                     .font(.caption2)
                     .foregroundStyle(Color.green)
             }
@@ -2406,25 +2431,444 @@ private struct ExportOptionsSheet: View {
                     .textFieldStyle(.roundedBorder).frame(width: 210)
             }
 
+            Toggle("원본의 지원되는 메타데이터 함께 저장", isOn: $model.exportKeepOriginalMetadata)
+                .toggleStyle(.checkbox)
+                .font(.caption)
+            Text(model.exportKeepOriginalMetadata
+                 ? "원본의 위치·기기 정보가 포함될 수 있습니다."
+                 : "공유용 기본값: 원본 위치·촬영 정보 등을 복사하지 않습니다. 사진 속 내용과 파일명은 그대로 노출됩니다.")
+                .font(.caption2).foregroundStyle(model.exportKeepOriginalMetadata ? Color.orange : StudioTheme.textMuted)
+                .fixedSize(horizontal: false, vertical: true)
             Divider()
-
             HStack {
                 Spacer()
                 Button("취소") { dismiss() }
-                Button(model.exportIsBatch ? "폴더 선택 후 일괄 내보내기" : "저장 위치 선택…") {
+                Button("폴더 선택 및 계획 확인…") {
+                    finish()
                     dismiss()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                        model.executeExport()
-                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(StudioTheme.accentGold)
                 .keyboardShortcut(.defaultAction)
+                .disabled(model.deliveryTargetCount == 0 || model.deliveryInProgress)
             }
         }
         .padding(20)
         .frame(width: 400)
     }
 }
+
+// MARK: - Review & delivery
+
+private struct ProjectRecoveryBanner: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        HStack(spacing: 9) {
+            if model.projectBusy {
+                ProgressView().controlSize(.small)
+            } else {
+                Image(systemName: model.projectRestoreBlocked ? "exclamationmark.triangle.fill" : "internaldrive")
+                    .foregroundStyle(model.projectRestoreBlocked ? Color.orange : StudioTheme.textMuted)
+            }
+            Text(model.projectSaveLabel)
+                .font(.caption)
+                .foregroundStyle(model.projectRestoreBlocked ? Color.orange : StudioTheme.textPrimary)
+                .lineLimit(2)
+            Spacer(minLength: 8)
+            if model.projectRestoreBlocked {
+                Button("이전 작업 다시 열기") { model.restoreRecentProject() }
+                Button("원본 다시 연결…") { model.reconnectProjectSources() }
+            } else if !model.photos.isEmpty {
+                Button("지금 저장") { model.saveProjectNow() }
+                    .disabled(!model.canSaveProject)
+            }
+        }
+        .controlSize(.small)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .background(StudioTheme.panelBg)
+    }
+}
+
+private enum ReviewBucket: String, CaseIterable, Identifiable {
+    case todo = "미검토", approved = "승인", held = "보류"
+    var id: Self { self }
+
+    var tint: Color {
+        switch self {
+        case .todo: return StudioTheme.accentGold
+        case .approved: return .green
+        case .held: return .orange
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .todo: return "circle.dashed"
+        case .approved: return "checkmark.circle.fill"
+        case .held: return "pause.circle"
+        }
+    }
+}
+
+private struct DeliveryReviewLane: View {
+    @EnvironmentObject var model: AppModel
+    @State private var bucket: ReviewBucket = .todo
+
+    private func classify(_ photo: PhotoItem) -> ReviewBucket {
+        if model.deliveryApproved(photo) { return .approved }
+        return photo.heldForDelivery ? .held : .todo
+    }
+
+    var body: some View {
+        let shown = model.filteredPhotos
+        let current = shown.filter { classify($0) == bucket }
+        VStack(alignment: .leading, spacing: 12) {
+            Text("검토 대기열").font(.headline)
+            Text("사진 필터: \(model.photoFilter.rawValue) · \(shown.count)장")
+                .font(.caption2).foregroundStyle(StudioTheme.textMuted)
+            Picker("검토 상태", selection: $bucket) {
+                ForEach(ReviewBucket.allCases) { stage in
+                    Text("\(stage.rawValue) \(shown.filter { classify($0) == stage }.count)").tag(stage)
+                }
+            }
+            .labelsHidden().pickerStyle(.segmented)
+            if current.isEmpty {
+                Spacer()
+                VStack(alignment: .leading, spacing: 6) {
+                    Image(systemName: bucket.icon).foregroundStyle(bucket.tint)
+                    Text("이 상태의 사진이 없습니다.").font(.caption.weight(.semibold))
+                    Text("아래 필름스트립에서 사진 필터를 바꾸거나 다른 상태를 선택하세요.")
+                        .font(.caption2).foregroundStyle(StudioTheme.textMuted)
+                }
+                Spacer()
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 6) {
+                        ForEach(current) { photo in
+                            Button {
+                                model.selectPhoto(photo.id)
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(decorative: photo.renderedPreview ?? photo.thumbnail, scale: 1)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 43, height: 43)
+                                        .clipped()
+                                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(photo.fileName).font(.caption.weight(.semibold))
+                                            .foregroundStyle(StudioTheme.textPrimary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        Text(photo.isAnalyzed ? "감지 얼굴 \(photo.faceCount)명" : "분석 대기")
+                                            .font(.caption2).foregroundStyle(StudioTheme.textMuted)
+                                    }
+                                    Spacer(minLength: 1)
+                                    Image(systemName: bucket.icon).font(.caption).foregroundStyle(bucket.tint)
+                                }
+                                .padding(6)
+                                .background(model.activePhotoID == photo.id ? StudioTheme.cardBg : Color.clear,
+                                            in: RoundedRectangle(cornerRadius: 7))
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help(photo.fileName)
+                        }
+                    }
+                }
+            }
+            if bucket == .todo {
+                Button {
+                    model.naturalizeVisibleDrafts()
+                } label: {
+                    Label("표시된 대기 컷 자연 보정", systemImage: "sparkles")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!current.contains { $0.sourceImage === $0.originalSourceImage })
+                .help("현재 필터의 미검토 원본 사진에 약한 보정을 적용합니다. 자동으로 승인하지 않습니다.")
+                Text("보정 후 한 장씩 확인하고 승인하세요.")
+                    .font(.caption2).foregroundStyle(StudioTheme.textMuted)
+            }
+            Button {
+                model.openExportSheet(batch: true)
+            } label: {
+                Label("승인 \(model.approvedVisibleCount)장 출고 계획", systemImage: "tray.and.arrow.up")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(StudioTheme.accentGold)
+            .disabled(model.approvedVisibleCount == 0 || !model.isReady || model.deliveryInProgress)
+        }
+        .padding(12)
+        .background(StudioTheme.panelBg)
+    }
+}
+
+private struct DeliveryReviewInspector: View {
+    @EnvironmentObject var model: AppModel
+    @State private var confirmProtectionReset = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Label("사진별 확인", systemImage: "checkmark.seal")
+                .font(.headline)
+                .padding(14)
+            Divider()
+            if let photo = model.activePhoto {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text(photo.fileName)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(2).truncationMode(.middle)
+                        analysisCard(photo)
+                        Toggle("자연 보정만 허용", isOn: Binding(
+                            get: { model.activePhoto?.identitySafe ?? false },
+                            set: { model.setIdentitySafe($0) }
+                        ))
+                        .toggleStyle(.switch)
+                        .font(.caption.weight(.semibold))
+                        .disabled(photo.sourceImage !== photo.originalSourceImage)
+                        if photo.sourceImage !== photo.originalSourceImage {
+                            Text("AI Lab 합성이 적용된 사진에서는 원본 얼굴 보호와 자연 보정을 설정할 수 없습니다.")
+                                .font(.caption2).foregroundStyle(.orange)
+                        }
+                        Text("얼굴 형태나 피부색을 바꾸는 기능을 제외하고 약한 밝기·명암과 제한된 피부 보정만 남깁니다.")
+                            .font(.caption2).foregroundStyle(StudioTheme.textMuted)
+                        Divider()
+                        protectionCard(photo)
+                        Divider()
+                        Text("출고 전 확인").font(.caption.weight(.semibold))
+                        Text("화면에서 모든 사람을 확인하세요. 감지되지 않은 얼굴은 자동으로 보호되지 않습니다. 수정한 사진은 다시 승인해야 합니다.")
+                            .font(.caption2).foregroundStyle(StudioTheme.textMuted)
+                        if model.showOriginal || model.compareSplitOn {
+                            Button("전체 보정 결과 보기") {
+                                model.showOriginal = false
+                                model.compareSplitOn = false
+                                model.scheduleRender()
+                            }
+                        }
+                    }
+                    .controlSize(.small)
+                    .padding(14)
+                }
+                Divider()
+                VStack(alignment: .leading, spacing: 8) {
+                    if model.deliveryApproved(photo) {
+                        Label("이 화면의 결과를 승인했습니다", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(Color.green).font(.caption.weight(.semibold))
+                        Button("현재 승인 사진 출고 계획") { model.openExportSheet(batch: false) }
+                            .disabled(!model.canExportCurrent || model.deliveryInProgress)
+                    } else {
+                        Button {
+                            model.approveDelivery(advance: true)
+                        } label: {
+                            Label("화면 확인 · 승인", systemImage: "checkmark.circle")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(StudioTheme.accentGold)
+                        .disabled(!model.canApproveDelivery)
+                        if !model.canApproveDelivery {
+                            Text("분석과 보정 화면을 확인할 수 있을 때 승인합니다.")
+                                .font(.caption2).foregroundStyle(StudioTheme.textMuted)
+                        }
+                    }
+                    HStack {
+                        if !photo.heldForDelivery {
+                            Button("이번 출고에서 보류") { model.holdDelivery() }
+                        }
+                        if photo.heldForDelivery || model.deliveryApproved(photo) {
+                            Button("미검토로 돌리기") { model.resetDeliveryReview() }
+                        }
+                    }
+                    .controlSize(.small)
+                }
+                .padding(14)
+            } else {
+                Spacer()
+                Text("대기열에서 사진을 선택하세요.")
+                    .font(.caption).foregroundStyle(StudioTheme.textMuted)
+                    .frame(maxWidth: .infinity)
+                Spacer()
+            }
+        }
+        .background(StudioTheme.panelBg)
+        .confirmationDialog("이전 얼굴 보호를 해제하고 다시 검토할까요?", isPresented: $confirmProtectionReset) {
+            Button("이전 선택 지우기", role: .destructive) { model.acknowledgeProtectionReview() }
+        } message: {
+            Text("이전 얼굴 번호를 현재 사진에 그대로 연결할 수 없습니다. 화면을 보고 보호할 얼굴을 다시 선택하세요.")
+        }
+        .onChange(of: model.activePhotoID) { _, _ in confirmProtectionReset = false }
+    }
+
+    @ViewBuilder
+    private func analysisCard(_ photo: PhotoItem) -> some View {
+        if !photo.isAnalyzed {
+            Label("얼굴 분석 중", systemImage: "hourglass")
+                .font(.caption).foregroundStyle(StudioTheme.textMuted)
+        } else if !photo.analysisSucceeded {
+            Label("얼굴 분석 결과를 확인할 수 없습니다", systemImage: "exclamationmark.triangle")
+                .font(.caption).foregroundStyle(.orange)
+        } else {
+            Label("감지한 얼굴 \(photo.faceCount)명", systemImage: "person.viewfinder")
+                .font(.caption).foregroundStyle(StudioTheme.textMuted)
+            if photo.faceCount == 0 {
+                Text("얼굴을 찾지 못했다고 해서 사진에 얼굴이 없다는 뜻은 아닙니다.")
+                    .font(.caption2).foregroundStyle(.orange)
+            }
+        }
+    }
+
+    private func protectionCard(_ photo: PhotoItem) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("얼굴 보호").font(.caption.weight(.semibold))
+                Spacer()
+                if photo.crop.isIdentity && photo.faceCount > 0 {
+                    Button(model.showFaceOverlay ? "번호 숨기기" : "얼굴 번호 표시") {
+                        model.canvasTool = .hand
+                        model.showFaceOverlay.toggle()
+                    }
+                    .controlSize(.small)
+                }
+            }
+            Text("선택한 얼굴 주변에 보정을 적용하지 않습니다. 몸 전체나 다른 사진 속 같은 사람을 보호하는 기능은 아닙니다.")
+                .font(.caption2).foregroundStyle(StudioTheme.textMuted)
+            if photo.protectionNeedsReview {
+                Label("이전 얼굴 보호를 다시 지정해야 합니다.", systemImage: "exclamationmark.triangle")
+                    .font(.caption2).foregroundStyle(.orange)
+                Button("화면 보고 보호 다시 설정…") { confirmProtectionReset = true }
+            }
+            if !photo.crop.isIdentity && photo.faceCount > 0 {
+                Text("크롭·회전이 적용된 상태에서는 얼굴 번호의 위치를 표시하지 않습니다.")
+                    .font(.caption2).foregroundStyle(StudioTheme.textMuted)
+            }
+            if photo.faceCount > 0 {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 99), spacing: 5)], alignment: .leading, spacing: 5) {
+                    ForEach(0..<photo.faceCount, id: \.self) { index in
+                        let protected = photo.protectedFaceIndices.contains(index) && !photo.protectionNeedsReview
+                        Button {
+                            model.protectFace(index)
+                        } label: {
+                            Label("인물 \(index + 1)", systemImage: protected ? "lock.shield.fill" : "shield")
+                                .font(.caption2)
+                                .foregroundStyle(protected ? StudioTheme.accentBlue : StudioTheme.textPrimary)
+                        }
+                        .accessibilityLabel("인물 \(index + 1) \(protected ? "보호 중" : "보호 안 함")")
+                        .help(protected ? "얼굴 보호 해제" : "이 얼굴을 보정에서 보호")
+                        .disabled(!photo.analysisSucceeded || photo.protectionNeedsReview ||
+                                  photo.sourceImage !== photo.originalSourceImage ||
+                                  (!photo.crop.isIdentity && !protected) ||
+                                  !PeopleProtection.canProtect(index, in: photo.roiCache))
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct DeliveryResultsSheet: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let rows = model.deliveryResults
+        let saved = rows.filter { if case .saved = $0.state { return true }; return false }.count
+        let pending = rows.filter { if case .ready = $0.state { return true }; return false }.count
+        VStack(alignment: .leading, spacing: 12) {
+            Label(model.deliveryInProgress ? "승인 사진 저장 중" : (model.deliveryCanStart ? "출고 계획 확인" : "출고 결과"),
+                  systemImage: "tray.and.arrow.up")
+                .font(.headline)
+            Text(model.deliveryCanStart
+                 ? "폴더와 새 파일명을 먼저 확인하세요. 아래 버튼을 누르기 전에는 파일을 쓰지 않습니다."
+                 : "\(rows.count)장 중 \(saved)장 저장. 기존 파일과 원본은 덮어쓰지 않습니다.")
+                .font(.caption).foregroundStyle(StudioTheme.textMuted)
+            if model.deliveryInProgress { ProgressView().controlSize(.small) }
+            Text(model.status).font(.caption2).foregroundStyle(StudioTheme.textMuted)
+                .lineLimit(3)
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: mark(row.state)).foregroundStyle(tint(row.state))
+                                .frame(width: 16)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(row.fileName).font(.caption.weight(.semibold))
+                                    .lineLimit(1).truncationMode(.middle)
+                                Text(row.outputURL.path)
+                                    .font(.caption2.monospaced()).foregroundStyle(StudioTheme.textMuted)
+                                    .textSelection(.enabled)
+                                    .lineLimit(2).truncationMode(.middle)
+                                if !row.detail.isEmpty {
+                                    Text(row.detail).font(.caption2).foregroundStyle(tint(row.state))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            Spacer(minLength: 4)
+                            Text(label(row.state)).font(.caption2.weight(.semibold))
+                                .foregroundStyle(tint(row.state))
+                        }
+                        .padding(.vertical, 7)
+                        Divider()
+                    }
+                }
+            }
+            .frame(height: min(320, CGFloat(max(rows.count, 2) * 62)))
+            HStack {
+                Button(model.deliveryInProgress ? "창 닫기 · 계속 저장" : "닫기") { dismiss() }
+                Spacer()
+                if model.deliveryInProgress {
+                    Button("이 파일 저장 후 중지") { model.stopDelivery() }
+                } else if model.deliveryCanStart {
+                    Button("\(pending)장 저장 시작") { model.startPreparedDelivery() }
+                        .buttonStyle(.borderedProminent)
+                        .tint(StudioTheme.accentGold)
+                        .disabled(pending == 0)
+                } else if model.deliveryCanRetry {
+                    Button("미완료 파일 다시 계획") { model.prepareFailedDelivery() }
+                        .buttonStyle(.borderedProminent)
+                        .tint(StudioTheme.accentGold)
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 580)
+    }
+
+    private func mark(_ state: DeliveryFileState) -> String {
+        switch state {
+        case .ready: return "circle.dashed"
+        case .rendering: return "arrow.triangle.2.circlepath"
+        case .saved: return "checkmark.circle.fill"
+        case .failed: return "exclamationmark.triangle.fill"
+        case .paused: return "pause.circle"
+        }
+    }
+
+    private func tint(_ state: DeliveryFileState) -> Color {
+        switch state {
+        case .ready: return StudioTheme.textMuted
+        case .rendering: return StudioTheme.accentBlue
+        case .saved: return .green
+        case .failed: return .orange
+        case .paused: return StudioTheme.accentGold
+        }
+    }
+
+    private func label(_ state: DeliveryFileState) -> String {
+        switch state {
+        case .ready: return "계획됨"
+        case .rendering: return "저장 중"
+        case .saved: return "저장됨"
+        case .failed: return "실패"
+        case .paused: return "중지됨"
+        }
+    }
+}
+
 
 #endif

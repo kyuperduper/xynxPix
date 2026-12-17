@@ -26,6 +26,10 @@ struct XynxPixApp: App {
         WindowGroup("XynxPix Pro") {
             ContentView()
                 .environmentObject(model)
+                .onAppear {
+                    delegate.flushProject = { model.flushProjectCheckpoint() }
+                    model.restoreRecentProject()
+                }
                 .preferredColorScheme(.dark)
                 .frame(minWidth: 1120, minHeight: 700)
         }
@@ -41,12 +45,17 @@ struct XynxPixApp: App {
                     .disabled(!model.canRedo)
             }
             CommandGroup(after: .newItem) {
+                Button("최근 작업 다시 열기") { model.restoreRecentProject() }
+                    .disabled(!model.canTryProjectRestore)
+                Button("최근 작업 저장") { model.saveProjectNow() }
+                    .keyboardShortcut("s", modifiers: .command)
+                    .disabled(!model.canSaveProject)
                 Button("사진 열기…") { model.openImages() }
                     .keyboardShortcut("o", modifiers: .command)
                 Button("현재 사진 내보내기…") { model.openExportSheet(batch: false) }
                     .keyboardShortcut("e", modifiers: .command)
                     .disabled(model.activePhoto == nil || !model.isReady)
-                Button("전체 사진 일괄 내보내기…") { model.openExportSheet(batch: true) }
+                Button("필터에 표시된 승인 사진 내보내기…") { model.openExportSheet(batch: true) }
                     .keyboardShortcut("e", modifiers: [.command, .shift])
                     .disabled(model.photos.isEmpty || !model.isReady)
             }
@@ -86,6 +95,16 @@ struct XynxPixApp: App {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    var flushProject: (() -> Bool)?
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard flushProject?() == false else { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = "최근 작업을 저장하지 못했습니다"
+        alert.informativeText = "마지막으로 저장된 체크포인트는 유지됩니다. 창으로 돌아가 저장을 다시 시도할 수 있습니다."
+        alert.addButton(withTitle: "돌아가기")
+        alert.addButton(withTitle: "저장하지 않고 종료")
+        return alert.runModal() == .alertFirstButtonReturn ? .terminateCancel : .terminateNow
+    }
     func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { true }
     func applicationDidFinishLaunching(_ n: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -98,6 +117,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 enum WorkspaceMode: String, CaseIterable {
     case library = "라이브러리"
     case retouch = "보정"
+    case delivery = "검토·출고"
 }
 
 enum LeftPanelTab: String, CaseIterable {
@@ -221,9 +241,21 @@ struct EditSnapshot: Identifiable, Equatable {
     /// undo has to bring the earlier image back, not only the slider values.
     /// Only a reference: identical images share memory across snapshots.
     var source: CGImage? = nil
+    var background: CGImage? = nil
+    var backgroundName: String? = nil
+    var identitySafe = false
+    var protectedFaceIndices: Set<Int> = []
+    var protectionLayout: PhotoFaceLayout? = nil
+    var protectionNeedsReview = false
 
     static func == (lhs: EditSnapshot, rhs: EditSnapshot) -> Bool {
         lhs.source === rhs.source &&
+        lhs.background === rhs.background &&
+        lhs.backgroundName == rhs.backgroundName &&
+        lhs.identitySafe == rhs.identitySafe &&
+        lhs.protectedFaceIndices == rhs.protectedFaceIndices &&
+        lhs.protectionLayout == rhs.protectionLayout &&
+        lhs.protectionNeedsReview == rhs.protectionNeedsReview &&
         lhs.globals == rhs.globals &&
         lhs.facesRetouch == rhs.facesRetouch &&
         lhs.facesWarp == rhs.facesWarp &&
@@ -237,8 +269,9 @@ struct EditSnapshot: Identifiable, Equatable {
 }
 
 struct PhotoItem: Identifiable {
-    let id = UUID()
+    var id = UUID()
     var url: URL?
+    var sourceReference: LocalProjectStore.SourceReference? = nil
     var fileName: String
     var originalSourceImage: CGImage
     var sourceImage: CGImage
@@ -249,6 +282,16 @@ struct PhotoItem: Identifiable {
 
     var roiCache = FaceROICache()
     var isAnalyzed = false
+    var analysisSucceeded = false
+    var analysisRequestID = UUID()
+    var identitySafe = false
+    var protectedFaceIndices: Set<Int> = []
+    var protectionLayout: PhotoFaceLayout? = nil
+    var protectionNeedsReview = false
+    var heldForDelivery = false
+    var wasApprovedBeforeRestore = false
+    var approval: PhotoDeliveryStamp? = nil
+    var previewStamp: PhotoDeliveryStamp? = nil
 
     // Per-photo adjustments
     var globals: [String: Double] = [:]
@@ -287,6 +330,63 @@ struct PhotoItem: Identifiable {
     }
 }
 
+struct PhotoDeliveryStamp: Equatable {
+    let settings: EditSnapshot
+    let detectionID: UUID
+    let portraitOn: Bool
+}
+
+enum DeliveryFileState: Equatable {
+    case ready, rendering, saved, failed, paused
+}
+
+struct DeliveryFileResult: Identifiable {
+    let id: UUID
+    let fileName: String
+    let outputURL: URL
+    var state: DeliveryFileState = .ready
+    var detail: String = ""
+}
+
+private struct FrozenRenderJob {
+    let source: SafeDelivery.Source
+    let reference: LocalProjectStore.SourceReference
+    let approved: PhotoDeliveryStamp
+    let workingImage: CGImage
+    let cache: FaceROICache
+    let params: PipelineParams
+    let faceEnabled: Bool
+}
+
+private struct FrozenDelivery {
+    var entries: [SafeDelivery.Entry]
+    let jobs: [UUID: FrozenRenderJob]
+    let directory: URL
+    let format: ExportFormat
+    let quality: Double
+    let resolution: Int
+    let suffix: String
+    let metadata: SafeDelivery.Metadata
+}
+
+private final class DeliveryStopRequest: @unchecked Sendable {
+    private let lock = NSLock()
+    private var requested = false
+    func stop() { lock.lock(); requested = true; lock.unlock() }
+    var shouldStop: Bool { lock.lock(); defer { lock.unlock() }; return requested }
+}
+
+private enum DeliveryRenderIssue: LocalizedError {
+    case texture, explicitResize, unreviewed
+    var errorDescription: String? {
+        switch self {
+        case .texture: return "원본 해상도가 이 기기의 렌더 한도를 넘습니다. 해상도를 직접 지정해 다시 계획하세요."
+        case .explicitResize: return "요청한 해상도를 만들 수 없습니다. 더 낮은 해상도를 선택해 주세요."
+        case .unreviewed: return "승인 뒤 보정이나 보호 설정이 바뀌었습니다. 다시 검토해 주세요."
+        }
+    }
+}
+
 // MARK: - AppModel
 
 @MainActor
@@ -313,7 +413,9 @@ final class AppModel: ObservableObject {
     @Published var zoomScale: Double = 1.0        // 1.0 = fit; >1.0 zoomed
     @Published var zoomPresetLabel: String = "맞춤"
     @Published var panOffset: CGSize = .zero
-    @Published var faceRetouchOn = true
+    @Published var faceRetouchOn = true {
+        didSet { if oldValue != faceRetouchOn { queueProjectCheckpoint() } }
+    }
     @Published var showFaceOverlay = false
     @Published var healRadius: Double = 0.018
 
@@ -372,6 +474,25 @@ final class AppModel: ObservableObject {
     @Published var exportQuality: Double = 0.94
     @Published var exportResize: ExportResize = .original
     @Published var exportSuffix: String = "_xynxpix"
+    @Published var exportKeepOriginalMetadata = false
+    @Published var showDeliveryResults = false
+    @Published var deliveryResults: [DeliveryFileResult] = []
+    @Published var deliveryInProgress = false
+    @Published var projectSaveLabel = "최근 작업 확인 중"
+    @Published var projectBusy = true
+    @Published var projectRestoreBlocked = false
+    @Published var projectLoadingPhotos = false
+
+    let projectQueue = DispatchQueue(label: "pro.xynxpix.project", qos: .utility)
+    let projectCheckpointWorker = ProjectCheckpointWorker()
+    var projectRestoreTried = false
+    var projectHasChanges = false
+    var projectSaveGeneration = 0
+    var projectSaveTask: DispatchWorkItem?
+    var pendingRestoreFiles: [URL] = []
+    var pendingProjectImports = 0
+    private var frozenDelivery: FrozenDelivery?
+    private var deliveryStopRequest: DeliveryStopRequest?
 
     #if canImport(ORTShim)
     private let onnxDetector: OnnxDetector?
@@ -444,10 +565,13 @@ final class AppModel: ObservableObject {
     func removePhoto(_ id: UUID) {
         guard let idx = photos.firstIndex(where: { $0.id == id }) else { return }
         let removed = photos.remove(at: idx)
+        queueProjectCheckpoint()
+        if activePhotoID == id { generation += 1 }
         pipeline?.evictCache(removed.roiCache.id)
         if activePhotoID == id {
             if photos.isEmpty {
                 activePhotoID = nil
+                isRendering = false
                 activeHistogram = .empty
                 lastRenderMs = 0
                 status = "사진을 열거나 창에 드래그해 시작하세요"
@@ -456,7 +580,7 @@ final class AppModel: ObservableObject {
                 let nextIdx = min(idx, photos.count - 1)
                 activePhotoID = photos[nextIdx].id
                 updateStatus(for: photos[nextIdx])
-                if photos[nextIdx].renderedPreview == nil { scheduleRender() }
+                scheduleRender()
                 refreshPresetThumbnails()
             }
         }
@@ -465,10 +589,11 @@ final class AppModel: ObservableObject {
     func selectPhoto(_ id: UUID) {
         guard activePhotoID != id else { return }
         activePhotoID = id
+        queueProjectCheckpoint()
         resetZoom()
         if let p = activePhoto {
             updateStatus(for: p)
-            if p.renderedPreview == nil { scheduleRender() }
+            scheduleRender()
             refreshPresetThumbnails()
             if aiLabModeOpen { initAILabForActivePhoto() }
         }
@@ -511,17 +636,25 @@ final class AppModel: ObservableObject {
 
     // MARK: History
 
-    private func makeSnapshot(for p: PhotoItem, label: String) -> EditSnapshot {
+    func makeSnapshot(for p: PhotoItem, label: String) -> EditSnapshot {
         EditSnapshot(
             label: label, globals: p.globals, facesRetouch: p.facesRetouch,
             facesWarp: p.facesWarp, healSpots: p.healSpots,
             pyramidBlemish: p.pyramidBlemish, removeMoles: p.removeMoles,
             masterStrength: p.masterStrength, disabledSections: p.disabledSections,
-            crop: p.crop, source: p.sourceImage)
+            crop: p.crop, source: p.sourceImage, background: p.customBgImage,
+            backgroundName: p.customBgName, identitySafe: p.identitySafe,
+            protectedFaceIndices: p.protectedFaceIndices, protectionLayout: p.protectionLayout,
+            protectionNeedsReview: p.protectionNeedsReview)
     }
 
     func pushHistory(_ label: String = "조정") {
         guard let idx = activeIndex else { return }
+        pushHistory(label, at: idx)
+        queueProjectCheckpoint()
+    }
+
+    private func pushHistory(_ label: String, at idx: Int) {
         let snap = makeSnapshot(for: photos[idx], label: label)
         if photos[idx].history.isEmpty {
             photos[idx].history = [snap]
@@ -558,6 +691,13 @@ final class AppModel: ObservableObject {
         photos[idx].masterStrength = s.masterStrength
         photos[idx].disabledSections = s.disabledSections
         photos[idx].crop = s.crop
+        photos[idx].customBgImage = s.background
+        photos[idx].customBgName = s.backgroundName
+        photos[idx].identitySafe = s.identitySafe
+        photos[idx].protectedFaceIndices = s.protectedFaceIndices
+        photos[idx].protectionLayout = s.protectionLayout
+        photos[idx].protectionNeedsReview = s.protectionNeedsReview
+        queueProjectCheckpoint()
         photos[idx].selectedFaceIndex = min(photos[idx].selectedFaceIndex, max(0, photos[idx].facesRetouch.count - 1))
         scheduleRender()
     }
@@ -566,6 +706,17 @@ final class AppModel: ObservableObject {
     /// reset) and rebuild everything derived from them.
     private func replaceWorkingImage(_ img: CGImage, at idx: Int) {
         pipeline?.evictCache(photos[idx].roiCache.id)
+        if img !== photos[idx].originalSourceImage {
+            photos[idx].identitySafe = false
+        }
+        if !photos[idx].protectedFaceIndices.isEmpty {
+            photos[idx].protectionNeedsReview = true
+            photos[idx].protectedFaceIndices = []
+            photos[idx].protectionLayout = nil
+        }
+        photos[idx].isAnalyzed = false
+        photos[idx].analysisSucceeded = false
+        photos[idx].previewStamp = nil
         photos[idx].sourceImage = img
         photos[idx].previewSource = Self.downscale(img, maxDim: 1600)
         photos[idx].thumbnail = Self.downscale(img, maxDim: 160)
@@ -602,6 +753,7 @@ final class AppModel: ObservableObject {
             set: { val in
                 guard let idx = self.activeIndex else { return }
                 self.photos[idx].globals[key] = val
+                self.queueProjectCheckpoint()
                 self.scheduleRender()
             })
     }
@@ -627,6 +779,7 @@ final class AppModel: ObservableObject {
                     let f = min(self.photos[idx].selectedFaceIndex, self.photos[idx].facesRetouch.count - 1)
                     self.photos[idx].facesRetouch[f][key] = val
                 }
+                self.queueProjectCheckpoint()
                 self.scheduleRender()
             })
     }
@@ -652,6 +805,7 @@ final class AppModel: ObservableObject {
                     let f = min(self.photos[idx].selectedFaceIndex, self.photos[idx].facesWarp.count - 1)
                     self.photos[idx].facesWarp[f][key] = val
                 }
+                self.queueProjectCheckpoint()
                 self.scheduleRender()
             })
     }
@@ -662,6 +816,7 @@ final class AppModel: ObservableObject {
             set: { val in
                 guard let idx = self.activeIndex else { return }
                 self.photos[idx].masterStrength = val
+                self.queueProjectCheckpoint()
                 self.scheduleRender()
             })
     }
@@ -672,6 +827,7 @@ final class AppModel: ObservableObject {
             set: { val in
                 guard let idx = self.activeIndex else { return }
                 self.photos[idx].pyramidBlemish = val
+                self.queueProjectCheckpoint()
                 self.scheduleRender()
             })
     }
@@ -802,6 +958,7 @@ final class AppModel: ObservableObject {
             }
             updated += 1
         }
+        queueProjectCheckpoint()
         status = "\(updated)장의 사진에 현재 보정값을 동기화했습니다"
     }
 
@@ -1219,8 +1376,11 @@ final class AppModel: ObservableObject {
             photos[i].disabledSections = src.disabledSections
             photos[i].activePresetId = src.activePresetId
             photos[i].renderedPreview = nil
+            photos[i].previewStamp = nil
+            pushHistory("스마트 일괄 동기화", at: i)
             synced += 1
         }
+        queueProjectCheckpoint()
         status = "AI 스마트 일괄 동기화 완료 · \(synced)장에 보정 + 개별 노출·색온도 균일화 적용"
     }
 
@@ -1420,6 +1580,10 @@ final class AppModel: ObservableObject {
     /// and return cleanly to the main Retouch workspace.
     func aiLabApplyToPhoto() {
         guard let idx = activeIndex, let mask = aiLabMask else { return }
+        guard photos[idx].protectedFaceIndices.isEmpty && !photos[idx].identitySafe else {
+            status = "얼굴 보호 또는 자연 보정이 적용된 사진에는 배경을 합성할 수 없습니다."
+            return
+        }
         let targetID = photos[idx].id
         let fullSrc = photos[idx].sourceImage
         let xform = aiLabTransform
@@ -1438,7 +1602,10 @@ final class AppModel: ObservableObject {
                 outputMaxDim: maxDim)
             DispatchQueue.main.async {
                 self.aiLabRendering = false
-                guard let baked, let curIdx = self.photos.firstIndex(where: { $0.id == targetID }) else {
+                guard let baked, let curIdx = self.photos.firstIndex(where: { $0.id == targetID }),
+                      self.photos[curIdx].sourceImage === fullSrc,
+                      self.photos[curIdx].protectedFaceIndices.isEmpty,
+                      !self.photos[curIdx].identitySafe else {
                     self.status = "AI Lab 합성에 실패했습니다"
                     return
                 }
@@ -1449,7 +1616,8 @@ final class AppModel: ObservableObject {
                 self.photos[curIdx].globals["bgReplaceMode"] = 0
                 self.replaceWorkingImage(baked, at: curIdx)
                 self.aiLabModeOpen = false
-                self.pushHistory("AI Lab: \(sceneTitle)")
+                self.pushHistory("AI Lab: \(sceneTitle)", at: curIdx)
+                self.queueProjectCheckpoint()
                 self.status = "AI Lab 배경 혼합 적용 완료 · \(sceneTitle) · ⌘Z로 되돌릴 수 있어요"
             }
         }
@@ -1647,11 +1815,13 @@ final class AppModel: ObservableObject {
     func setRating(_ stars: Int) {
         guard let idx = activeIndex else { return }
         photos[idx].rating = (photos[idx].rating == stars) ? 0 : stars
+        queueProjectCheckpoint()
     }
 
     func toggleFlag() {
         guard let idx = activeIndex else { return }
         photos[idx].flagged.toggle()
+        queueProjectCheckpoint()
     }
 
     func resetAll() {
@@ -1674,6 +1844,10 @@ final class AppModel: ObservableObject {
         photos[idx].crop.reset()
         photos[idx].customBgImage = nil
         photos[idx].customBgName = nil
+        photos[idx].identitySafe = false
+        photos[idx].protectedFaceIndices = []
+        photos[idx].protectionLayout = nil
+        photos[idx].protectionNeedsReview = false
         showOriginal = false
         pushHistory("전체 초기화")
         scheduleRender()
@@ -1692,32 +1866,17 @@ final class AppModel: ObservableObject {
     }
 
     func loadURLs(_ urls: [URL]) {
-        var addedIDs: [UUID] = []
-        for url in urls {
-            guard let img = Presets.loadOrientedImage(url: url) else { continue }
-            let prev = Self.downscale(img, maxDim: 1600)
-            let thumb = Self.downscale(img, maxDim: 160)
-            let stats = Presets.analyzeStats(thumb)
-            var item = PhotoItem(
-                url: url, fileName: url.lastPathComponent,
-                originalSourceImage: img, sourceImage: img, previewSource: prev, thumbnail: thumb,
-                renderedPreview: nil, stats: stats)
-            item.history = [makeSnapshot(for: item, label: "원본")]
-            item.historyIndex = 0
-            photos.append(item)
-            addedIDs.append(item.id)
-        }
-        guard let firstNew = addedIDs.first else { return }
-        activePhotoID = firstNew
-        resetZoom()
-        refreshPresetThumbnails()
-        for id in addedIDs { analyzePhoto(id: id) }
+        importProjectPhotos(urls)
     }
 
-    private func analyzePhoto(id: UUID) {
+    func analyzePhoto(id: UUID) {
         guard let pipeline, let idx = photos.firstIndex(where: { $0.id == id }) else { return }
         let src = photos[idx].previewSource
         let fileName = photos[idx].fileName
+        let request = UUID()
+        photos[idx].analysisRequestID = request
+        photos[idx].isAnalyzed = false
+        photos[idx].analysisSucceeded = false
         if activePhotoID == id {
             isRendering = true
             status = "\(photos[idx].sourceImage.width)×\(photos[idx].sourceImage.height) · \(fileName) · AI 분석 중…"
@@ -1743,20 +1902,34 @@ final class AppModel: ObservableObject {
                 name = "Vision"
             }
             #endif
-            let builtCache = (try? pipeline.prepareCache(src, detector: detector, detectorName: name))
-                ?? FaceROICache(detectorName: name)
+            let analyzedCache = try? pipeline.prepareCache(src, detector: detector, detectorName: name)
+            let builtCache = analyzedCache ?? FaceROICache(detectorName: name)
             DispatchQueue.main.async {
-                guard let curIdx = self.photos.firstIndex(where: { $0.id == id }) else { return }
+                guard let curIdx = self.photos.firstIndex(where: { $0.id == id }),
+                      self.photos[curIdx].analysisRequestID == request else {
+                    pipeline.evictCache(builtCache.id)
+                    return
+                }
                 self.photos[curIdx].roiCache = builtCache
                 self.photos[curIdx].isAnalyzed = true
+                self.photos[curIdx].analysisSucceeded = analyzedCache != nil && name != "none"
+                let layout = PhotoFaceLayout(cache: builtCache)
+                if !self.photos[curIdx].protectedFaceIndices.isEmpty,
+                   self.photos[curIdx].protectionLayout != layout ||
+                   !self.photos[curIdx].protectedFaceIndices.allSatisfy({ PeopleProtection.canProtect($0, in: builtCache) }) {
+                    self.photos[curIdx].protectedFaceIndices = []
+                    self.photos[curIdx].protectionLayout = nil
+                    self.photos[curIdx].protectionNeedsReview = true
+                    self.queueProjectCheckpoint()
+                }
                 let count = max(1, builtCache.faces.count)
                 if self.photos[curIdx].facesRetouch.count < count {
                     let base = self.photos[curIdx].facesRetouch.first ?? ["skinTexture": 55]
-                    self.photos[curIdx].facesRetouch = Array(repeating: base, count: count)
+                    self.photos[curIdx].facesRetouch.append(contentsOf: repeatElement(base, count: count - self.photos[curIdx].facesRetouch.count))
                 }
                 if self.photos[curIdx].facesWarp.count < count {
                     let base = self.photos[curIdx].facesWarp.first ?? [:]
-                    self.photos[curIdx].facesWarp = Array(repeating: base, count: count)
+                    self.photos[curIdx].facesWarp.append(contentsOf: repeatElement(base, count: count - self.photos[curIdx].facesWarp.count))
                 }
                 if self.photos[curIdx].history.isEmpty {
                     self.photos[curIdx].history = [self.makeSnapshot(for: self.photos[curIdx], label: "원본")]
@@ -1783,100 +1956,284 @@ final class AppModel: ObservableObject {
         status = parts.joined(separator: " · ")
     }
 
+    // MARK: Review and frozen delivery
+
+    func deliveryStamp(for photo: PhotoItem) -> PhotoDeliveryStamp {
+        PhotoDeliveryStamp(settings: makeSnapshot(for: photo, label: "출고"),
+                           detectionID: photo.roiCache.id, portraitOn: faceRetouchOn)
+    }
+
+    func deliveryApproved(_ photo: PhotoItem) -> Bool {
+        guard !photo.heldForDelivery, photo.isAnalyzed, !photo.protectionNeedsReview,
+              let approved = photo.approval else { return false }
+        return approved == deliveryStamp(for: photo)
+    }
+
+    var canApproveDelivery: Bool {
+        guard let photo = activePhoto, photo.isAnalyzed, photo.sourceReference != nil,
+              !photo.protectionNeedsReview, !showOriginal, !compareSplitOn, !isRendering,
+              photo.renderedPreview != nil, let preview = photo.previewStamp else { return false }
+        return preview == deliveryStamp(for: photo)
+    }
+
+    func approveDelivery(advance: Bool = false) {
+        guard canApproveDelivery, let i = activeIndex else { return }
+        photos[i].heldForDelivery = false
+        photos[i].wasApprovedBeforeRestore = false
+        photos[i].approval = deliveryStamp(for: photos[i])
+        queueProjectCheckpoint()
+        let approvedID = photos[i].id
+        if advance, let next = filteredPhotos.first(where: { $0.id != approvedID && !$0.heldForDelivery && !deliveryApproved($0) }) {
+            selectPhoto(next.id)
+        }
+    }
+
+    func holdDelivery() {
+        guard let i = activeIndex else { return }
+        photos[i].heldForDelivery = true
+        photos[i].wasApprovedBeforeRestore = false
+        photos[i].approval = nil
+        queueProjectCheckpoint()
+    }
+
+    func resetDeliveryReview() {
+        guard let i = activeIndex else { return }
+        photos[i].heldForDelivery = false
+        photos[i].wasApprovedBeforeRestore = false
+        photos[i].approval = nil
+        queueProjectCheckpoint()
+    }
+
+    func setIdentitySafe(_ enabled: Bool) {
+        guard let i = activeIndex else { return }
+        guard !enabled || photos[i].sourceImage === photos[i].originalSourceImage else {
+            status = "이미 합성한 픽셀에는 얼굴을 그대로 유지하는 자연 보정을 적용할 수 없습니다. 먼저 원본으로 돌아가세요."
+            return
+        }
+        photos[i].identitySafe = enabled
+        pushHistory(enabled ? "자연 보정 켜기" : "자연 보정 끄기")
+        scheduleRender()
+    }
+
+    func protectFace(_ index: Int) {
+        guard let i = activeIndex, photos[i].analysisSucceeded,
+              photos[i].sourceImage === photos[i].originalSourceImage,
+              PeopleProtection.canProtect(index, in: photos[i].roiCache) else {
+            status = "유효한 얼굴 위치가 없는 사진이나 합성된 사진에는 얼굴 보호를 적용할 수 없습니다."
+            return
+        }
+        if photos[i].protectedFaceIndices.contains(index) {
+            photos[i].protectedFaceIndices.remove(index)
+        } else {
+            photos[i].protectedFaceIndices.insert(index)
+        }
+        photos[i].protectionLayout = photos[i].protectedFaceIndices.isEmpty ? nil : PhotoFaceLayout(cache: photos[i].roiCache)
+        photos[i].protectionNeedsReview = false
+        pushHistory("얼굴 보호 변경")
+        scheduleRender()
+    }
+
+    /// Explicit release of a protection request that could not be remapped.
+    func acknowledgeProtectionReview() {
+        guard let i = activeIndex, photos[i].protectionNeedsReview else { return }
+        photos[i].protectedFaceIndices = []
+        photos[i].protectionLayout = nil
+        photos[i].protectionNeedsReview = false
+        pushHistory("이전 얼굴 보호 해제")
+        scheduleRender()
+    }
+
+    /// Apply a subtle, photo-local recipe only to visible, unheld draft photos.
+    func naturalizeVisibleDrafts() {
+        let targetIDs = Set(filteredPhotos.filter { !$0.heldForDelivery && !deliveryApproved($0) }.map(\.id))
+        var count = 0
+        for i in photos.indices where targetIDs.contains(photos[i].id) {
+            guard photos[i].sourceImage === photos[i].originalSourceImage else { continue }
+            photos[i].identitySafe = true
+            for face in photos[i].facesRetouch.indices where !photos[i].protectedFaceIndices.contains(face) {
+                photos[i].facesRetouch[face]["skinSmooth"] = 11
+                photos[i].facesRetouch[face]["greaseRemove"] = 5
+            }
+            photos[i].previewStamp = nil
+            photos[i].renderedPreview = nil
+            pushHistory("자연 보정 · 검토 대기", at: i)
+            count += 1
+        }
+        if count > 0 {
+            queueProjectCheckpoint()
+            scheduleRender()
+        }
+        status = "자연 보정 \(count)장 · 얼굴과 결과를 확인한 뒤 각각 승인하세요."
+    }
+
+    var approvedVisibleCount: Int { filteredPhotos.filter(deliveryApproved).count }
+    var canExportCurrent: Bool { activePhoto.map(deliveryApproved) ?? false }
+    var deliveryTargetCount: Int { exportIsBatch ? approvedVisibleCount : (canExportCurrent ? 1 : 0) }
+    var deliveryCanStart: Bool {
+        guard !deliveryInProgress, let plan = frozenDelivery, !plan.entries.isEmpty else { return false }
+        return plan.entries.allSatisfy { entry in deliveryResults.contains { $0.id == entry.id && $0.state == .ready } }
+    }
+    var deliveryCanRetry: Bool {
+        !deliveryInProgress && deliveryResults.contains { $0.state == .failed || $0.state == .paused }
+    }
+
     func openExportSheet(batch: Bool) {
+        guard !deliveryInProgress else { showDeliveryResults = true; return }
         exportIsBatch = batch
+        exportKeepOriginalMetadata = false
         showExportSheet = true
     }
 
     func executeExport() {
-        if exportIsBatch { exportAll() } else { export() }
-    }
-
-    func export() {
-        guard let pipeline, let photo = activePhoto else { return }
-        let fmt = exportFormat
-        let quality = exportQuality
-        let resizeDim = exportResize.rawValue
-        let suffix = exportSuffix
-
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [fmt.utType]
-        let baseName = (photo.fileName as NSString).deletingPathExtension
-        panel.nameFieldStringValue = "\(baseName)\(suffix).\(fmt.ext)"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        let params = buildPipelineParams(for: photo, exportMode: true)
-        let cache = photo.roiCache
-        let faceOn = faceRetouchOn
-        let full = photo.sourceImage
-        let sourceURL = photo.url
-        status = "원본 해상도 내보내는 중…"
-        exportQueue.async {
-            guard let rendered = Self.renderForExport(
-                pipeline: pipeline, source: full, cache: cache, params: params, faceEnabled: faceOn) else {
-                DispatchQueue.main.async { self.status = "내보내기 렌더 실패 · 메모리가 부족해요" }
-                return
-            }
-            var out = rendered.image
-            if resizeDim > 0 { out = Self.downscale(out, maxDim: resizeDim) }
-            let ok = Self.write(out, to: url, type: fmt.uti, quality: quality, metadataFrom: sourceURL)
-            var msg = "내보내기 완료 · \(url.lastPathComponent) · \(ColorManagement.label(for: out.colorSpace ?? ColorManagement.sRGB))"
-            if let dim = rendered.reducedTo { msg += " · 메모리가 부족해 긴 변 \(dim)px로 저장" }
-            let finalMsg = ok ? msg : "저장 실패"
-            DispatchQueue.main.async { self.status = finalMsg }
+        guard !deliveryInProgress else { return }
+        let approved: [PhotoItem]
+        if exportIsBatch {
+            approved = filteredPhotos.filter(deliveryApproved)
+        } else {
+            approved = activePhoto.map { deliveryApproved($0) ? [$0] : [] } ?? []
         }
-    }
-
-    func exportAll() {
-        guard let pipeline, !photos.isEmpty else { return }
-        let fmt = exportFormat
-        let quality = exportQuality
-        let resizeDim = exportResize.rawValue
-        let suffix = exportSuffix
-        let targets = filteredPhotos.isEmpty ? photos : filteredPhotos
-
+        guard !approved.isEmpty else {
+            status = "현재 범위에 승인한 사진이 없습니다."
+            return
+        }
+        // Snapshot before a folder panel or a later edit can change the selection.
+        let jobs = Dictionary(uniqueKeysWithValues: approved.compactMap { photo -> (UUID, FrozenRenderJob)? in
+            guard let ref = photo.sourceReference, let stamp = photo.approval else { return nil }
+            let source = SafeDelivery.Source(id: photo.id, fileName: photo.fileName, originalURL: photo.url)
+            let job = FrozenRenderJob(source: source, reference: ref, approved: stamp, workingImage: photo.sourceImage,
+                                      cache: photo.roiCache, params: buildPipelineParams(for: photo, exportMode: true),
+                                      faceEnabled: faceRetouchOn)
+            return (photo.id, job)
+        })
+        guard jobs.count == approved.count else {
+            status = "일부 사진의 원본 정보가 없어 내보낼 수 없습니다."
+            return
+        }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
-        panel.prompt = "이 폴더에 \(targets.count)장 내보내기"
-        guard panel.runModal() == .OK, let dirURL = panel.url else { return }
-        let jobs = targets.map { photo in
-            (
-                fileName: photo.fileName,
-                url: photo.url,
-                image: photo.sourceImage,
-                cache: photo.roiCache,
-                params: buildPipelineParams(for: photo, exportMode: true)
-            )
+        panel.prompt = "이 폴더 검토"
+        panel.message = "승인한 \(approved.count)장만 저장합니다. 선택한 뒤 파일명을 검토할 수 있습니다."
+        let format = exportFormat, quality = exportQuality, resize = exportResize.rawValue, suffix = exportSuffix
+        let metadata: SafeDelivery.Metadata = exportKeepOriginalMetadata ? .original : .shareSafe
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+        do {
+            let entries = try SafeDelivery.plan(sources: approved.compactMap { jobs[$0.id]?.source },
+                                                destination: folder, suffix: suffix, fileExtension: format.ext,
+                                                reservingOriginalURLs: photos.compactMap(\.url))
+            frozenDelivery = FrozenDelivery(entries: entries, jobs: jobs, directory: folder, format: format,
+                                            quality: quality, resolution: resize, suffix: suffix, metadata: metadata)
+            deliveryResults = entries.map { DeliveryFileResult(id: $0.id, fileName: $0.fileName, outputURL: $0.outputURL) }
+            showDeliveryResults = true
+        } catch {
+            status = error.localizedDescription
         }
-        let faceOn = faceRetouchOn
-        status = "\(jobs.count)장 일괄 내보내는 중…"
+    }
+
+    func startPreparedDelivery() {
+        guard deliveryCanStart, let plan = frozenDelivery, let pipeline else { return }
+        let invalid = plan.entries.filter { entry in
+            guard let photo = photos.first(where: { $0.id == entry.id }),
+                  let reviewed = plan.jobs[entry.id]?.approved else { return true }
+            return !deliveryApproved(photo) || photo.approval != reviewed
+        }
+        guard invalid.isEmpty else {
+            for entry in invalid {
+                updateDeliveryResult(id: entry.id, state: .failed, detail: DeliveryRenderIssue.unreviewed.localizedDescription)
+            }
+            deliveryResults.indices.filter { deliveryResults[$0].state == .ready }.forEach {
+                deliveryResults[$0].state = .paused
+                deliveryResults[$0].detail = "승인 변경을 확인하기 위해 아직 저장하지 않았습니다."
+            }
+            return
+        }
+        let stopped = DeliveryStopRequest()
+        deliveryStopRequest = stopped
+        deliveryInProgress = true
+        status = "승인 \(plan.entries.count)장 내보내는 중"
         exportQueue.async {
-            var saved = 0
-            var reduced = 0
-            for (i, job) in jobs.enumerated() {
-                if let rendered = Self.renderForExport(
-                    pipeline: pipeline, source: job.image, cache: job.cache,
-                    params: job.params, faceEnabled: faceOn) {
-                    var out = rendered.image
-                    if resizeDim > 0 { out = Self.downscale(out, maxDim: resizeDim) }
-                    let base = (job.fileName as NSString).deletingPathExtension
-                    let dst = dirURL.appendingPathComponent("\(base)\(suffix).\(fmt.ext)")
-                    if Self.write(out, to: dst, type: fmt.uti, quality: quality, metadataFrom: job.url) {
-                        saved += 1
-                        if rendered.reducedTo != nil { reduced += 1 }
+            for entry in plan.entries {
+                if stopped.shouldStop {
+                    DispatchQueue.main.async {
+                        self.updateDeliveryResult(id: entry.id, state: .paused, detail: "중지 요청 · 아직 저장하지 않음")
                     }
+                    continue
                 }
-                let done = i + 1
-                DispatchQueue.main.async {
-                    self.status = "일괄 내보내기 \(done)/\(jobs.count)…"
+                guard let job = plan.jobs[entry.id] else { continue }
+                DispatchQueue.main.async { self.updateDeliveryResult(id: entry.id, state: .rendering, detail: "렌더링 및 안전 저장 중") }
+                do {
+                    try LocalProjectStore.verifySource(job.reference)
+                    let image = try Self.renderDelivery(job: job, pipeline: pipeline, maxSide: plan.resolution)
+                    let url = try SafeDelivery.write(image, to: entry, type: plan.format.uti, quality: plan.quality,
+                                                     metadata: plan.metadata)
+                    DispatchQueue.main.async {
+                        self.updateDeliveryResult(id: entry.id, state: .saved, detail: url.lastPathComponent)
+                    }
+                } catch {
+                    let detail = error.localizedDescription
+                    DispatchQueue.main.async { self.updateDeliveryResult(id: entry.id, state: .failed, detail: detail) }
                 }
             }
-            var msg = "일괄 내보내기 완료 · \(saved)/\(jobs.count)장 저장됨 (\(fmt.rawValue))"
-            if reduced > 0 { msg += " · \(reduced)장은 메모리가 부족해 줄여서 저장" }
-            let finalMsg = msg
-            DispatchQueue.main.async { self.status = finalMsg }
+            DispatchQueue.main.async {
+                self.deliveryInProgress = false
+                self.deliveryStopRequest = nil
+                let failures = self.deliveryResults.filter { $0.state == .failed || $0.state == .paused }.count
+                let saved = self.deliveryResults.filter { $0.state == .saved }.count
+                self.status = failures > 0 ? "저장 \(saved)장 · 다시 확인 \(failures)장" : "승인 사진 \(saved)장 저장"
+            }
         }
+    }
+
+    func stopDelivery() { deliveryStopRequest?.stop() }
+
+    func prepareFailedDelivery() {
+        guard deliveryCanRetry, var plan = frozenDelivery else { return }
+        let failed = deliveryResults.filter { $0.state == .failed || $0.state == .paused }
+        let jobs = failed.compactMap { result -> FrozenRenderJob? in
+            guard let job = plan.jobs[result.id],
+                  let photo = photos.first(where: { $0.id == result.id }),
+                  deliveryApproved(photo), photo.approval == job.approved else { return nil }
+            return job
+        }
+        guard !jobs.isEmpty else { status = "다시 시도하기 전에 편집한 사진을 재승인하세요."; return }
+        do {
+            let entries = try SafeDelivery.plan(sources: jobs.map(\.source), destination: plan.directory,
+                                                suffix: plan.suffix, fileExtension: plan.format.ext,
+                                                reservingOriginalURLs: photos.compactMap(\.url))
+            plan.entries = entries
+            frozenDelivery = plan
+            for entry in entries {
+                if let i = deliveryResults.firstIndex(where: { $0.id == entry.id }) {
+                    deliveryResults[i] = DeliveryFileResult(id: entry.id, fileName: entry.fileName, outputURL: entry.outputURL)
+                }
+            }
+        } catch {
+            status = error.localizedDescription
+        }
+    }
+
+    private func updateDeliveryResult(id: UUID, state: DeliveryFileState, detail: String) {
+        guard let i = deliveryResults.firstIndex(where: { $0.id == id }) else { return }
+        deliveryResults[i].state = state
+        deliveryResults[i].detail = detail
+    }
+
+    nonisolated private static func renderDelivery(job: FrozenRenderJob, pipeline: Pipeline, maxSide: Int) throws -> CGImage {
+        let source = job.workingImage
+        let maxFull = max(source.width, source.height)
+        let target = maxSide > 0 ? min(maxSide, maxFull) : maxFull
+        guard target <= MetalRenderer.maxTextureDimension else { throw DeliveryRenderIssue.texture }
+        let input = target < maxFull ? Pipeline.scaled(source, maxDim: target) : source
+        guard max(input.width, input.height) <= target else { throw DeliveryRenderIssue.explicitResize }
+        var cache = pipeline.exportCache(from: job.cache, for: input)
+        // Always own export texture residency independently of the preview.
+        cache.id = UUID()
+        defer {
+            pipeline.evictCache(cache.id)
+            pipeline.renderer.releaseTargets(largerThan: 2200)
+        }
+        return try pipeline.process(input, cache: cache, params: job.params, faceEnabled: job.faceEnabled)
     }
 
     // MARK: Rendering
@@ -1887,6 +2244,8 @@ final class AppModel: ObservableObject {
         let gen = generation
         let targetID = photo.id
         let params = buildPipelineParams(for: photo, exportMode: false)
+        let stamp = (!showOriginal && !compareSplitOn && photo.isAnalyzed) ? deliveryStamp(for: photo) : nil
+        if let idx = activeIndex { photos[idx].previewStamp = nil }
         let cache = photo.roiCache
         let faceOn = faceRetouchOn
         let src = photo.previewSource
@@ -1900,8 +2259,9 @@ final class AppModel: ObservableObject {
                 guard gen == self.generation else { return }
                 self.isRendering = false
                 self.lastRenderMs = dtMs
-                if let out, let idx = self.photos.firstIndex(where: { $0.id == targetID }) {
+                if let idx = self.photos.firstIndex(where: { $0.id == targetID }) {
                     self.photos[idx].renderedPreview = out
+                    self.photos[idx].previewStamp = out == nil ? nil : stamp
                 }
                 if let hist { self.activeHistogram = hist }
             }
@@ -1916,6 +2276,10 @@ final class AppModel: ObservableObject {
         p.healSpots = photo.healSpots
         p.bgImage = photo.customBgImage
         p.crop = photo.crop
+        if !photo.protectionNeedsReview {
+            p.protectedFaceIndices = photo.protectedFaceIndices
+        }
+        p.identitySafe = photo.identitySafe
 
         let master = max(0, min(1, photo.masterStrength / 100))
         let blemishDisabled = photo.disabledSections.contains(PortraitSection.blemish.rawValue)
@@ -1986,45 +2350,7 @@ final class AppModel: ObservableObject {
         return ctx.makeImage() ?? img
     }
 
-    /// Encode `img` to `url`. The colour profile comes from the image's own tag
-    /// (sRGB or Display P3); EXIF/TIFF/GPS/IPTC are copied from `metadataFrom`
-    /// with orientation reset to 1, because the pixels are already upright.
-    nonisolated static func write(_ img: CGImage, to url: URL, type: String, quality: Double = 0.94,
-                                  metadataFrom sourceURL: URL? = nil) -> Bool {
-        guard let dest = CGImageDestinationCreateWithURL(
-            url as CFURL, type as CFString, 1, nil) else { return false }
-        var props = ImageMetadata.exportProperties(from: sourceURL, width: img.width, height: img.height)
-        if type != "public.png" {
-            props[kCGImageDestinationLossyCompressionQuality] = max(0.5, min(1.0, quality))
-        }
-        CGImageDestinationAddImage(dest, img, props.isEmpty ? nil : (props as CFDictionary))
-        return CGImageDestinationFinalize(dest)
-    }
 
-    /// Render one photo at full size for export. When the GPU can't hold it
-    /// (over the texture limit, or out of memory) the input is stepped down and
-    /// tried again; `reducedTo` is the long side used in that case.
-    nonisolated static func renderForExport(pipeline: Pipeline, source: CGImage, cache: FaceROICache,
-                                            params: PipelineParams,
-                                            faceEnabled: Bool) -> (image: CGImage, reducedTo: Int?)? {
-        let fullMax = max(source.width, source.height)
-        let first = min(fullMax, MetalRenderer.maxTextureDimension)
-        var sizes = [first]
-        for step in [8192, 6000, 4096, 2048] where step < first { sizes.append(step) }
-        defer { pipeline.renderer.releaseTargets(largerThan: 2200) }
-        for dim in sizes {
-            let input = dim < fullMax ? Pipeline.scaled(source, maxDim: dim) : source
-            var exportCache = pipeline.exportCache(from: cache, for: input)
-            // Own GPU session: the preview may be rendering the same photo on the
-            // render queue right now.
-            if exportCache.id == cache.id { exportCache.id = UUID() }
-            let out = try? pipeline.process(input, cache: exportCache, params: params, faceEnabled: faceEnabled)
-            pipeline.evictCache(exportCache.id)
-            if let out { return (out, dim < fullMax ? dim : nil) }
-            pipeline.renderer.releaseTargets(largerThan: 2200)
-        }
-        return nil
-    }
 }
 
 extension Pipeline: @unchecked Sendable {}

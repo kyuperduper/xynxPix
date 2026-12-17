@@ -20,6 +20,8 @@ struct PipelineParams {
     var pyramidBlemish: Double = 0              // 0..100 auto pyramid PatchMatch blemish removal
     var bgImage: CGImage? = nil                 // optional custom replacement background (bgReplaceMode==3)
     var crop: CropTransform = CropTransform()   // non-destructive crop / rotate / flip
+    var protectedFaceIndices: Set<Int> = []     // photo-local detection slots, never identities
+    var identitySafe = false                    // mild, constrained natural profile
     var split: Float = 0
     var showOriginal: Bool = false
     var seed: Float = 0
@@ -158,8 +160,15 @@ final class Pipeline {
     /// so interactive slider drags hit GPU directly with zero CPU re-decode or re-upload.
     func process(_ image: CGImage,
                  cache: FaceROICache,
-                 params: PipelineParams = PipelineParams(),
+                 params requested: PipelineParams = PipelineParams(),
                  faceEnabled: Bool = true) throws -> CGImage {
+        let protection = try requested.protectedFaceIndices.sorted().map { index in
+            guard let region = PeopleProtection.region(index, in: cache) else {
+                throw MetalRendererError.pipeline("보호할 인물 위치를 확인할 수 없습니다. 인물을 다시 검토해 주세요.")
+            }
+            return region
+        }
+        let params = PeopleProtection.effectiveParams(requested)
         let w = image.width, h = image.height
         guard max(w, h) <= MetalRenderer.maxTextureDimension else {
             throw MetalRendererError.pipeline("image \(w)×\(h) exceeds the GPU texture limit")
@@ -297,11 +306,12 @@ final class Pipeline {
             }
         }
 
-        let outRGBA = try renderer.renderRGBA(
+        var outRGBA = try renderer.renderRGBA(
             source: sourceTex, workSource: workTex, bgTexture: bgTex,
             mesh: mesh, isIdentityWarp: isIdentityWarp,
             masks: maskTex, globals: globals, faces: faceU, pal: pal, hsl: hsl,
             split: params.split, showOriginal: params.showOriginal, seed: params.seed)
+        PeopleProtection.restore(regions: protection, from: origRGBA, into: &outRGBA, width: w, height: h)
         let cg = try Pipeline.rgbaToCG(outRGBA, width: w, height: h, colorSpace: space)
         return params.crop.isIdentity ? cg : CropTransform.apply(cg, transform: params.crop)
     }
@@ -312,6 +322,9 @@ final class Pipeline {
                  params: PipelineParams = PipelineParams(),
                  masks: MaskTextures? = nil) throws -> CGImage {
         if let masks {
+            guard params.protectedFaceIndices.isEmpty, !params.identitySafe else {
+                throw MetalRendererError.pipeline("인물 보호에는 사진별 분석 캐시가 필요합니다.")
+            }
             // Explicit pre-supplied MaskTextures bypass cache rasterization
             let w = image.width, h = image.height
             let space = ColorManagement.workingSpace(for: image)

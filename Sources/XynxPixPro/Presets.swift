@@ -711,8 +711,18 @@ enum Presets {
 
     /// Load an image URL and bake any EXIF orientation metadata (1..8) into upright pixels.
     static func loadOrientedImage(url: URL) -> CGImage? {
-        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let raw = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        return loadOrientedImage(source: src)
+    }
+
+    /// Decode the exact bytes that were hashed when pinning a local project source.
+    static func loadOrientedImage(data: Data) -> CGImage? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return loadOrientedImage(source: src)
+    }
+
+    private static func loadOrientedImage(source src: CGImageSource) -> CGImage? {
+        guard let raw = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
         let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
         let orientation = (props?[kCGImagePropertyOrientation] as? Int)
             ?? ((props?[kCGImagePropertyTIFFDictionary] as? [CFString: Any])?[kCGImagePropertyTIFFOrientation] as? Int)
