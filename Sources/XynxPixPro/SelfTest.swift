@@ -41,6 +41,7 @@ enum SelfTest {
         step("Crop + Rotate + AutoLevel") { testCropTransform() }
         step("Color space + Metadata") { testColorAndMetadata() }
         #if canImport(Metal)
+        step("Safe delivery evidence") { testSafeDeliveryEvidence() }
         step("Photo-local face tone") { testFaceLocalTone() }
         step("Metal 6-pass GPU + Cache") { testMetalMultiPass() }
         #endif
@@ -387,6 +388,43 @@ enum SelfTest {
     }
 
     #if canImport(Metal)
+    private static func testSafeDeliveryEvidence() {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("xynx-receipt-fixture-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            let pixels: [UInt8] = [100, 71, 53, 255, 90, 70, 50, 255]
+            let image = try Pipeline.rgbaToCG(pixels, width: 2, height: 1)
+            let source = SafeDelivery.Source(id: UUID(), fileName: "fixture.jpg", originalURL: nil)
+            guard let entry = try SafeDelivery.plan(sources: [source], destination: folder, suffix: "", fileExtension: "png").first else {
+                check(false, "Receipt fixture has a planned path")
+                return
+            }
+            var recorded: SafeDelivery.Fingerprint?
+            _ = try SafeDelivery.write(image, to: entry, type: "public.png", quality: 1) { staged in
+                recorded = staged
+                let before = try SafeDelivery.evidence(for: entry, expected: staged)
+                check(staged.isValid && before == .absent, "Flush + digest callback happens before publishing")
+            }
+            let reopened = try SafeDelivery.resumeEntry(source: source, destination: folder, identity: entry.destinationIdentity,
+                                                        name: entry.fixedName, ext: "png")
+            let verified = try SafeDelivery.evidence(for: reopened, expected: recorded)
+            let noProof = try SafeDelivery.evidence(for: reopened, expected: nil)
+            check(verified == .verified && noProof == .unverified, "Only bytes matching the receipt count as verified")
+            let original = try Data(contentsOf: reopened.outputURL)
+            let second = try? SafeDelivery.write(image, to: reopened, type: "public.png", quality: 1)
+            let stillOriginal = try Data(contentsOf: reopened.outputURL)
+            check(second == nil && original == stillOriginal, "Existing output remains byte-identical on name collision")
+            var changed = original
+            changed[changed.startIndex] ^= 1 // synthetic file of identical length
+            try changed.write(to: reopened.outputURL, options: .atomic)
+            let changedEvidence = try SafeDelivery.evidence(for: reopened, expected: recorded)
+            check(changedEvidence == .unverified, "A same-sized edited result has no valid delivery evidence")
+        } catch {
+            check(false, "Receipt evidence fixture: \(error)")
+        }
+    }
+
     private static func testFaceLocalTone() {
         func detection(x: Double) -> DetectedFace {
             let points = (0..<DetectConfig.faceMinLandmarks).map { i in
