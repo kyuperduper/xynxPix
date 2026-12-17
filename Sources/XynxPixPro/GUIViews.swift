@@ -125,6 +125,9 @@ struct ContentView: View {
         .sheet(isPresented: $model.showDeliveryResults) {
             DeliveryResultsSheet().environmentObject(model)
         }
+        .sheet(isPresented: $model.showCullComparison) {
+            CullComparisonSheet().environmentObject(model)
+        }
         .sheet(isPresented: Binding(
             get: { model.protectionEditorPhotoID != nil },
             set: { if !$0 { model.closeProtectionEditor() } }
@@ -292,6 +295,8 @@ private struct TopStudioBar: View {
                         .disabled(!model.canExportCurrent || model.deliveryInProgress)
                     Button("필터 내 승인 \(model.approvedVisibleCount)장 내보내기…") { model.openExportSheet(batch: true) }
                         .disabled(model.approvedVisibleCount == 0 || !model.isReady || model.deliveryInProgress)
+                    Button("컷 비교·선별…") { model.openCull() }
+                        .disabled(model.photos.isEmpty || model.deliveryInProgress)
                     Button("검토·출고 열기") {
                         model.workspaceMode = .delivery
                         model.canvasTool = .hand
@@ -2213,6 +2218,8 @@ private struct LibraryGridView: View {
                 }.labelsHidden().frame(width: 90)
 
                 Spacer()
+                Button("컷 비교…") { model.openCull() }
+                    .disabled(model.photos.isEmpty || model.deliveryInProgress)
                 Button { model.openImages() } label: {
                     Label("사진 가져오기", systemImage: "plus")
                         .font(.caption.bold())
@@ -2573,7 +2580,13 @@ private struct DeliveryReviewLane: View {
         let shown = model.filteredPhotos
         let current = shown.filter { classify($0) == bucket }
         VStack(alignment: .leading, spacing: 12) {
-            Text("검토 대기열").font(.headline)
+            HStack {
+                Text("검토 대기열").font(.headline)
+                Spacer()
+                Button("컷 비교…") { model.openCull() }
+                    .controlSize(.small)
+                    .disabled(model.photos.isEmpty || model.deliveryInProgress)
+            }
             Text("사진 필터: \(model.photoFilter.rawValue) · \(shown.count)장")
                 .font(.caption2).foregroundStyle(StudioTheme.textMuted)
             Picker("검토 상태", selection: $bucket) {

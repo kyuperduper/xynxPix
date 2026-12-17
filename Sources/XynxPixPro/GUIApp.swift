@@ -158,6 +158,7 @@ enum PhotoFilter: String, CaseIterable, Identifiable {
     case flagged = "플래그"
     case rated3  = "★3+"
     case edited  = "보정됨"
+    case picked  = "선정"
     var id: String { rawValue }
 }
 
@@ -320,6 +321,7 @@ struct PhotoItem: Identifiable {
     // Library metadata
     var rating: Int = 0
     var flagged: Bool = false
+    var pickedForCull: Bool = false
 
     // Per-photo linear history (index 0 = initial state)
     var history: [EditSnapshot] = []
@@ -378,6 +380,7 @@ private struct FrozenDelivery {
     let suffix: String
     let metadata: SafeDelivery.Metadata
     var prior: DeliveryReceipt? = nil
+    var onlyPicked = false
 }
 
 private struct CheckedDelivery {
@@ -399,7 +402,7 @@ private enum DeliveryRenderIssue: LocalizedError {
         switch self {
         case .texture: return "원본 해상도가 이 기기의 렌더 한도를 넘습니다. 해상도를 직접 지정해 다시 계획하세요."
         case .explicitResize: return "요청한 해상도를 만들 수 없습니다. 더 낮은 해상도를 선택해 주세요."
-        case .unreviewed: return "승인 뒤 보정이나 보호 설정이 바뀌었습니다. 다시 검토해 주세요."
+        case .unreviewed: return "계획 뒤 승인, 선정 또는 보정·보호 상태가 바뀌었습니다. 다시 검토해 주세요."
         }
     }
 }
@@ -493,6 +496,7 @@ final class AppModel: ObservableObject {
     @Published var exportSuffix: String = "_xynxpix"
     @Published var exportKeepOriginalMetadata = false
     @Published var showDeliveryResults = false
+    @Published var showCullComparison = false
     @Published var deliveryResults: [DeliveryFileResult] = []
     @Published var deliveryInProgress = false
     @Published var deliveryRecoveryBusy = false
@@ -576,6 +580,7 @@ final class AppModel: ObservableObject {
         case .flagged: base = photos.filter { $0.flagged }
         case .rated3:  base = photos.filter { $0.rating >= 3 }
         case .edited:  base = photos.filter { $0.isEdited }
+        case .picked:  base = photos.filter { $0.pickedForCull }
         }
         switch photoSort {
         case .added:  return base
@@ -2012,14 +2017,14 @@ final class AppModel: ObservableObject {
     }
 
     func deliveryApproved(_ photo: PhotoItem) -> Bool {
-        guard !photo.heldForDelivery, photo.isAnalyzed, !photo.protectionNeedsReview,
-              faceToneIssue(for: photo) == nil,
-              let approved = photo.approval else { return false }
+        guard let approved = photo.approval, !photo.heldForDelivery,
+              photo.isAnalyzed, !photo.protectionNeedsReview,
+              faceToneIssue(for: photo) == nil else { return false }
         return approved == deliveryStamp(for: photo)
     }
 
     var canApproveDelivery: Bool {
-        guard protectionEditorPhotoID == nil,
+        guard protectionEditorPhotoID == nil, !showCullComparison,
               let photo = activePhoto, photo.isAnalyzed, photo.sourceReference != nil,
               !photo.protectionNeedsReview, faceToneIssue(for: photo) == nil,
               !showOriginal, !compareSplitOn, !isRendering,
@@ -2041,11 +2046,115 @@ final class AppModel: ObservableObject {
     }
 
     func holdDelivery() {
-        guard let i = activeIndex else { return }
-        photos[i].heldForDelivery = true
+        guard let activePhotoID else { return }
+        setCullHold(true, for: activePhotoID)
+    }
+
+    func setCullHold(_ hold: Bool, for id: UUID) {
+        guard !deliveryInProgress, let i = photos.firstIndex(where: { $0.id == id }),
+              photos[i].heldForDelivery != hold else { return }
+        photos[i].heldForDelivery = hold
         photos[i].wasApprovedBeforeRestore = false
         photos[i].approval = nil
+        photos[i].approvalPreviewDigest = nil
         queueProjectCheckpoint()
+    }
+
+    func setCullPick(_ picked: Bool, for id: UUID) {
+        guard !deliveryInProgress, let i = photos.firstIndex(where: { $0.id == id }),
+              photos[i].pickedForCull != picked else { return }
+        photos[i].pickedForCull = picked
+        queueProjectCheckpoint()
+    }
+
+    func openCull() {
+        guard !photos.isEmpty, protectionEditorPhotoID == nil, !deliveryInProgress else { return }
+        showCullComparison = true
+    }
+
+    func reviewCullSelection(preferred id: UUID?) {
+        guard photos.contains(where: \.pickedForCull) else { return }
+        photoFilter = .picked
+        workspaceMode = .delivery
+        canvasTool = .hand
+        showFaceOverlay = true
+        let needsFullPreview = showOriginal || compareSplitOn
+        showOriginal = false
+        compareSplitOn = false
+        showCullComparison = false
+        if let preferred = filteredPhotos.first(where: { $0.id == id }) ?? filteredPhotos.first(where: { !$0.heldForDelivery }) ?? filteredPhotos.first {
+            if activePhotoID == preferred.id {
+                if needsFullPreview { scheduleRender() }
+            } else {
+                selectPhoto(preferred.id)
+            }
+        }
+    }
+
+    /// Does not select the photo, alter its preview cache, grant approval, or
+    /// request work for any photo outside the two visible panes.
+    func makeCullFrames(_ requested: [CullFrameKey], ticket: CullPreviewTicket,
+                        completion: @escaping ([CullFrameKey: CullFrame]) -> Void) {
+        guard requested.count <= 2 else { return }
+        let unique = Array(Set(requested))
+        let pipeline = self.pipeline
+        let specs = unique.map { key -> CullRenderSpec in
+            guard let photo = photos.first(where: { $0.id == key.photoID }) else {
+                return CullRenderSpec(key: key, content: .unavailable("이 사진을 더 이상 프로젝트에 찾을 수 없습니다."))
+            }
+            switch key.kind {
+            case .original:
+                return CullRenderSpec(key: key, content: .original(photo.originalSourceImage, CropTransform()))
+            case .croppedOriginal:
+                return CullRenderSpec(key: key, content: .original(photo.originalSourceImage, photo.crop))
+            case .result:
+                guard photo.isAnalyzed else {
+                    return CullRenderSpec(key: key, content: .unavailable("분석 대기 · 끝나면 현재 보정을 표시합니다."))
+                }
+                guard !photo.protectionNeedsReview else {
+                    return CullRenderSpec(key: key, content: .unavailable("출고 검토에서 얼굴 보호를 다시 지정해야 합니다."))
+                }
+                if let issue = faceToneIssue(for: photo) {
+                    return CullRenderSpec(key: key, content: .unavailable(issue))
+                }
+                if photo.previewStamp == deliveryStamp(for: photo), let exact = photo.renderedPreview {
+                    return CullRenderSpec(key: key, content: .exact(exact))
+                }
+                return CullRenderSpec(key: key, content: .render(photo.previewSource, photo.roiCache,
+                                      buildPipelineParams(for: photo, exportMode: true), faceRetouchOn))
+            }
+        }
+        queue.async {
+            var frames: [CullFrameKey: CullFrame] = [:]
+            for spec in specs {
+                guard !ticket.isCancelled else { return }
+                switch spec.content {
+                case .unavailable(let message): frames[spec.key] = .unavailable(message)
+                case .original(let image, let crop):
+                    let proxy = Pipeline.scaled(image, maxDim: 1600)
+                    frames[spec.key] = .image(crop.isIdentity ? proxy : CropTransform.apply(proxy, transform: crop))
+                case .exact(let image): frames[spec.key] = .image(image)
+                case .render(let source, var cache, let params, let portraitOn):
+                    guard let pipeline else {
+                        frames[spec.key] = .unavailable("이 기기에서 현재 보정 미리보기를 만들 수 없습니다.")
+                        continue
+                    }
+                    cache.id = UUID()
+                    defer { pipeline.evictCache(cache.id) }
+                    do {
+                        let image = try pipeline.process(source, cache: cache, params: params, faceEnabled: portraitOn)
+                        frames[spec.key] = .image(image)
+                    } catch {
+                        frames[spec.key] = .unavailable("현재 보정 미리보기를 만들지 못했습니다.")
+                    }
+                }
+            }
+            let result = frames
+            DispatchQueue.main.async {
+                guard !ticket.isCancelled else { return }
+                completion(result)
+            }
+        }
     }
 
     func resetDeliveryReview() {
@@ -2401,7 +2510,8 @@ final class AppModel: ObservableObject {
         guard let checkedDelivery else { return 0 }
         return checkedDelivery.receipt.rows.filter { row in
             checkedDelivery.waiting.contains(row.id) && photos.contains { photo in
-                photo.id == row.id && photo.sourceReference?.sha256 == row.sourceHash && deliveryApproved(photo)
+                photo.id == row.id && photo.sourceReference?.sha256 == row.sourceHash &&
+                (checkedDelivery.receipt.selectedOnly != true || photo.pickedForCull) && deliveryApproved(photo)
             }
         }.count
     }
@@ -2444,6 +2554,7 @@ final class AppModel: ObservableObject {
             status = "현재 범위에 승인한 사진이 없습니다."
             return
         }
+        let onlyPicked = exportIsBatch && photoFilter == .picked
         guard approved.count <= DeliveryReceipt.maxFiles else {
             status = DeliveryReceipt.Issue.tooMany.localizedDescription
             return
@@ -2473,7 +2584,8 @@ final class AppModel: ObservableObject {
                                                 reservingOriginalURLs: photos.compactMap(\.url))
             checkedDelivery = nil
             frozenDelivery = FrozenDelivery(entries: entries, jobs: jobs, directory: folder, format: format,
-                                            quality: quality, resolution: resize, suffix: suffix, metadata: metadata)
+                                            quality: quality, resolution: resize, suffix: suffix, metadata: metadata,
+                                            onlyPicked: onlyPicked)
             deliveryResults = entries.map { DeliveryFileResult(id: $0.id, fileName: $0.fileName, outputURL: $0.outputURL) }
             showDeliveryResults = true
         } catch {
@@ -2486,7 +2598,7 @@ final class AppModel: ObservableObject {
         let invalid = plan.entries.filter { entry in
             guard let photo = photos.first(where: { $0.id == entry.id }),
                   let reviewed = plan.jobs[entry.id]?.approved else { return true }
-            return !deliveryApproved(photo) || photo.approval != reviewed
+            return !deliveryApproved(photo) || photo.approval != reviewed || (plan.onlyPicked && !photo.pickedForCull)
         }
         guard invalid.isEmpty else {
             for entry in invalid {
@@ -2599,9 +2711,10 @@ final class AppModel: ObservableObject {
                                        sourceHash: job.reference.sha256, sourceBytes: job.reference.byteCount,
                                        revision: job.revision)
         }
-        return DeliveryReceipt(version: 1, id: UUID(), folder: plan.directory, identity: first.destinationIdentity,
+        return DeliveryReceipt(version: plan.onlyPicked ? 2 : 1, id: UUID(), folder: plan.directory, identity: first.destinationIdentity,
                                format: plan.format.rawValue, fileExtension: plan.format.ext, quality: plan.quality,
-                               resolution: plan.resolution, metadata: plan.metadata, rows: rows)
+                               resolution: plan.resolution, metadata: plan.metadata,
+                               selectedOnly: plan.onlyPicked ? true : nil, rows: rows)
     }
 
     func stopDelivery() { deliveryStopRequest?.stop() }
@@ -2697,6 +2810,11 @@ final class AppModel: ObservableObject {
             for row in checkedDelivery.receipt.rows where checkedDelivery.waiting.contains(row.id) {
                 guard let photo = photos.first(where: { $0.id == row.id }), deliveryApproved(photo),
                       let job = makeFrozenJob(for: photo) else { continue }
+                if checkedDelivery.receipt.selectedOnly == true && !photo.pickedForCull {
+                    updateDeliveryResult(id: row.id, state: .paused,
+                                         detail: "선정 컷 출고에 포함된 사진입니다. 현재 선정 목록에서 빠져 이어가지 않습니다.")
+                    continue
+                }
                 guard job.reference.sha256 == row.sourceHash, job.reference.byteCount == row.sourceBytes,
                       let priorRevision = row.revision, job.revision == priorRevision else {
                     updateDeliveryResult(id: row.id, state: .paused,
@@ -2714,7 +2832,8 @@ final class AppModel: ObservableObject {
             frozenDelivery = FrozenDelivery(entries: entries, jobs: jobs, directory: checkedDelivery.folder,
                                             format: format, quality: checkedDelivery.receipt.quality,
                                             resolution: checkedDelivery.receipt.resolution, suffix: "",
-                                            metadata: checkedDelivery.receipt.metadata, prior: checkedDelivery.receipt)
+                                            metadata: checkedDelivery.receipt.metadata, prior: checkedDelivery.receipt,
+                                            onlyPicked: checkedDelivery.receipt.selectedOnly == true)
             for entry in entries {
                 updateDeliveryResult(id: entry.id, state: .ready, detail: "같은 수정본 재승인 · 아직 저장하지 않음")
             }

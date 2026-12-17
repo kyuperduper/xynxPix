@@ -17,6 +17,7 @@ struct DeliveryReceipt: Codable, Equatable {
     let quality: Double
     let resolution: Int
     let metadata: SafeDelivery.Metadata
+    var selectedOnly: Bool?  // absent in pre-cull v1 journals
     var rows: [Row]
 
     struct Row: Codable, Equatable, Identifiable {
@@ -49,7 +50,8 @@ struct DeliveryReceipt: Codable, Equatable {
     }
 
     func validate() throws {
-        guard version == 1, folder.isFileURL, !rows.isEmpty, rows.count <= Self.maxFiles,
+        guard ((version == 1 && selectedOnly != true) || (version == 2 && selectedOnly == true)),
+              folder.isFileURL, !rows.isEmpty, rows.count <= Self.maxFiles,
               Set(rows.map(\.id)).count == rows.count,
               Set(rows.map { $0.outputName.precomposedStringWithCanonicalMapping
                   .folding(options: [.caseInsensitive, .widthInsensitive], locale: Locale(identifier: "en_US_POSIX")) }).count == rows.count,

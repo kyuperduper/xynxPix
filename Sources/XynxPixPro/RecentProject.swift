@@ -35,7 +35,9 @@ private struct RecentPhoto: Codable {
     var flagged: Bool
     var held: Bool
     var wasApproved: Bool
+    var pickedForCull: Bool?
     var requiredVersion: Int {
+        if pickedForCull == true { return 5 }
         if source.rawDevelopment != nil { return 4 }
         return max(current.requiredVersion, history.map(\.requiredVersion).max() ?? 1)
     }
@@ -210,7 +212,7 @@ final class ProjectCheckpointWorker: @unchecked Sendable {
                 current: try encode(input.current, original: photo.originalSourceImage, name: photo.fileName),
                 history: try photo.history.map { try encode($0, original: photo.originalSourceImage, name: photo.fileName) },
                 cursor: photo.historyIndex, rating: photo.rating, flagged: photo.flagged,
-                held: photo.heldForDelivery, wasApproved: input.approved
+                held: photo.heldForDelivery, wasApproved: input.approved, pickedForCull: photo.pickedForCull ? true : nil
             )
         }
         // Older builds must refuse newer masks/tones, not silently render
@@ -224,7 +226,7 @@ final class ProjectCheckpointWorker: @unchecked Sendable {
     func reopen(candidateURLs: [URL]) throws -> (photos: [PhotoItem], active: UUID?, portraitOn: Bool, toReview: Int)? {
         let store = try LocalProjectStore()
         guard let document = try store.load(RecentProject.self) else { return nil }
-        guard (1...4).contains(document.version),
+        guard (1...5).contains(document.version),
               document.photos.allSatisfy({ $0.requiredVersion <= document.version }),
               Set(document.photos.map(\.id)).count == document.photos.count else { throw RecentProjectIssue.version }
         // Hash selected replacement candidates first; never select based on name.
@@ -309,6 +311,7 @@ final class ProjectCheckpointWorker: @unchecked Sendable {
             photo.protectionLayout = current.protectionLayout
             photo.protectionNeedsReview = current.protectionNeedsReview
             photo.flagged = record.flagged
+            photo.pickedForCull = record.pickedForCull ?? false
             photo.rating = min(5, max(0, record.rating))
             photo.heldForDelivery = record.held
             photo.wasApprovedBeforeRestore = record.wasApproved
