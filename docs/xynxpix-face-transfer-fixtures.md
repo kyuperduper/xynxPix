@@ -1,0 +1,17 @@
+# Native face-tone transfer acceptance fixtures
+
+This is a reviewed **copy of two values**, not same-person recognition, facial identity matching or automatic tone matching under different lighting. Maximum: one face per target photo, 60 targets per draft. No render job, export, web sync or sidecar draft is started by applying. The normal private checkpoint persists the resulting per-photo anchored edit and undo state.
+
+Entry: macOS **인물 보정 → 얼굴별 톤 → select a face with applied values → 이 얼굴 톤을 여러 사진에…**. Select a distinct photo, select its face against the numbered reference, request a comparison, add it, and finally confirm the exact target list. The before/after cards use the real native preview renderer and source crop. They are reduced-size comparisons, not proof of an exported file.
+
+| Synthetic setup | Expected observation |
+|---|---|
+| A has Alice #1 and Bob #2. In B the positions/order are reversed; C is a third separate photo. Give A#1 different brightness and shadow values. | B initially has no selected face. Add B#2 and choose C#1 explicitly. Review both comparisons, remove C and confirm. Only B#2 changes. A, Bob in B, all of C and their unrelated photo settings remain unchanged. Output of these unchanged samples must match their own unlocalized comparison when decoded on the same lossless raster. |
+| B#2 already has face tone; B#1 already has a different tone and B is approved. | B#2 displays its prior two values. It cannot be added without checking its specific replacement. B#1 retains its prior edits. Confirmation revokes B’s approval; a new preview and approval are required even if the target is later undone. A and C approval records do not change. |
+| Put a manual ellipse or brush across B’s selected face, turn on a detected-face protection, or make B’s detections overlap. Try a distinct byte-identical duplicate of A. | Do not produce an applicable target for the guarded face or byte-identical copy. Their protections and values are unchanged. A manual mask’s conservative boundary may block a target even if only its edge touches. |
+| Add valid selections B and C, then change C's crop, hold, approval, color settings or detection geometry before confirming. Separately alter A's source tone after target preview. | On stale state, reject the entire plan, with no partial update in B. Remove or re-preview stale destinations. Changed source tone requires reopening the transfer from the source face. Try rapid photo switching while a preview is queued: a late comparison must not appear under the new target. |
+| Choose two faces for B in succession and confirm only the latter. Try adding more than 60 distinct photos. | The list shows which *single* face is chosen for B. The cap requires another batch, rather than replacing or accepting hidden destinations. |
+| Hold B, apply, visit B, undo/redo, relaunch the project. Also try C with a rotated/cropped output. | Hold remains. Undo is one step for B, not an edit to A or other photos. Project restore preserves the exact face anchor and re-review. Output crop moves with the tone as in the single-face workflow. Restore does not restore the transient transfer list or any prior approval. |
+| Open comparison and then cancel without applying. | No photo state, approval or output file changes; no network or external file export is requested. |
+
+These fixtures are authored work, not a test run on this change.
