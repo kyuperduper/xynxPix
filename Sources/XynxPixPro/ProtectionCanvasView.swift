@@ -1,10 +1,75 @@
 #if canImport(SwiftUI) && canImport(AppKit) && canImport(Metal)
 import SwiftUI
 
+/// Display the same original-coordinate shape in the protection editor and preview.
+struct ProtectionMaskOutline: View {
+    let region: ManualProtectionRegion
+    let fittedSize: CGSize
+    let color: Color
+
+    var body: some View {
+        Canvas { context, _ in
+            let scale = fittedSize
+            func map(_ point: CGPoint) -> CGPoint {
+                CGPoint(x: point.x * scale.width, y: point.y * scale.height)
+            }
+            if region.shape == .brush {
+                let dots = region.stroke.map(map)
+                guard let first = dots.first else { return }
+                let r = CGFloat(region.radius) * min(scale.width, scale.height)
+                let edge = r * (1 + 2 * CGFloat(region.feather))
+                if dots.count == 1 || dots.allSatisfy({ $0 == first }) {
+                    func circle(_ radius: CGFloat) -> Path {
+                        Path(ellipseIn: CGRect(x: first.x - radius, y: first.y - radius,
+                                               width: 2 * radius, height: 2 * radius))
+                    }
+                    context.fill(circle(edge), with: .color(color.opacity(0.10)))
+                    context.fill(circle(r), with: .color(color.opacity(0.25)))
+                    context.stroke(circle(r), with: .color(color), lineWidth: 1)
+                } else {
+                    var line = Path()
+                    line.move(to: first)
+                    for dot in dots.dropFirst() { line.addLine(to: dot) }
+                    context.stroke(line, with: .color(color.opacity(0.10)),
+                                   style: StrokeStyle(lineWidth: 2 * edge, lineCap: .round, lineJoin: .round))
+                    context.stroke(line, with: .color(color.opacity(0.25)),
+                                   style: StrokeStyle(lineWidth: 2 * r, lineCap: .round, lineJoin: .round))
+                    context.stroke(line, with: .color(color),
+                                   style: StrokeStyle(lineWidth: 1, lineCap: .round, dash: [4, 3]))
+                }
+            } else {
+                let unit = region.unitRect
+                let core = CGRect(x: unit.minX * scale.width, y: unit.minY * scale.height,
+                                  width: unit.width * scale.width, height: unit.height * scale.height)
+                let edge = core.insetBy(dx: -core.width * CGFloat(region.feather),
+                                        dy: -core.height * CGFloat(region.feather))
+                func shape(_ rect: CGRect) -> Path {
+                    region.shape == .ellipse ? Path(ellipseIn: rect) : Path(rect)
+                }
+                if region.feather > 0 {
+                    context.stroke(shape(edge), with: .color(color.opacity(0.75)),
+                                   style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                }
+                context.fill(shape(core), with: .color(color.opacity(0.15)))
+                context.stroke(shape(core), with: .color(color), lineWidth: 1.5)
+            }
+        }
+        .frame(width: fittedSize.width, height: fittedSize.height)
+        .clipped().allowsHitTesting(false).accessibilityHidden(true)
+    }
+}
+
 struct FaceProtectionEditor: View {
     @EnvironmentObject private var model: AppModel
     let photoID: UUID
 
+    @State private var tool: ManualProtectionShape = .ellipse
+    @State private var draftShape: ManualProtectionShape = .ellipse
+    @State private var feather = 0.15
+    @State private var radius = 0.025
+    @State private var draftStroke = [CGPoint]()
+    @State private var liveStroke = [CGPoint]()
+    @State private var strokeTooLong = false
     @State private var drawing = false
     @State private var dragPreview: CGRect?
     @State private var editingID: UUID?
@@ -17,7 +82,7 @@ struct FaceProtectionEditor: View {
     @State private var saveError = false
 
     private let accent = Color(red: 0.37, green: 0.84, blue: 0.79)
-    private var hasDraft: Bool { showFields || dragPreview != nil }
+    private var hasDraft: Bool { showFields || dragPreview != nil || !liveStroke.isEmpty }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
@@ -42,9 +107,35 @@ struct FaceProtectionEditor: View {
                         HStack {
                             Label("원본 영역", systemImage: "viewfinder").font(.headline)
                             Spacer()
-                            Toggle("드래그로 영역 추가", isOn: $drawing)
+                            Picker("보호 영역 도구", selection: $tool) {
+                                ForEach([ManualProtectionShape.ellipse, .brush, .rectangle], id: \.self) { shape in
+                                    Text(toolName(shape)).tag(shape)
+                                }
+                            }
+                            .pickerStyle(.segmented).labelsHidden().frame(width: 198)
+                            .disabled(hasDraft)
+                            Toggle("사진 위에 그리기", isOn: $drawing)
                                 .toggleStyle(.switch).controlSize(.small)
+                                .onChange(of: drawing) { _, enabled in
+                                    if enabled { strokeTooLong = false }
+                                    if !enabled { liveStroke = []; dragPreview = nil }
+                                }
                                 .disabled(showFields || photo.manualProtectionRegions.count >= ManualProtectionRegion.limit)
+                        }
+                        if tool == .brush && !showFields {
+                            HStack {
+                                Slider(value: $radius, in: ManualProtectionRegion.radiusRange) {
+                                    Text("브러시 크기")
+                                }
+                                .accessibilityValue("\(Int((radius * 200).rounded()))%, 사진 짧은 변 기준 지름")
+                                Text("지름 \(Int((radius * 200).rounded()))%")
+                                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            }
+                            .disabled(!liveStroke.isEmpty)
+                        }
+                        if strokeTooLong {
+                            Text("브러시 선이 너무 깁니다. 저장하지 않았습니다. 짧은 선을 여러 번 나눠 그리세요.")
+                                .font(.caption).foregroundStyle(.orange)
                         }
                         canvas(photo)
                         HStack(spacing: 12) {
@@ -120,26 +211,21 @@ struct FaceProtectionEditor: View {
                     }
                 }
 
-                ForEach(Array(photo.manualProtectionRegions.enumerated()), id: \.element.id) { index, region in
-                    marker(region.unitRect, in: fit, title: "직접 \(index + 1)", color: .orange, solid: true)
-                        .allowsHitTesting(false).accessibilityHidden(true)
+                ForEach(photo.manualProtectionRegions) { region in
+                    ProtectionMaskOutline(region: region, fittedSize: fit.size, color: .orange)
+                        .position(x: fit.midX, y: fit.midY)
                 }
-                if let draft = dragPreview ?? draftRect {
-                    marker(draft, in: fit, title: "저장 전", color: .yellow, solid: false)
-                        .allowsHitTesting(false).accessibilityHidden(true)
+                if let draft = liveRegion ?? draftRegion {
+                    ProtectionMaskOutline(region: draft, fittedSize: fit.size, color: .yellow)
+                        .position(x: fit.midX, y: fit.midY)
                 }
                 if drawing {
                     Rectangle().fill(.clear).contentShape(Rectangle())
                         .frame(width: w, height: h).position(x: fit.midX, y: fit.midY)
-                        .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .named("protectionCanvas"))
-                            .onChanged { value in dragPreview = unitRect(start: value.startLocation, end: value.location, in: fit) }
-                            .onEnded { value in
-                                dragPreview = nil
-                                let rect = unitRect(start: value.startLocation, end: value.location, in: fit)
-                                guard ManualProtectionRegion(unitRect: rect) != nil else { return }
-                                setDraft(rect, editing: nil)
-                                drawing = false
-                            })
+                        .gesture(DragGesture(minimumDistance: tool == .brush ? 0 : 4,
+                                             coordinateSpace: .named("protectionCanvas"))
+                            .onChanged { value in updateGesture(value, in: fit) }
+                            .onEnded { value in endGesture(value, in: fit) })
                         .accessibilityHidden(true)
                 }
             }
@@ -204,7 +290,7 @@ struct FaceProtectionEditor: View {
                 .font(.subheadline.weight(.semibold)).foregroundStyle(.orange)
             ForEach(Array(photo.manualProtectionRegions.enumerated()), id: \.element.id) { index, region in
                 HStack {
-                    Button("영역 \(index + 1) 편집") { setDraft(region.unitRect, editing: region.id) }
+                    Button("\(index + 1). \(toolName(region.shape)) 편집") { editDraft(region) }
                         .disabled(showFields)
                     Spacer()
                     Button {
@@ -215,27 +301,46 @@ struct FaceProtectionEditor: View {
                         .disabled(showFields)
                 }
             }
-            Button { setDraft(CGRect(x: 0.35, y: 0.30, width: 0.30, height: 0.40), editing: nil) } label: {
+            Button { beginKeyboardDraft() } label: {
                 Label("영역 추가 (좌표 입력)", systemImage: "plus")
             }
             .disabled(showFields || photo.manualProtectionRegions.count >= ManualProtectionRegion.limit)
-            .accessibilityHint("원본의 왼쪽과 위쪽 위치, 너비, 높이를 퍼센트로 지정합니다.")
+            .accessibilityHint("원본 좌표 또는 브러시의 시작점과 끝점을 퍼센트로 입력합니다.")
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func coordinateEditor(_ photo: PhotoItem) -> some View {
         VStack(alignment: .leading, spacing: 7) {
-            Text(editingID == nil ? "새 영역 좌표 (%)" : "영역 좌표 수정 (%)").font(.subheadline.weight(.semibold))
-            HStack {
-                coordinate("왼쪽", value: $x)
-                coordinate("위쪽", value: $y)
+            Text("(toolName(draftShape)) (editingID == nil ? "추가" : "편집")")
+                .font(.subheadline.weight(.semibold))
+            if draftShape != .brush || draftStroke.isEmpty {
+                HStack {
+                    coordinate(draftShape == .brush ? "시작 X" : "왼쪽", value: $x)
+                    coordinate(draftShape == .brush ? "시작 Y" : "위쪽", value: $y)
+                }
+                HStack {
+                    coordinate(draftShape == .brush ? "끝 X" : "너비", value: $width)
+                    coordinate(draftShape == .brush ? "끝 Y" : "높이", value: $height)
+                }
+                if draftShape == .brush {
+                    Text("시작과 끝을 같게 두면 한 점을 보호합니다.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
             }
-            HStack {
-                coordinate("너비", value: $width)
-                coordinate("높이", value: $height)
+            if draftShape == .brush {
+                Slider(value: $radius, in: ManualProtectionRegion.radiusRange) {
+                    Text("브러시 크기")
+                }
+                .accessibilityValue("(Int((radius * 200).rounded()))%, 사진 짧은 변 기준 지름")
             }
-            if saveError || draftRect == nil {
+            Slider(value: $feather, in: ManualProtectionRegion.featherRange, step: 0.01) {
+                Text("가장자리 부드러움")
+            }
+            .accessibilityValue("(Int((feather * 100).rounded()))%")
+            Text("가장자리 (Int((feather * 100).rounded()))% · 영역 안쪽은 원본 유지")
+                .font(.caption2).foregroundStyle(.secondary)
+            if saveError || draftRegion == nil {
                 Text(saveError ? "영역을 저장하지 못했습니다. 원본과 사진 상태를 확인하세요." : "사진 안의 유효한 영역을 지정하세요.")
                     .font(.caption).foregroundStyle(.orange)
             }
@@ -243,14 +348,14 @@ struct FaceProtectionEditor: View {
                 Button("취소") { clearDraft() }
                 Spacer()
                 Button("보호 영역 저장") {
-                    guard let rect = draftRect else { return }
-                    if model.saveManualProtection(in: photo.id, id: editingID, unitRect: rect) {
+                    guard let region = draftRegion else { return }
+                    if model.saveManualProtection(in: photo.id, region: region, replacing: editingID) {
                         model.showFaceOverlay = true
                         clearDraft()
                     } else { saveError = true }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(draftRect == nil)
+                .disabled(draftRegion == nil)
             }
         }
         .padding(10).background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
@@ -264,35 +369,129 @@ struct FaceProtectionEditor: View {
         }
     }
 
-    private var draftRect: CGRect? {
-        guard showFields,
-              let left = parse(x), let top = parse(y), let w = parse(width), let h = parse(height),
-              left >= 0, top >= 0, w > 0, h > 0, left + w <= 100.000000001, top + h <= 100.000000001 else { return nil }
-        let rect = CGRect(x: left / 100, y: top / 100, width: min(w / 100, 1 - left / 100),
-                          height: min(h / 100, 1 - top / 100))
-        return ManualProtectionRegion(unitRect: rect)?.unitRect
+    private var draftRegion: ManualProtectionRegion? {
+        guard showFields else { return nil }
+        let id = editingID ?? draftID
+        if draftShape == .brush, !draftStroke.isEmpty {
+            return ManualProtectionRegion(id: id, stroke: draftStroke, radius: radius, feather: feather)
+        }
+        guard let a = parse(x), let b = parse(y), let c = parse(width), let d = parse(height) else { return nil }
+        if draftShape == .brush {
+            guard [a, b, c, d].allSatisfy({ (0...100).contains($0) }) else { return nil }
+            let start = CGPoint(x: a / 100, y: b / 100), end = CGPoint(x: c / 100, y: d / 100)
+            return ManualProtectionRegion(id: id, stroke: start == end ? [start] : [start, end],
+                                          radius: radius, feather: feather)
+        }
+        guard a >= 0, b >= 0, c > 0, d > 0, a + c <= 100.000000001, b + d <= 100.000000001 else { return nil }
+        let rect = CGRect(x: a / 100, y: b / 100, width: min(c / 100, 1 - a / 100),
+                          height: min(d / 100, 1 - b / 100))
+        return ManualProtectionRegion(id: id, unitRect: rect, shape: draftShape, feather: feather)
     }
+
+    private var liveRegion: ManualProtectionRegion? {
+        if let dragPreview { return ManualProtectionRegion(unitRect: dragPreview, shape: tool) }
+        return ManualProtectionRegion(stroke: liveStroke, radius: radius)
+    }
+
+    @State private var draftID = UUID()
 
     private func parse(_ text: String) -> Double? {
         let number = Double(text.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: "."))
         return number?.isFinite == true ? number : nil
     }
 
-    private func setDraft(_ rect: CGRect, editing id: UUID?) {
-        // Keep drag coordinates at full precision; rounding both an origin and a
-        // dimension independently could push a valid edge region outside the photo.
+    private func toolName(_ shape: ManualProtectionShape) -> String {
+        switch shape {
+        case .ellipse: return "타원"
+        case .rectangle: return "사각형"
+        case .brush: return "브러시"
+        }
+    }
+
+    private func beginKeyboardDraft() {
+        startDraft(shape: tool)
+        if tool == .brush {
+            x = "50"; y = "50"; width = "50"; height = "50"
+        } else {
+            setRectFields(CGRect(x: 0.35, y: 0.30, width: 0.30, height: 0.40))
+        }
+    }
+
+    private func editDraft(_ region: ManualProtectionRegion) {
+        startDraft(shape: region.shape)
+        editingID = region.id
+        feather = region.feather
+        if region.shape == .brush {
+            radius = region.radius
+            draftStroke = region.stroke
+        } else {
+            setRectFields(region.unitRect)
+        }
+    }
+
+    private func setRectFields(_ rect: CGRect) {
+        // Preserve exact source coordinates, notably at photo edges.
         x = String(Double(rect.minX * 100)); y = String(Double(rect.minY * 100))
         width = String(Double(rect.width * 100)); height = String(Double(rect.height * 100))
-        editingID = id
+    }
+
+    private func startDraft(shape: ManualProtectionShape) {
+        draftID = UUID()
+        editingID = nil
+        draftShape = shape
+        draftStroke = []
         drawing = false
+        strokeTooLong = false
         saveError = false
+        feather = 0.15
         showFields = true
     }
 
     private func clearDraft() {
         showFields = false
         editingID = nil
+        draftStroke = []
         saveError = false
+    }
+
+    private func updateGesture(_ value: DragGesture.Value, in fit: CGRect, finishing: Bool = false) {
+        guard drawing else { return }
+        if tool != .brush {
+            dragPreview = unitRect(start: value.startLocation, end: value.location, in: fit)
+            return
+        }
+        guard !strokeTooLong else { return }
+        if liveStroke.isEmpty { liveStroke.append(unitPoint(value.startLocation, in: fit)) }
+        let point = unitPoint(value.location, in: fit)
+        guard let last = liveStroke.last, point != last else { return }
+        let distance = hypot((last.x - point.x) * fit.width, (last.y - point.y) * fit.height)
+        guard finishing || distance >= 2.5 else { return }
+        guard liveStroke.count < ManualProtectionRegion.maximumStrokePoints else {
+            strokeTooLong = true
+            liveStroke = []
+            drawing = false
+            return
+        }
+        liveStroke.append(point)
+    }
+
+    private func endGesture(_ value: DragGesture.Value, in fit: CGRect) {
+        guard drawing else { return }
+        updateGesture(value, in: fit, finishing: true)
+        defer { liveStroke = []; dragPreview = nil }
+        if tool == .brush {
+            guard !strokeTooLong, !liveStroke.isEmpty else { return }
+            startDraft(shape: .brush)
+            draftStroke = liveStroke
+        } else if let rect = dragPreview, ManualProtectionRegion(unitRect: rect, shape: tool) != nil {
+            startDraft(shape: tool)
+            setRectFields(rect)
+        }
+    }
+
+    private func unitPoint(_ point: CGPoint, in fit: CGRect) -> CGPoint {
+        CGPoint(x: min(1, max(0, (point.x - fit.minX) / fit.width)),
+                y: min(1, max(0, (point.y - fit.minY) / fit.height)))
     }
 
     private func unitRect(start: CGPoint, end: CGPoint, in fit: CGRect) -> CGRect {

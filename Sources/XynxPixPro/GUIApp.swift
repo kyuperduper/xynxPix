@@ -2079,34 +2079,47 @@ final class AppModel: ObservableObject {
         finishProtectionEdit("자동 얼굴 보호 변경", at: i)
     }
 
-    /// Original top-left coordinates, independent of the display's zoom, crop,
-    /// or the detector/analyzer's face count. An edit replaces only its own UUID.
+    /// Original top-left coordinates, independent of display zoom, crop, and
+    /// detector slots. Updates require the exact original region's UUID.
     @discardableResult
-    func saveManualProtection(in photoID: UUID, id: UUID? = nil, unitRect: CGRect) -> Bool {
+    func saveManualProtection(in photoID: UUID, region: ManualProtectionRegion,
+                              replacing existingID: UUID? = nil) -> Bool {
         guard protectionEditorPhotoID == photoID, activePhotoID == photoID, let i = activeIndex,
               photos[i].canEditSourceProtection else {
-            status = "보호 영역을 추가할 원본이 바뀌었습니다. 해당 사진의 보호 편집기를 다시 여세요."
+            status = "보호할 원본이 바뀌었습니다. 해당 사진의 보호 편집기를 다시 여세요."
             return false
         }
-        guard let region = ManualProtectionRegion(id: id ?? UUID(), unitRect: unitRect) else {
-            status = "사진 안에 충분한 크기로 보호 영역을 다시 지정하세요."
+        guard PeopleProtection.region(region) != nil else {
+            status = "이 보호 영역을 그릴 수 없습니다. 위치와 크기를 다시 확인하세요."
             return false
         }
-        if let id {
-            guard let regionIndex = photos[i].manualProtectionRegions.firstIndex(where: { $0.id == id }) else {
-                status = "수정할 영역이 이미 제거됐습니다."
+        if let existingID {
+            guard existingID == region.id,
+                  let index = photos[i].manualProtectionRegions.firstIndex(where: { $0.id == existingID }) else {
+                status = "수정할 영역이 바뀌었습니다. 목록에서 다시 선택하세요."
                 return false
             }
-            if photos[i].manualProtectionRegions[regionIndex] == region { return true }
-            photos[i].manualProtectionRegions[regionIndex] = region
+            let current = photos[i].manualProtectionRegions[index]
+            // An existing rectangle is not silently turned into a smaller ellipse,
+            // or a saved stroke replaced by a different shape during edge editing.
+            guard current.shape == region.shape else {
+                status = "기존 보호의 모양은 유지됩니다. 다른 모양은 새 영역으로 추가하세요."
+                return false
+            }
+            if current == region { return true }
+            photos[i].manualProtectionRegions[index] = region
         } else {
             guard photos[i].manualProtectionRegions.count < ManualProtectionRegion.limit else {
-                status = "이 사진에 수동 보호 영역을 더 추가할 수 없습니다."
+                status = "이 사진에 보호 영역을 더 추가할 수 없습니다."
+                return false
+            }
+            guard !photos[i].manualProtectionRegions.contains(where: { $0.id == region.id }) else {
+                status = "이미 저장된 영역입니다. 목록에서 해당 영역을 열어 주세요."
                 return false
             }
             photos[i].manualProtectionRegions.append(region)
         }
-        finishProtectionEdit(id == nil ? "수동 얼굴 보호 추가" : "수동 얼굴 보호 수정", at: i)
+        finishProtectionEdit(existingID == nil ? "수동 얼굴 보호 추가" : "수동 얼굴 보호 수정", at: i)
         return true
     }
 

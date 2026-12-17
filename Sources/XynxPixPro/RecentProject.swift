@@ -35,6 +35,37 @@ private struct RecentPhoto: Codable {
     var flagged: Bool
     var held: Bool
     var wasApproved: Bool
+    var needsShapeSchema: Bool { current.needsShapeSchema || history.contains(where: \.needsShapeSchema) }
+}
+
+/// Keep the existing JSON array representation, but reject oversized or
+/// duplicate region lists before materializing every region in the document.
+private struct RecentProtectionEntries: Codable {
+    let items: [ManualProtectionRegion]
+
+    init(_ items: [ManualProtectionRegion]) { self.items = items }
+
+    init(from decoder: Decoder) throws {
+        var values = try decoder.unkeyedContainer()
+        var decoded: [ManualProtectionRegion] = []
+        var seen: Set<UUID> = []
+        func invalid() -> DecodingError {
+            .dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Invalid photo protection list"))
+        }
+        if let count = values.count, count > ManualProtectionRegion.limit { throw invalid() }
+        while !values.isAtEnd {
+            guard decoded.count < ManualProtectionRegion.limit else { throw invalid() }
+            let item = try values.decode(ManualProtectionRegion.self)
+            guard seen.insert(item.id).inserted else { throw invalid() }
+            decoded.append(item)
+        }
+        items = decoded
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.unkeyedContainer()
+        for item in items { try values.encode(item) }
+    }
 }
 
 private struct RecentEdit: Codable {
@@ -59,8 +90,12 @@ private struct RecentEdit: Codable {
     var backgroundName: String?
     var identitySafe: Bool
     var protectedFaces: Set<Int>
-    // Absent in version-1 checkpoints written before manual protection.
-    var manualProtectionRegions: [ManualProtectionRegion]?
+    // Missing in the earliest version-1 checkpoints; JSON stays an array.
+    var manualProtectionRegions: RecentProtectionEntries?
+    var manualRegions: [ManualProtectionRegion] { manualProtectionRegions?.items ?? [] }
+    var needsShapeSchema: Bool {
+        manualRegions.contains { $0.shape != .rectangle || $0.feather != 0.15 }
+    }
     var layout: PhotoFaceLayout?
     var needsProtectionReview: Bool
 
@@ -80,7 +115,8 @@ private struct RecentEdit: Codable {
         backgroundName = snapshot.backgroundName
         identitySafe = snapshot.identitySafe
         protectedFaces = snapshot.protectedFaceIndices
-        manualProtectionRegions = snapshot.manualProtectionRegions.isEmpty ? nil : snapshot.manualProtectionRegions
+        manualProtectionRegions = snapshot.manualProtectionRegions.isEmpty
+            ? nil : RecentProtectionEntries(snapshot.manualProtectionRegions)
         layout = snapshot.protectionLayout
         needsProtectionReview = snapshot.protectionNeedsReview
     }
@@ -95,7 +131,7 @@ private struct RecentEdit: Codable {
             protectedFaceIndices: protectedFaces, protectionLayout: layout,
             protectionNeedsReview: needsProtectionReview
         )
-        snapshot.manualProtectionRegions = manualProtectionRegions ?? []
+        snapshot.manualProtectionRegions = manualRegions
         return snapshot
     }
 }
@@ -165,14 +201,19 @@ final class ProjectCheckpointWorker: @unchecked Sendable {
                 held: photo.heldForDelivery, wasApproved: input.approved
             )
         }
-        try store.save(RecentProject(activeID: activeID, portraitOn: portraitOn, photos: documents))
+        // An older build would otherwise turn a future shape into its bounding
+        // rectangle. Its existing version guard refuses that instead of changing protection.
+        let hasNewMasks = documents.contains(where: \.needsShapeSchema)
+        try store.save(RecentProject(version: hasNewMasks ? 2 : 1, activeID: activeID,
+                                     portraitOn: portraitOn, photos: documents))
         media = nextMedia
     }
 
     func reopen(candidateURLs: [URL]) throws -> (photos: [PhotoItem], active: UUID?, portraitOn: Bool, toReview: Int)? {
         let store = try LocalProjectStore()
         guard let document = try store.load(RecentProject.self) else { return nil }
-        guard document.version == 1,
+        guard (1...2).contains(document.version),
+              document.version == 2 || !document.photos.contains(where: \.needsShapeSchema),
               Set(document.photos.map(\.id)).count == document.photos.count else { throw RecentProjectIssue.version }
         // Hash selected replacement candidates first; never select based on name.
         var candidates: [String: LocalProjectStore.SourceReference] = [:]
@@ -206,7 +247,7 @@ final class ProjectCheckpointWorker: @unchecked Sendable {
             func decode(_ edit: RecentEdit) throws -> EditSnapshot {
                 // The caller has verified the original bytes; a baked edit has a
                 // different raster and must never inherit original-image regions.
-                try validateManualProtection(edit.manualProtectionRegions ?? [],
+                try validateManualProtection(edit.manualRegions,
                                              originalOnly: edit.sourceAsset == nil,
                                              name: reference.url.lastPathComponent)
                 return try edit.snapshot(source: asset(edit.sourceAsset) ?? original,

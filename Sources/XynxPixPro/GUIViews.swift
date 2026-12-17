@@ -765,18 +765,18 @@ private struct StudioCanvasViewport: View {
                         if model.showFaceOverlay && photo.crop.isIdentity && model.canvasTool != .heal {
                             ForEach(Array(photo.manualProtectionRegions.enumerated()), id: \.element.id) { index, region in
                                 let box = region.unitRect
-                                RoundedRectangle(cornerRadius: 5)
-                                    .strokeBorder(.orange, style: StrokeStyle(lineWidth: 2, dash: [5, 3]))
-                                    .overlay(alignment: .topLeading) {
-                                        Text("직접 \(index + 1) · 보호")
-                                            .font(.caption2.weight(.bold)).foregroundStyle(.white)
-                                            .padding(.horizontal, 5).padding(.vertical, 2)
-                                            .background(.black.opacity(0.76), in: Capsule())
-                                            .fixedSize()
-                                    }
-                                    .frame(width: box.width * activeRect.width, height: box.height * activeRect.height)
+                                ProtectionMaskOutline(region: region, fittedSize: activeRect.size, color: .orange)
+                                    .frame(width: activeRect.width, height: activeRect.height)
+                                    .clipped()
+                                    .position(x: activeRect.midX, y: activeRect.midY)
+                                    .allowsHitTesting(false).accessibilityHidden(true)
+                                Text("직접 \(index + 1) · 보호")
+                                    .font(.caption2.weight(.bold)).foregroundStyle(.white)
+                                    .padding(.horizontal, 5).padding(.vertical, 2)
+                                    .background(.black.opacity(0.76), in: Capsule())
+                                    .fixedSize()
                                     .position(x: activeRect.minX + box.midX * activeRect.width,
-                                              y: activeRect.minY + box.midY * activeRect.height)
+                                              y: activeRect.minY + box.minY * activeRect.height + 10)
                                     .allowsHitTesting(false).accessibilityHidden(true)
                             }
                         }
@@ -2780,12 +2780,12 @@ private struct DeliveryReviewInspector: View {
                 Label("얼굴 보호 편집…", systemImage: "person.crop.rectangle")
             }
             .disabled(photo.sourceImage !== photo.originalSourceImage)
-            .help("원본 사진 위에서 감지한 얼굴을 선택하거나 놓친 얼굴의 영역을 직접 지정합니다.")
+            .help("원본에서 감지한 얼굴을 선택하거나 타원·브러시·사각형으로 직접 지정합니다.")
             if !photo.manualProtectionRegions.isEmpty {
                 Label("직접 지정한 영역 \(photo.manualProtectionRegions.count)개", systemImage: "rectangle.dashed")
                     .font(.caption2).foregroundStyle(.orange)
             }
-            Text("선택한 얼굴 주변에 보정을 적용하지 않습니다. 감지하지 못한 얼굴은 직접 영역을 지정하세요. 몸 전체나 다른 사진 속 같은 사람을 보호하는 기능은 아닙니다.")
+            Text("선택한 영역의 중심은 원본으로 유지하고, 바깥 경계의 부드러움은 직접 바꿀 수 있습니다. 몸 전체나 다른 사진의 같은 사람까지 보호하지는 않습니다.")
                 .font(.caption2).foregroundStyle(StudioTheme.textMuted)
             if photo.protectionNeedsReview {
                 Label("이전 얼굴 보호를 다시 지정해야 합니다.", systemImage: "exclamationmark.triangle")
