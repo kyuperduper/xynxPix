@@ -297,6 +297,10 @@ private struct TopStudioBar: View {
                         model.canvasTool = .hand
                         model.showFaceOverlay = true
                     }
+                    Button(model.deliveryRecoveryBusy ? "이전 출고 확인 중…" : "이전 출고 확인·이어가기…") {
+                        model.openPreviousDelivery()
+                    }
+                    .disabled(model.deliveryInProgress || model.deliveryRecoveryBusy)
                     if !model.deliveryResults.isEmpty {
                         Button(model.deliveryInProgress ? "저장 진행률 보기" : "최근 저장 결과 보기") {
                             model.showDeliveryResults = true
@@ -3056,10 +3060,12 @@ private struct DeliveryResultsSheet: View {
                   systemImage: "tray.and.arrow.up")
                 .font(.headline)
             Text(model.deliveryCanStart
-                 ? "폴더와 새 파일명을 먼저 확인하세요. 아래 버튼을 누르기 전에는 파일을 쓰지 않습니다."
-                 : "\(rows.count)장 중 \(saved)장 저장. 기존 파일과 원본은 덮어쓰지 않습니다.")
+                 ? "경로와 파일명을 확인하세요. 저장을 누르기 전에는 파일을 쓰지 않습니다."
+                 : (model.deliveryIsRecovery
+                    ? "이전 출고 · 해시 일치 \(saved)장. 미공개 사진은 같은 수정본을 다시 승인한 뒤 이어갈 수 있습니다."
+                    : "\(rows.count)장 중 \(saved)장 해시 확인. 기존 파일과 원본은 덮어쓰지 않습니다."))
                 .font(.caption).foregroundStyle(StudioTheme.textMuted)
-            if model.deliveryInProgress { ProgressView().controlSize(.small) }
+            if model.deliveryInProgress || model.deliveryRecoveryBusy { ProgressView().controlSize(.small) }
             Text(model.status).font(.caption2).foregroundStyle(StudioTheme.textMuted)
                 .lineLimit(3)
             ScrollView {
@@ -3081,8 +3087,15 @@ private struct DeliveryResultsSheet: View {
                                 }
                             }
                             Spacer(minLength: 4)
-                            Text(label(row.state)).font(.caption2.weight(.semibold))
-                                .foregroundStyle(tint(row.state))
+                            VStack(alignment: .trailing, spacing: 5) {
+                                Text(label(row.state)).font(.caption2.weight(.semibold))
+                                    .foregroundStyle(tint(row.state))
+                                if model.deliveryIsRecovery && row.state == .paused &&
+                                    model.photos.contains(where: { $0.id == row.id }) {
+                                    Button("이 사진 다시 검토") { model.reviewRecoveryPhoto(row.id) }
+                                        .controlSize(.small)
+                                }
+                            }
                         }
                         .padding(.vertical, 7)
                         Divider()
@@ -3100,8 +3113,13 @@ private struct DeliveryResultsSheet: View {
                         .buttonStyle(.borderedProminent)
                         .tint(StudioTheme.accentGold)
                         .disabled(pending == 0)
-                } else if model.deliveryCanRetry {
-                    Button("미완료 파일 다시 계획") { model.prepareFailedDelivery() }
+                } else if model.deliveryIsRecovery && model.deliveryHasWaitingRecovery {
+                    Button("재승인한 미공개 계획") { model.prepareFailedDelivery() }
+                        .buttonStyle(.borderedProminent)
+                        .tint(StudioTheme.accentGold)
+                        .disabled(model.eligibleRecoveryCount == 0 || model.deliveryRecoveryBusy)
+                } else if !model.deliveryIsRecovery && model.deliveryCanRetry {
+                    Button("이전 출고 다시 확인…") { model.openPreviousDelivery() }
                         .buttonStyle(.borderedProminent)
                         .tint(StudioTheme.accentGold)
                 }
@@ -3135,7 +3153,7 @@ private struct DeliveryResultsSheet: View {
         switch state {
         case .ready: return "계획됨"
         case .rendering: return "저장 중"
-        case .saved: return "저장됨"
+        case .saved: return "해시 확인"
         case .failed: return "실패"
         case .paused: return "중지됨"
         }

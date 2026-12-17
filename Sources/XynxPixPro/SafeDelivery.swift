@@ -1,4 +1,5 @@
 import CoreGraphics
+import CryptoKit
 import Darwin
 import Foundation
 import ImageIO
@@ -12,14 +13,14 @@ enum SafeDelivery {
         let originalURL: URL?
     }
 
-    enum Metadata: String, Sendable {
+    enum Metadata: String, Codable, Equatable, Sendable {
         /// Encode only rendered pixels and their working color space. Do not
         /// read the original's EXIF, device details, GPS, IPTC, or XMP.
         case shareSafe
         case original
     }
 
-    fileprivate struct DirectoryIdentity: Equatable, Sendable {
+    struct DirectoryIdentity: Codable, Equatable, Sendable {
         let device: dev_t
         let inode: ino_t
     }
@@ -33,6 +34,23 @@ enum SafeDelivery {
         fileprivate let folderURL: URL
         fileprivate let directoryIdentity: DirectoryIdentity
         fileprivate let outputName: String
+        var fixedName: String { outputName }
+        var destinationIdentity: DirectoryIdentity { directoryIdentity }
+    }
+
+    struct Fingerprint: Codable, Equatable, Sendable {
+        let sha256: String
+        let byteCount: Int64
+
+        var isValid: Bool {
+            sha256.utf8.count == 64 &&
+            sha256.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } &&
+            byteCount > 0
+        }
+    }
+
+    enum Evidence: Equatable {
+        case absent, verified, unverified
     }
 
     enum Failure: LocalizedError {
@@ -43,6 +61,7 @@ enum SafeDelivery {
         case changedFolder
         case nameUnavailable(String)
         case encode
+        case uncheckedOutput
         case fileSystem(String, Int32)
 
         var errorDescription: String? {
@@ -54,6 +73,7 @@ enum SafeDelivery {
             case .changedFolder: return "선택한 폴더가 이동되거나 바뀌었습니다. 폴더를 다시 선택해 주세요."
             case .nameUnavailable(let name): return "‘\(name)’ 이름이 이미 사용 중입니다. 기존 파일은 변경하지 않았습니다. 실패 항목을 다시 시도해 주세요."
             case .encode: return "이 사진을 저장 형식으로 변환하지 못했습니다."
+            case .uncheckedOutput: return "결과 파일의 내용이 출고 기록과 일치하는지 확인하지 못했습니다. 파일을 덮어쓰지 않습니다."
             case .fileSystem(let step, let code):
                 if code == ENOSPC || code == EDQUOT {
                     return "‘\(step)’ 단계에서 저장 공간이 부족합니다."
@@ -120,13 +140,70 @@ enum SafeDelivery {
         }
     }
 
+    /// Reuse the exact name, never choose a replacement filename while resuming.
+    static func resumeEntry(source: Source, destination: URL, identity: DirectoryIdentity,
+                            name: String, ext: String) throws -> Entry {
+        guard destination.isFileURL, isFixedName(name, ext: ext) else { throw Failure.invalidFormat }
+        let scoped = destination.startAccessingSecurityScopedResource()
+        defer { if scoped { destination.stopAccessingSecurityScopedResource() } }
+        let folder = destination.standardizedFileURL.resolvingSymlinksInPath()
+        let dir = try openFolder(folder)
+        defer { _ = Darwin.close(dir) }
+        guard try directoryIdentity(dir) == identity else { throw Failure.changedFolder }
+        return Entry(id: source.id, fileName: source.fileName, originalURL: source.originalURL,
+                     outputURL: folder.appendingPathComponent(name, isDirectory: false),
+                     folderAccessURL: destination, folderURL: folder, directoryIdentity: identity,
+                     outputName: name)
+    }
+
+    static func isFixedName(_ name: String, ext: String) -> Bool {
+        guard ["jpg", "jpeg", "png", "heic"].contains(ext), name.utf8.count <= 230,
+              !name.hasPrefix("."), name.first != "/", name == (name as NSString).lastPathComponent,
+              !(name as NSString).deletingPathExtension.isEmpty,
+              (name as NSString).pathExtension == ext else { return false }
+        return name == filePart(name)
+    }
+
+    /// A name alone is never evidence. Do not read an occupied name with no
+    /// receipt, follow a symlink, truncate a file, or clean up old staging data.
+    static func evidence(for entry: Entry, expected: Fingerprint?) throws -> Evidence {
+        let scoped = entry.folderAccessURL.startAccessingSecurityScopedResource()
+        defer { if scoped { entry.folderAccessURL.stopAccessingSecurityScopedResource() } }
+        let dir = try openFolder(entry.folderURL)
+        defer { _ = Darwin.close(dir) }
+        guard try directoryIdentity(dir) == entry.directoryIdentity else { throw Failure.changedFolder }
+        var status = stat()
+        let listed = entry.outputName.withCString { Darwin.fstatat(dir, $0, &status, AT_SYMLINK_NOFOLLOW) }
+        if listed != 0 {
+            if errno == ENOENT { return .absent }
+            throw Failure.uncheckedOutput
+        }
+        guard let expected, expected.isValid, status.st_size == expected.byteCount,
+              (status.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else { return .unverified }
+        let fd = entry.outputName.withCString { Darwin.openat(dir, $0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK) }
+        guard fd >= 0 else { return .unverified }
+        defer { _ = Darwin.close(fd) }
+        var opened = stat()
+        guard Darwin.fstat(fd, &opened) == 0, opened.st_dev == status.st_dev, opened.st_ino == status.st_ino,
+              opened.st_size == expected.byteCount,
+              (opened.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+              (try? fingerprint(fd)) == expected else { return .unverified }
+        var current = stat()
+        guard entry.outputName.withCString({ Darwin.fstatat(dir, $0, &current, AT_SYMLINK_NOFOLLOW) }) == 0,
+              Self.sameFile(opened, current) else { return .unverified }
+        let atPath = try openFolder(entry.folderURL)
+        defer { _ = Darwin.close(atPath) }
+        return try directoryIdentity(atPath) == entry.directoryIdentity ? .verified : .unverified
+    }
+
     /// Write at exactly the supplied dimensions. Encode into a private staging
     /// directory on the selected volume, flush the closed-form image, then
     /// publish it with a single exclusive rename. Do not fall back to an
     /// ordinary move or overwrite-capable writer.
     @discardableResult
     static func write(_ image: CGImage, to entry: Entry, type: String, quality: Double,
-                      metadata: Metadata = .shareSafe) throws -> URL {
+                      metadata: Metadata = .shareSafe,
+                      recordIntent: ((Fingerprint) throws -> Void)? = nil) throws -> URL {
         let matchingExtensions: [String: [String]] = [
             "public.jpeg": ["jpg", "jpeg"], "public.png": ["png"], "public.heic": ["heic"],
         ]
@@ -149,7 +226,7 @@ enum SafeDelivery {
         defer { _ = Darwin.close(stage) }
         let partialName = "image-partial"
         let output = partialName.withCString {
-            Darwin.openat(stage, $0, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            Darwin.openat(stage, $0, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         }
         guard output >= 0 else { throw Failure.fileSystem("임시 파일 만들기", errno) }
         defer {
@@ -159,6 +236,11 @@ enum SafeDelivery {
 
         try encode(image, to: output, type: type, quality: quality, metadata: metadata, original: entry.originalURL)
         try flush(output)
+        if let recordIntent {
+            // Persist bytes that are about to be published, before an exclusive
+            // rename can succeed. A crash after rename is recoverable by hash.
+            try recordIntent(fingerprint(output))
+        }
         // All filesystem operations are relative to the pinned descriptors.
         // Check the selected pathname again so a moved folder is not normally
         // reported as a successful save to its old display location.
@@ -179,6 +261,33 @@ enum SafeDelivery {
             throw Failure.fileSystem("결과 파일 공개", code)
         }
         return entry.outputURL
+    }
+
+    private static func sameFile(_ a: stat, _ b: stat) -> Bool {
+        a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_size == b.st_size &&
+        a.st_mtimespec.tv_sec == b.st_mtimespec.tv_sec && a.st_mtimespec.tv_nsec == b.st_mtimespec.tv_nsec &&
+        a.st_ctimespec.tv_sec == b.st_ctimespec.tv_sec && a.st_ctimespec.tv_nsec == b.st_ctimespec.tv_nsec
+    }
+
+    private static func fingerprint(_ fd: Int32) throws -> Fingerprint {
+        var before = stat()
+        guard Darwin.fstat(fd, &before) == 0, before.st_size > 0,
+              (before.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else { throw Failure.uncheckedOutput }
+        var hash = SHA256()
+        var offset: Int64 = 0
+        var buffer = [UInt8](repeating: 0, count: 1_048_576)
+        while offset < before.st_size {
+            let count = Int(min(Int64(buffer.count), before.st_size - offset))
+            let n = buffer.withUnsafeMutableBytes { Darwin.pread(fd, $0.baseAddress!, count, offset) }
+            if n < 0 && errno == EINTR { continue }
+            guard n > 0 else { throw Failure.uncheckedOutput }
+            buffer.withUnsafeBytes { hash.update(bufferPointer: UnsafeRawBufferPointer(start: $0.baseAddress, count: n)) }
+            offset += Int64(n)
+        }
+        var after = stat()
+        guard Darwin.fstat(fd, &after) == 0, sameFile(before, after) else { throw Failure.uncheckedOutput }
+        let hex = hash.finalize().map { String(format: "%02x", Int($0)) }.joined()
+        return Fingerprint(sha256: hex, byteCount: offset)
     }
 
     private static func openFolder(_ url: URL) throws -> Int32 {

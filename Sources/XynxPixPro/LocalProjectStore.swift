@@ -254,6 +254,16 @@ struct LocalProjectStore: Sendable {
         guard ok else { throw StoreError.invalidStorage }
     }
 
+    func privateDeliveryReceiptDirectory() throws -> URL {
+        let url = root.appendingPathComponent("DeliveryReceipts", isDirectory: true)
+        try Self.privateDirectory(url)
+        return url
+    }
+
+    func writeDeliveryReceipt(_ data: Data, id: UUID, directory: URL) throws {
+        try Self.writeAtomically(data, to: directory.appendingPathComponent(id.uuidString + ".json"))
+    }
+
     private static func writeAtomically(_ data: Data, to url: URL) throws {
         let directory = url.deletingLastPathComponent()
         var template = Array(directory.appendingPathComponent(".xynx-stage.XXXXXX").path.utf8CString)

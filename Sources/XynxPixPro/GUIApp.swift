@@ -297,6 +297,7 @@ struct PhotoItem: Identifiable {
     var heldForDelivery = false
     var wasApprovedBeforeRestore = false
     var approval: PhotoDeliveryStamp? = nil
+    var approvalPreviewDigest: String? = nil
     var previewStamp: PhotoDeliveryStamp? = nil
 
     // Per-photo adjustments
@@ -364,6 +365,7 @@ private struct FrozenRenderJob {
     let cache: FaceROICache
     let params: PipelineParams
     let faceEnabled: Bool
+    let revision: String?
 }
 
 private struct FrozenDelivery {
@@ -375,6 +377,13 @@ private struct FrozenDelivery {
     let resolution: Int
     let suffix: String
     let metadata: SafeDelivery.Metadata
+    var prior: DeliveryReceipt? = nil
+}
+
+private struct CheckedDelivery {
+    let receipt: DeliveryReceipt
+    let folder: URL
+    let waiting: Set<UUID>
 }
 
 private final class DeliveryStopRequest: @unchecked Sendable {
@@ -486,6 +495,7 @@ final class AppModel: ObservableObject {
     @Published var showDeliveryResults = false
     @Published var deliveryResults: [DeliveryFileResult] = []
     @Published var deliveryInProgress = false
+    @Published var deliveryRecoveryBusy = false
     @Published var projectSaveLabel = "최근 작업 확인 중"
     @Published var projectBusy = true
     @Published var projectRestoreBlocked = false
@@ -503,6 +513,7 @@ final class AppModel: ObservableObject {
     var pendingRestoreFiles: [URL] = []
     var pendingProjectImports = 0
     private var frozenDelivery: FrozenDelivery?
+    private var checkedDelivery: CheckedDelivery?
     private var deliveryStopRequest: DeliveryStopRequest?
 
     #if canImport(ORTShim)
@@ -2021,6 +2032,7 @@ final class AppModel: ObservableObject {
         photos[i].heldForDelivery = false
         photos[i].wasApprovedBeforeRestore = false
         photos[i].approval = deliveryStamp(for: photos[i])
+        photos[i].approvalPreviewDigest = photos[i].renderedPreview.flatMap { try? DeliveryRevision.preview($0) }
         queueProjectCheckpoint()
         let approvedID = photos[i].id
         if advance, let next = filteredPhotos.first(where: { $0.id != approvedID && !$0.heldForDelivery && !deliveryApproved($0) }) {
@@ -2142,6 +2154,7 @@ final class AppModel: ObservableObject {
 
     private func invalidateProtectionApproval(at i: Int) {
         photos[i].approval = nil
+        photos[i].approvalPreviewDigest = nil
         photos[i].wasApprovedBeforeRestore = false
         photos[i].previewStamp = nil
     }
@@ -2374,24 +2387,53 @@ final class AppModel: ObservableObject {
     var canExportCurrent: Bool { activePhoto.map(deliveryApproved) ?? false }
     var deliveryTargetCount: Int { exportIsBatch ? approvedVisibleCount : (canExportCurrent ? 1 : 0) }
     var deliveryCanStart: Bool {
-        guard protectionEditorPhotoID == nil, !deliveryInProgress,
+        guard protectionEditorPhotoID == nil, !deliveryInProgress, !deliveryRecoveryBusy,
               let plan = frozenDelivery, !plan.entries.isEmpty else { return false }
         return plan.entries.allSatisfy { entry in deliveryResults.contains { $0.id == entry.id && $0.state == .ready } }
     }
     var deliveryCanRetry: Bool {
-        !deliveryInProgress && deliveryResults.contains { $0.state == .failed || $0.state == .paused }
+        !deliveryInProgress && !deliveryRecoveryBusy &&
+        (checkedDelivery != nil || deliveryResults.contains { $0.state == .failed || $0.state == .paused })
+    }
+    var deliveryIsRecovery: Bool { checkedDelivery != nil }
+    var deliveryHasWaitingRecovery: Bool { !(checkedDelivery?.waiting.isEmpty ?? true) }
+    var eligibleRecoveryCount: Int {
+        guard let checkedDelivery else { return 0 }
+        return checkedDelivery.receipt.rows.filter { row in
+            checkedDelivery.waiting.contains(row.id) && photos.contains { photo in
+                photo.id == row.id && photo.sourceReference?.sha256 == row.sourceHash && deliveryApproved(photo)
+            }
+        }.count
+    }
+
+    private func makeFrozenJob(for photo: PhotoItem) -> FrozenRenderJob? {
+        guard let reference = photo.sourceReference, let stamp = photo.approval else { return nil }
+        let source = SafeDelivery.Source(id: photo.id, fileName: photo.fileName, originalURL: photo.url)
+        let params = buildPipelineParams(for: photo, exportMode: true)
+        var revision: String?
+        // Resume 1 is limited to an unchanged decoded JPEG/HEIC/PNG raster.
+        // Completed files from composites and developed RAWs still get a receipt.
+        if photo.sourceImage === photo.originalSourceImage, params.bgImage == nil,
+           ["jpg", "jpeg", "heic", "heif", "png"].contains(reference.url.pathExtension.lowercased()),
+           let digest = photo.approvalPreviewDigest {
+            revision = DeliveryRevision.make(params: params, cache: photo.roiCache,
+                                             portraitOn: faceRetouchOn, preview: digest)
+        }
+        return FrozenRenderJob(source: source, reference: reference, approved: stamp, workingImage: photo.sourceImage,
+                               cache: photo.roiCache, params: params, faceEnabled: faceRetouchOn, revision: revision)
     }
 
     func openExportSheet(batch: Bool) {
         guard protectionEditorPhotoID == nil else { return }
         guard !deliveryInProgress else { showDeliveryResults = true; return }
+        guard !deliveryRecoveryBusy else { return }
         exportIsBatch = batch
         exportKeepOriginalMetadata = false
         showExportSheet = true
     }
 
     func executeExport() {
-        guard protectionEditorPhotoID == nil, !deliveryInProgress else { return }
+        guard protectionEditorPhotoID == nil, !deliveryInProgress, !deliveryRecoveryBusy else { return }
         let approved: [PhotoItem]
         if exportIsBatch {
             approved = filteredPhotos.filter(deliveryApproved)
@@ -2402,14 +2444,13 @@ final class AppModel: ObservableObject {
             status = "현재 범위에 승인한 사진이 없습니다."
             return
         }
+        guard approved.count <= DeliveryReceipt.maxFiles else {
+            status = DeliveryReceipt.Issue.tooMany.localizedDescription
+            return
+        }
         // Snapshot before a folder panel or a later edit can change the selection.
-        let jobs = Dictionary(uniqueKeysWithValues: approved.compactMap { photo -> (UUID, FrozenRenderJob)? in
-            guard let ref = photo.sourceReference, let stamp = photo.approval else { return nil }
-            let source = SafeDelivery.Source(id: photo.id, fileName: photo.fileName, originalURL: photo.url)
-            let job = FrozenRenderJob(source: source, reference: ref, approved: stamp, workingImage: photo.sourceImage,
-                                      cache: photo.roiCache, params: buildPipelineParams(for: photo, exportMode: true),
-                                      faceEnabled: faceRetouchOn)
-            return (photo.id, job)
+        let jobs = Dictionary(uniqueKeysWithValues: approved.compactMap { photo in
+            makeFrozenJob(for: photo).map { (photo.id, $0) }
         })
         guard jobs.count == approved.count else {
             status = "일부 사진의 원본 정보가 없어 내보낼 수 없습니다."
@@ -2421,13 +2462,16 @@ final class AppModel: ObservableObject {
         panel.canCreateDirectories = true
         panel.prompt = "이 폴더 검토"
         panel.message = "승인한 \(approved.count)장만 저장합니다. 선택한 뒤 파일명을 검토할 수 있습니다."
-        let format = exportFormat, quality = exportQuality, resize = exportResize.rawValue, suffix = exportSuffix
+        let format = exportFormat
+        let quality = exportQuality.isFinite ? max(0.50, min(1.0, exportQuality)) : 0.94
+        let resize = exportResize.rawValue, suffix = exportSuffix
         let metadata: SafeDelivery.Metadata = exportKeepOriginalMetadata ? .original : .shareSafe
         guard panel.runModal() == .OK, let folder = panel.url else { return }
         do {
             let entries = try SafeDelivery.plan(sources: approved.compactMap { jobs[$0.id]?.source },
                                                 destination: folder, suffix: suffix, fileExtension: format.ext,
                                                 reservingOriginalURLs: photos.compactMap(\.url))
+            checkedDelivery = nil
             frozenDelivery = FrozenDelivery(entries: entries, jobs: jobs, directory: folder, format: format,
                                             quality: quality, resolution: resize, suffix: suffix, metadata: metadata)
             deliveryResults = entries.map { DeliveryFileResult(id: $0.id, fileName: $0.fileName, outputURL: $0.outputURL) }
@@ -2454,69 +2498,237 @@ final class AppModel: ObservableObject {
             }
             return
         }
+        // The journal can only continue what the project can restore. Link
+        // the approved render state before permitting the first publication.
+        guard !projectBusy, !projectLoadingPhotos, flushProjectCheckpoint() else {
+            status = "최근 작업을 먼저 저장할 수 없어 출고하지 않았습니다. 저장 상태를 확인하세요."
+            return
+        }
         let stopped = DeliveryStopRequest()
         deliveryStopRequest = stopped
         deliveryInProgress = true
-        status = "승인 \(plan.entries.count)장 내보내는 중"
+        // Re-check against the durable receipt after this run. The previous
+        // waiting set is no longer authoritative once a write may start.
+        checkedDelivery = nil
+        status = "승인 \(plan.entries.count)장 출고 기록 준비 중"
         exportQueue.async {
-            for entry in plan.entries {
-                if stopped.shouldStop {
-                    DispatchQueue.main.async {
-                        self.updateDeliveryResult(id: entry.id, state: .paused, detail: "중지 요청 · 아직 저장하지 않음")
-                    }
-                    continue
+            do {
+                let store = try DeliveryReceiptStore()
+                var receipt: DeliveryReceipt
+                if let prior = plan.prior {
+                    // A parallel app instance or a later output changes this
+                    // receipt. Do not resume a plan with stale evidence.
+                    let current = try store.read(prior.id)
+                    guard current == prior else { throw DeliveryReceipt.Issue.stale }
+                    receipt = current
+                } else {
+                    receipt = try Self.newReceipt(for: plan)
+                    try store.write(receipt)
                 }
-                guard let job = plan.jobs[entry.id] else { continue }
-                DispatchQueue.main.async { self.updateDeliveryResult(id: entry.id, state: .rendering, detail: "렌더링 및 안전 저장 중") }
-                do {
-                    try LocalProjectStore.verifySource(job.reference)
-                    let image = try Self.renderDelivery(job: job, pipeline: pipeline, maxSide: plan.resolution)
-                    let url = try SafeDelivery.write(image, to: entry, type: plan.format.uti, quality: plan.quality,
-                                                     metadata: plan.metadata)
-                    DispatchQueue.main.async {
-                        self.updateDeliveryResult(id: entry.id, state: .saved, detail: url.lastPathComponent)
+                for entry in plan.entries {
+                    if stopped.shouldStop {
+                        DispatchQueue.main.async {
+                            self.updateDeliveryResult(id: entry.id, state: .paused, detail: "중지됨 · 아직 저장하지 않음")
+                        }
+                        continue
                     }
-                } catch {
-                    let detail = error.localizedDescription
-                    DispatchQueue.main.async { self.updateDeliveryResult(id: entry.id, state: .failed, detail: detail) }
+                    guard let job = plan.jobs[entry.id],
+                          let r = receipt.rows.firstIndex(where: { $0.id == entry.id }),
+                          receipt.rows[r].bytesBeforePublish == nil else { throw DeliveryReceipt.Issue.stale }
+                    DispatchQueue.main.async { self.updateDeliveryResult(id: entry.id, state: .rendering, detail: "렌더링 및 출고 증거 기록 중") }
+                    do {
+                        // The exact planned filename must still be empty. In
+                        // addition, rename is exclusive even after this check.
+                        guard try SafeDelivery.evidence(for: entry, expected: nil) == .absent else {
+                            throw SafeDelivery.Failure.nameUnavailable(entry.fixedName)
+                        }
+                        try LocalProjectStore.verifySource(job.reference)
+                        let image = try Self.renderDelivery(job: job, pipeline: pipeline, maxSide: plan.resolution)
+                        try LocalProjectStore.verifySource(job.reference)
+                        let url = try SafeDelivery.write(image, to: entry, type: plan.format.uti, quality: plan.quality,
+                                                         metadata: plan.metadata) { hash in
+                            if plan.metadata == .original { try LocalProjectStore.verifySource(job.reference) }
+                            var next = receipt
+                            next.rows[r].bytesBeforePublish = hash
+                            try store.write(next)
+                            receipt = next
+                        }
+                        guard let hash = receipt.rows[r].bytesBeforePublish,
+                              try SafeDelivery.evidence(for: entry, expected: hash) == .verified else {
+                            throw SafeDelivery.Failure.uncheckedOutput
+                        }
+                        DispatchQueue.main.async {
+                            self.updateDeliveryResult(id: entry.id, state: .saved, detail: "SHA-256 확인 · \(url.lastPathComponent)")
+                        }
+                    } catch {
+                        stopped.stop()
+                        let detail = error.localizedDescription
+                        DispatchQueue.main.async {
+                            self.updateDeliveryResult(id: entry.id, state: .failed, detail: detail)
+                        }
+                    }
                 }
-            }
-            DispatchQueue.main.async {
-                self.deliveryInProgress = false
-                self.deliveryStopRequest = nil
-                let failures = self.deliveryResults.filter { $0.state == .failed || $0.state == .paused }.count
-                let saved = self.deliveryResults.filter { $0.state == .saved }.count
-                self.status = failures > 0 ? "저장 \(saved)장 · 다시 확인 \(failures)장" : "승인 사진 \(saved)장 저장"
+                DispatchQueue.main.async {
+                    self.deliveryInProgress = false
+                    self.deliveryStopRequest = nil
+                    let saved = self.deliveryResults.filter { $0.state == .saved }.count
+                    let pending = self.deliveryResults.count - saved
+                    self.status = pending > 0 ? "해시 확인 \(saved)장 · 다시 확인 \(pending)장" : "해시 확인된 출고 \(saved)장"
+                }
+            } catch {
+                let reason = error.localizedDescription
+                DispatchQueue.main.async {
+                    self.deliveryInProgress = false
+                    self.deliveryStopRequest = nil
+                    for entry in plan.entries where self.deliveryResults.first(where: { $0.id == entry.id })?.state == .ready {
+                        self.updateDeliveryResult(id: entry.id, state: .paused, detail: reason)
+                    }
+                    self.status = reason
+                }
             }
         }
     }
 
+    nonisolated private static func newReceipt(for plan: FrozenDelivery) throws -> DeliveryReceipt {
+        guard let first = plan.entries.first else { throw SafeDelivery.Failure.emptySelection }
+        let rows = try plan.entries.map { entry -> DeliveryReceipt.Row in
+            guard let job = plan.jobs[entry.id], entry.destinationIdentity == first.destinationIdentity else {
+                throw DeliveryReceipt.Issue.stale
+            }
+            return DeliveryReceipt.Row(id: entry.id, fileName: entry.fileName, outputName: entry.fixedName,
+                                       sourceHash: job.reference.sha256, sourceBytes: job.reference.byteCount,
+                                       revision: job.revision)
+        }
+        return DeliveryReceipt(version: 1, id: UUID(), folder: plan.directory, identity: first.destinationIdentity,
+                               format: plan.format.rawValue, fileExtension: plan.format.ext, quality: plan.quality,
+                               resolution: plan.resolution, metadata: plan.metadata, rows: rows)
+    }
+
     func stopDelivery() { deliveryStopRequest?.stop() }
 
-    func prepareFailedDelivery() {
-        guard deliveryCanRetry, var plan = frozenDelivery else { return }
-        let failed = deliveryResults.filter { $0.state == .failed || $0.state == .paused }
-        let jobs = failed.compactMap { result -> FrozenRenderJob? in
-            guard let job = plan.jobs[result.id],
-                  let photo = photos.first(where: { $0.id == result.id }),
-                  deliveryApproved(photo), photo.approval == job.approved else { return nil }
-            return job
-        }
-        guard !jobs.isEmpty else { status = "다시 시도하기 전에 편집한 사진을 재승인하세요."; return }
-        do {
-            let entries = try SafeDelivery.plan(sources: jobs.map(\.source), destination: plan.directory,
-                                                suffix: plan.suffix, fileExtension: plan.format.ext,
-                                                reservingOriginalURLs: photos.compactMap(\.url))
-            plan.entries = entries
-            frozenDelivery = plan
-            for entry in entries {
-                if let i = deliveryResults.firstIndex(where: { $0.id == entry.id }) {
-                    deliveryResults[i] = DeliveryFileResult(id: entry.id, fileName: entry.fileName, outputURL: entry.outputURL)
+    /// Always deliberate; startup never scans output folders or initiates writes.
+    func openPreviousDelivery() {
+        guard protectionEditorPhotoID == nil, !deliveryInProgress, !deliveryRecoveryBusy else { return }
+        deliveryRecoveryBusy = true
+        status = "이전 출고 기록 확인 중"
+        exportQueue.async {
+            let result = Result { try DeliveryReceiptStore().latest() }
+            DispatchQueue.main.async {
+                switch result {
+                case .success(let receipt?):
+                    self.chooseRecoveryFolder(receipt)
+                case .success(nil):
+                    self.deliveryRecoveryBusy = false
+                    self.status = "이전 출고 기록이 없습니다."
+                case .failure(let error):
+                    self.deliveryRecoveryBusy = false
+                    self.status = error.localizedDescription
                 }
             }
+        }
+    }
+
+    private func chooseRecoveryFolder(_ receipt: DeliveryReceipt) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = false
+        panel.directoryURL = receipt.folder
+        panel.prompt = "이전 폴더 확인"
+        panel.message = "출고에 사용한 같은 폴더를 선택하면 기존 파일의 해시만 확인합니다."
+        guard panel.runModal() == .OK, let folder = panel.url else {
+            deliveryRecoveryBusy = false
+            status = "이전 출고 확인을 취소했습니다."
+            return
+        }
+        exportQueue.async {
+            let result = Result { () throws -> (CheckedDelivery, [DeliveryFileResult]) in
+                let store = try DeliveryReceiptStore()
+                guard try store.read(receipt.id) == receipt else { throw DeliveryReceipt.Issue.stale }
+                var waiting: Set<UUID> = []
+                let rows = try receipt.rows.map { row -> DeliveryFileResult in
+                    let entry = try receipt.entry(for: row, in: folder)
+                    let evidence = try SafeDelivery.evidence(for: entry, expected: row.bytesBeforePublish)
+                    var result = DeliveryFileResult(id: row.id, fileName: row.fileName, outputURL: entry.outputURL)
+                    if evidence == .verified {
+                        result.state = .saved
+                        result.detail = "SHA-256 확인 · 다시 쓰지 않음"
+                    } else if evidence == .absent, row.bytesBeforePublish == nil, row.revision != nil {
+                        waiting.insert(row.id)
+                        result.state = .paused
+                        result.detail = "아직 공개하지 않음 · 같은 편집을 다시 승인한 뒤 이어갈 수 있습니다."
+                    } else {
+                        result.state = .failed
+                        if evidence == .unverified {
+                            result.detail = "같은 이름 파일의 출고 증거가 없거나 해시가 다릅니다. 기존 파일에는 손대지 않습니다."
+                        } else if row.bytesBeforePublish != nil {
+                            result.detail = "저장 준비 기록이 있지만 결과 파일이 없습니다. 자동으로 다시 내보내지 않습니다."
+                        } else {
+                            result.detail = "이 원본 형식이나 합성 편집은 같은 수정본으로 이어갈 수 없습니다. 별도 출고에서 다시 검토하세요."
+                        }
+                    }
+                    return result
+                }
+                return (CheckedDelivery(receipt: receipt, folder: folder, waiting: waiting), rows)
+            }
+            DispatchQueue.main.async {
+                self.deliveryRecoveryBusy = false
+                switch result {
+                case .success(let (checked, rows)):
+                    self.checkedDelivery = checked
+                    self.frozenDelivery = nil
+                    self.deliveryResults = rows
+                    self.showDeliveryResults = true
+                    self.status = "이전 출고 확인 · 해시 일치 \(rows.filter { $0.state == .saved }.count)장 · 미공개 \(checked.waiting.count)장"
+                case .failure(let error):
+                    self.status = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func prepareFailedDelivery() {
+        guard deliveryCanRetry else { return }
+        guard let checkedDelivery else { openPreviousDelivery(); return }
+        guard let format = ExportFormat(rawValue: checkedDelivery.receipt.format) else { return }
+        var entries: [SafeDelivery.Entry] = []
+        var jobs: [UUID: FrozenRenderJob] = [:]
+        do {
+            for row in checkedDelivery.receipt.rows where checkedDelivery.waiting.contains(row.id) {
+                guard let photo = photos.first(where: { $0.id == row.id }), deliveryApproved(photo),
+                      let job = makeFrozenJob(for: photo) else { continue }
+                guard job.reference.sha256 == row.sourceHash, job.reference.byteCount == row.sourceBytes,
+                      let priorRevision = row.revision, job.revision == priorRevision else {
+                    updateDeliveryResult(id: row.id, state: .paused,
+                                         detail: "승인 당시 원본·편집 또는 분석 결과와 다릅니다. 새 출고에서 검토하세요.")
+                    continue
+                }
+                entries.append(try checkedDelivery.receipt.entry(for: row, in: checkedDelivery.folder,
+                                                                 original: job.reference.url))
+                jobs[row.id] = job
+            }
+            guard !entries.isEmpty else {
+                status = "이전과 같은 미공개 사진을 다시 승인한 뒤 이어가세요."
+                return
+            }
+            frozenDelivery = FrozenDelivery(entries: entries, jobs: jobs, directory: checkedDelivery.folder,
+                                            format: format, quality: checkedDelivery.receipt.quality,
+                                            resolution: checkedDelivery.receipt.resolution, suffix: "",
+                                            metadata: checkedDelivery.receipt.metadata, prior: checkedDelivery.receipt)
+            for entry in entries {
+                updateDeliveryResult(id: entry.id, state: .ready, detail: "같은 수정본 재승인 · 아직 저장하지 않음")
+            }
+            status = "같은 수정본 \(entries.count)장만 계획했습니다. 확인 후 직접 저장을 시작하세요."
         } catch {
             status = error.localizedDescription
         }
+    }
+
+    func reviewRecoveryPhoto(_ id: UUID) {
+        guard !deliveryInProgress, photos.contains(where: { $0.id == id }) else { return }
+        workspaceMode = .delivery
+        selectPhoto(id)
+        showDeliveryResults = false
     }
 
     private func updateDeliveryResult(id: UUID, state: DeliveryFileState, detail: String) {
