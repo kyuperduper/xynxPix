@@ -97,7 +97,7 @@ enum SafeDelivery {
         guard !sources.isEmpty else { throw Failure.emptySelection }
         guard Set(sources.map(\.id)).count == sources.count else { throw Failure.invalidSourceSelection }
         let ext = fileExtension.lowercased()
-        guard ["jpg", "jpeg", "png", "heic"].contains(ext) else { throw Failure.invalidFormat }
+        guard ["jpg", "jpeg", "png", "heic", "tiff"].contains(ext) else { throw Failure.invalidFormat }
         guard destination.isFileURL else { throw Failure.unavailableFolder }
 
         let scoped = destination.startAccessingSecurityScopedResource()
@@ -157,7 +157,7 @@ enum SafeDelivery {
     }
 
     static func isFixedName(_ name: String, ext: String) -> Bool {
-        guard ["jpg", "jpeg", "png", "heic"].contains(ext), name.utf8.count <= 230,
+        guard ["jpg", "jpeg", "png", "heic", "tiff"].contains(ext), name.utf8.count <= 230,
               !name.hasPrefix("."), name.first != "/", name == (name as NSString).lastPathComponent,
               !(name as NSString).deletingPathExtension.isEmpty,
               (name as NSString).pathExtension == ext else { return false }
@@ -205,9 +205,22 @@ enum SafeDelivery {
                       metadata: Metadata = .shareSafe,
                       recordIntent: ((Fingerprint) throws -> Void)? = nil) throws -> URL {
         let matchingExtensions: [String: [String]] = [
-            "public.jpeg": ["jpg", "jpeg"], "public.png": ["png"], "public.heic": ["heic"],
+            "public.jpeg": ["jpg", "jpeg"], "public.png": ["png"], "public.heic": ["heic"], "public.tiff": ["tiff"],
         ]
         guard matchingExtensions[type]?.contains(entry.outputURL.pathExtension) == true else { throw Failure.invalidFormat }
+        let rawTIFFProfile: Data?
+        if type == "public.tiff" {
+            guard metadata == .shareSafe else { throw NativeRawTIFF.Issue.fixedOptions }
+            guard image.bitsPerComponent == 16, image.colorSpace?.model == .rgb,
+                  !image.bitmapInfo.contains(.floatComponents),
+                  let expected = NativeRawTIFF.displayP3ICC,
+                  let tagged = image.colorSpace?.copyICCData(), expected == tagged as Data else {
+                throw NativeRawTIFF.Issue.precision
+            }
+            rawTIFFProfile = expected
+        } else {
+            rawTIFFProfile = nil
+        }
 
         let folderScoped = entry.folderAccessURL.startAccessingSecurityScopedResource()
         defer { if folderScoped { entry.folderAccessURL.stopAccessingSecurityScopedResource() } }
@@ -236,6 +249,9 @@ enum SafeDelivery {
 
         try encode(image, to: output, type: type, quality: quality, metadata: metadata, original: entry.originalURL)
         try flush(output)
+        if let rawTIFFProfile {
+            try NativeRawTIFF.verifyStaged(output, width: image.width, height: image.height, profile: rawTIFFProfile)
+        }
         if let recordIntent {
             // Persist bytes that are about to be published, before an exclusive
             // rename can succeed. A crash after rename is recoverable by hash.
@@ -380,7 +396,9 @@ enum SafeDelivery {
             defer { if scoped { original.stopAccessingSecurityScopedResource() } }
             properties.merge(ImageMetadata.exportProperties(from: original, width: image.width, height: image.height)) { _, copied in copied }
         }
-        if type != "public.png" {
+        if type == "public.tiff" {
+            properties[kCGImagePropertyTIFFDictionary] = [kCGImagePropertyTIFFCompression: 1]
+        } else if type != "public.png" {
             properties[kCGImageDestinationLossyCompressionQuality] = quality.isFinite ? min(1.0, max(0.5, quality)) : 0.94
         }
         // ImageIO receives the tagged rendered CGImage, not a source-image

@@ -43,6 +43,7 @@ enum RAWPhotoDevelopment {
     ]
     static let maximumBytes: Int64 = 512 * 1024 * 1024
     private static let maximumPixels = 80_000_000
+    static let maximumTIFFPixels = 32_000_000
     private static let maximumSide = 16_384
     private static let context = CIContext(options: [.cacheIntermediates: false])
 
@@ -77,7 +78,36 @@ enum RAWPhotoDevelopment {
         try develop(bytes, hint: recipe.identifierHint, recipe: recipe).image
     }
 
+    static func renderTIFF(_ bytes: Data, recipe: Recipe) throws -> CGImage {
+        guard supportsTIFFDimensions(recipe), let profile = CGColorSpace(name: CGColorSpace.displayP3) else {
+            throw NativeRawTIFF.Issue.dimensions
+        }
+        let frame = try decoded(bytes, hint: recipe.identifierHint, recipe: recipe)
+        // Re-develop original sensor data. Neither the 8-bit studio raster
+        // nor a metadata thumbnail ever enters this export recipe.
+        let precise = CIContext(options: [.cacheIntermediates: false, .workingFormat: CIFormat.RGBAf])
+        guard let image = precise.createCGImage(frame.output, from: frame.output.extent, format: .RGBA16, colorSpace: profile),
+              image.bitsPerComponent == 16, image.width == recipe.width, image.height == recipe.height else {
+            throw NativeRawTIFF.Issue.precision
+        }
+        return image
+    }
+
+    static func supportsTIFFDimensions(_ recipe: Recipe) -> Bool {
+        recipe.width > 0 && recipe.height > 0 && recipe.width <= maximumTIFFPixels / recipe.height
+    }
+
     private static func develop(_ bytes: Data, hint: String?, recipe: Recipe?) throws -> (image: CGImage, recipe: Recipe) {
+        let frame = try decoded(bytes, hint: hint, recipe: recipe)
+        // The editor's regular preview and edited JPEG/PNG/HEIC output remain 8-bit.
+        guard let raster = context.createCGImage(frame.output, from: frame.output.extent, format: .RGBA8,
+                                                 colorSpace: ColorManagement.displayP3),
+              raster.width == frame.recipe.width, raster.height == frame.recipe.height,
+              raster.bitsPerComponent == 8 else { throw Issue.render }
+        return (raster, frame.recipe)
+    }
+
+    private static func decoded(_ bytes: Data, hint: String?, recipe: Recipe?) throws -> (output: CIImage, recipe: Recipe) {
         guard Int64(bytes.count) <= maximumBytes else { throw Issue.fileTooLarge }
         if let recipe {
             guard recipe.schema == 1, !recipe.decoder.isEmpty,
@@ -123,12 +153,7 @@ enum RAWPhotoDevelopment {
         let extent = output.extent
         guard !extent.isNull, !extent.isInfinite, extent.origin.x.isFinite, extent.origin.y.isFinite,
               extent.width == CGFloat(w), extent.height == CGFloat(h) else { throw Issue.geometry }
-        // The RAW developer can work at higher precision internally. SDR output
-        // here is deliberately tagged RGBA8, matching the editor's actual path.
-        guard let raster = context.createCGImage(output, from: extent, format: .RGBA8,
-                                                 colorSpace: ColorManagement.displayP3),
-              raster.width == w, raster.height == h, raster.bitsPerComponent == 8 else { throw Issue.render }
-        return (raster, resultRecipe)
+        return (output, resultRecipe)
     }
 
     private static func validateSize(width: Int, height: Int) throws {

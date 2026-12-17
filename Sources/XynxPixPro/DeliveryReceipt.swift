@@ -64,6 +64,10 @@ struct DeliveryReceipt: Codable, Equatable {
                   (row.revision.map(Self.validHash) ?? true) &&
                   (row.bytesBeforePublish?.isValid ?? true)
               }) else { throw Issue.unreadable }
+        if format == .rawTIFF16 {
+            guard rows.count == 1, rows[0].revision == nil, version == 1, resolution == 0,
+                  metadata == .shareSafe else { throw Issue.unreadable }
+        }
     }
 
     func entry(for row: Row, in destination: URL, original: URL? = nil) throws -> SafeDelivery.Entry {

@@ -173,6 +173,7 @@ enum ExportFormat: String, CaseIterable, Identifiable {
     case jpeg = "JPEG"
     case png  = "PNG"
     case heic = "HEIC"
+    case rawTIFF16 = "RAW 16비트 TIFF"
     var id: String { rawValue }
 
     var uti: String {
@@ -180,6 +181,7 @@ enum ExportFormat: String, CaseIterable, Identifiable {
         case .jpeg: return "public.jpeg"
         case .png:  return "public.png"
         case .heic: return "public.heic"
+        case .rawTIFF16: return "public.tiff"
         }
     }
     var ext: String {
@@ -187,6 +189,7 @@ enum ExportFormat: String, CaseIterable, Identifiable {
         case .jpeg: return "jpg"
         case .png:  return "png"
         case .heic: return "heic"
+        case .rawTIFF16: return "tiff"
         }
     }
     var utType: UTType {
@@ -194,6 +197,7 @@ enum ExportFormat: String, CaseIterable, Identifiable {
         case .jpeg: return .jpeg
         case .png:  return .png
         case .heic: return .heic
+        case .rawTIFF16: return .tiff
         }
     }
 }
@@ -368,6 +372,7 @@ private struct FrozenRenderJob {
     let params: PipelineParams
     let faceEnabled: Bool
     let revision: String?
+    let rawTIFFRecipe: RAWPhotoDevelopment.Recipe?
 }
 
 private struct FrozenDelivery {
@@ -2516,21 +2521,42 @@ final class AppModel: ObservableObject {
         }.count
     }
 
-    private func makeFrozenJob(for photo: PhotoItem) -> FrozenRenderJob? {
+    private func carriesUnsupportedRAWEdits(_ photo: PhotoItem) -> Bool {
+        photo.sourceImage !== photo.originalSourceImage || photo.isEdited || photo.identitySafe ||
+        photo.hasFaceProtection || photo.protectionNeedsReview || photo.customBgImage != nil ||
+        photo.customBgName != nil || photo.masterStrength != 100 || !photo.disabledSections.isEmpty ||
+        (faceRetouchOn && photo.faceCount > 0) ||
+        photo.facesRetouch.contains { ($0["skinTexture"] ?? 55) != 55 }
+    }
+
+    var rawTIFFSelectionIssue: String? {
+        guard let photo = activePhoto, deliveryApproved(photo) else { return NativeRawTIFF.Issue.single.localizedDescription }
+        do {
+            try NativeRawTIFF.validateSelection(approvedCount: 1, batch: exportIsBatch,
+                                                recipe: photo.sourceReference?.rawDevelopment,
+                                                carriesEdits: carriesUnsupportedRAWEdits(photo))
+            return nil
+        } catch { return error.localizedDescription }
+    }
+
+    private func makeFrozenJob(for photo: PhotoItem, format: ExportFormat = .jpeg) -> FrozenRenderJob? {
         guard let reference = photo.sourceReference, let stamp = photo.approval else { return nil }
         let source = SafeDelivery.Source(id: photo.id, fileName: photo.fileName, originalURL: photo.url)
         let params = buildPipelineParams(for: photo, exportMode: true)
+        let rawTIFFRecipe = format == .rawTIFF16 ? reference.rawDevelopment : nil
+        if format == .rawTIFF16 && rawTIFFRecipe == nil { return nil }
         var revision: String?
         // Resume 1 is limited to an unchanged decoded JPEG/HEIC/PNG raster.
         // Completed files from composites and developed RAWs still get a receipt.
-        if photo.sourceImage === photo.originalSourceImage, params.bgImage == nil,
+        if format != .rawTIFF16, photo.sourceImage === photo.originalSourceImage, params.bgImage == nil,
            ["jpg", "jpeg", "heic", "heif", "png"].contains(reference.url.pathExtension.lowercased()),
            let digest = photo.approvalPreviewDigest {
             revision = DeliveryRevision.make(params: params, cache: photo.roiCache,
                                              portraitOn: faceRetouchOn, preview: digest)
         }
         return FrozenRenderJob(source: source, reference: reference, approved: stamp, workingImage: photo.sourceImage,
-                               cache: photo.roiCache, params: params, faceEnabled: faceRetouchOn, revision: revision)
+                               cache: photo.roiCache, params: params, faceEnabled: faceRetouchOn,
+                               revision: revision, rawTIFFRecipe: rawTIFFRecipe)
     }
 
     func openExportSheet(batch: Bool) {
@@ -2538,6 +2564,7 @@ final class AppModel: ObservableObject {
         guard !deliveryInProgress else { showDeliveryResults = true; return }
         guard !deliveryRecoveryBusy else { return }
         exportIsBatch = batch
+        if batch && exportFormat == .rawTIFF16 { exportFormat = .jpeg }
         exportKeepOriginalMetadata = false
         showExportSheet = true
     }
@@ -2554,6 +2581,8 @@ final class AppModel: ObservableObject {
             status = "현재 범위에 승인한 사진이 없습니다."
             return
         }
+        let format = exportFormat
+        if format == .rawTIFF16, let issue = rawTIFFSelectionIssue { status = issue; return }
         let onlyPicked = exportIsBatch && photoFilter == .picked
         guard approved.count <= DeliveryReceipt.maxFiles else {
             status = DeliveryReceipt.Issue.tooMany.localizedDescription
@@ -2561,7 +2590,7 @@ final class AppModel: ObservableObject {
         }
         // Snapshot before a folder panel or a later edit can change the selection.
         let jobs = Dictionary(uniqueKeysWithValues: approved.compactMap { photo in
-            makeFrozenJob(for: photo).map { (photo.id, $0) }
+            makeFrozenJob(for: photo, format: format).map { (photo.id, $0) }
         })
         guard jobs.count == approved.count else {
             status = "일부 사진의 원본 정보가 없어 내보낼 수 없습니다."
@@ -2573,10 +2602,10 @@ final class AppModel: ObservableObject {
         panel.canCreateDirectories = true
         panel.prompt = "이 폴더 검토"
         panel.message = "승인한 \(approved.count)장만 저장합니다. 선택한 뒤 파일명을 검토할 수 있습니다."
-        let format = exportFormat
-        let quality = exportQuality.isFinite ? max(0.50, min(1.0, exportQuality)) : 0.94
-        let resize = exportResize.rawValue, suffix = exportSuffix
-        let metadata: SafeDelivery.Metadata = exportKeepOriginalMetadata ? .original : .shareSafe
+        let quality = format == .rawTIFF16 ? 1 : (exportQuality.isFinite ? max(0.50, min(1.0, exportQuality)) : 0.94)
+        let resize = format == .rawTIFF16 ? 0 : exportResize.rawValue
+        let suffix = exportSuffix
+        let metadata: SafeDelivery.Metadata = exportKeepOriginalMetadata && format != .rawTIFF16 ? .original : .shareSafe
         guard panel.runModal() == .OK, let folder = panel.url else { return }
         do {
             let entries = try SafeDelivery.plan(sources: approved.compactMap { jobs[$0.id]?.source },
@@ -2597,8 +2626,13 @@ final class AppModel: ObservableObject {
         guard deliveryCanStart, let plan = frozenDelivery, let pipeline else { return }
         let invalid = plan.entries.filter { entry in
             guard let photo = photos.first(where: { $0.id == entry.id }),
-                  let reviewed = plan.jobs[entry.id]?.approved else { return true }
-            return !deliveryApproved(photo) || photo.approval != reviewed || (plan.onlyPicked && !photo.pickedForCull)
+                  let job = plan.jobs[entry.id] else { return true }
+            if plan.format == .rawTIFF16 {
+                guard plan.entries.count == 1, !plan.onlyPicked,
+                      job.rawTIFFRecipe != nil, job.rawTIFFRecipe == photo.sourceReference?.rawDevelopment,
+                      !carriesUnsupportedRAWEdits(photo) else { return true }
+            }
+            return !deliveryApproved(photo) || photo.approval != job.approved || (plan.onlyPicked && !photo.pickedForCull)
         }
         guard invalid.isEmpty else {
             for entry in invalid {
@@ -2654,8 +2688,17 @@ final class AppModel: ObservableObject {
                         guard try SafeDelivery.evidence(for: entry, expected: nil) == .absent else {
                             throw SafeDelivery.Failure.nameUnavailable(entry.fixedName)
                         }
-                        try LocalProjectStore.verifySource(job.reference)
-                        let image = try Self.renderDelivery(job: job, pipeline: pipeline, maxSide: plan.resolution)
+                        let image: CGImage
+                        if plan.format == .rawTIFF16 {
+                            guard plan.resolution == 0, plan.metadata == .shareSafe, let recipe = job.rawTIFFRecipe else {
+                                throw NativeRawTIFF.Issue.fixedOptions
+                            }
+                            let verifiedRAW = try LocalProjectStore.readVerifiedSource(job.reference)
+                            image = try RAWPhotoDevelopment.renderTIFF(verifiedRAW, recipe: recipe)
+                        } else {
+                            try LocalProjectStore.verifySource(job.reference)
+                            image = try Self.renderDelivery(job: job, pipeline: pipeline, maxSide: plan.resolution)
+                        }
                         try LocalProjectStore.verifySource(job.reference)
                         let url = try SafeDelivery.write(image, to: entry, type: plan.format.uti, quality: plan.quality,
                                                          metadata: plan.metadata) { hash in
@@ -2809,7 +2852,7 @@ final class AppModel: ObservableObject {
         do {
             for row in checkedDelivery.receipt.rows where checkedDelivery.waiting.contains(row.id) {
                 guard let photo = photos.first(where: { $0.id == row.id }), deliveryApproved(photo),
-                      let job = makeFrozenJob(for: photo) else { continue }
+                      let job = makeFrozenJob(for: photo, format: format) else { continue }
                 if checkedDelivery.receipt.selectedOnly == true && !photo.pickedForCull {
                     updateDeliveryResult(id: row.id, state: .paused,
                                          detail: "선정 컷 출고에 포함된 사진입니다. 현재 선정 목록에서 빠져 이어가지 않습니다.")

@@ -12,11 +12,15 @@ W, H = 768, 512
 def pack(form, *args):
     return struct.pack('<' + form, *args)
 
-def dng(orientation):
+def dng(orientation, tonal_ramp=False):
     # Baseline Bayer payload: narrow bright red rectangle at the top-left,
     # cyan square near the lower right, different blue/green slopes elsewhere.
     cfa = (0, 1, 1, 2)
     def cell(x, y):
+        if tonal_ramp:
+            # Same values across each Bayer row give a neutral sensor ramp.
+            # There are more than 256 possible samples before development.
+            return 128 + 4*x
         channel = cfa[(y % 2)*2 + x % 2]
         x, y = int(x * 144 / W), int(y * 96 / H)
         if 24 < x < 52 and 17 < y < 38:
@@ -98,6 +102,7 @@ if __name__ == '__main__':
     path.mkdir(parents=True,exist_ok=True)
     for name, blob in {
         'bayer-upright.dng': dng(1),
+        'bayer-ramp.dng': dng(1, tonal_ramp=True),
         'bayer-portrait.dng': dng(6),
         'truncated-sensor.dng': dng(1)[:36],
         'disguised-raster.dng': png(),

@@ -2454,13 +2454,15 @@ private struct ExportOptionsSheet: View {
             HStack {
                 Text("파일 포맷").font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                Picker("", selection: $model.exportFormat) {
-                    ForEach(ExportFormat.allCases) { f in Text(f.rawValue).tag(f) }
+                Picker("파일 포맷", selection: $model.exportFormat) {
+                    ForEach(ExportFormat.allCases.filter { !model.exportIsBatch || $0 != .rawTIFF16 }) { f in
+                        Text(f.rawValue).tag(f)
+                    }
                 }
-                .labelsHidden().pickerStyle(.segmented).frame(width: 210)
+                .labelsHidden().frame(width: 210)
             }
 
-            if model.exportFormat != .png {
+            if model.exportFormat != .png && model.exportFormat != .rawTIFF16 {
                 HStack {
                     Text("압축 품질").font(.caption).foregroundStyle(.secondary)
                     Slider(value: $model.exportQuality, in: 0.70...1.00)
@@ -2470,13 +2472,27 @@ private struct ExportOptionsSheet: View {
                 }
             }
 
-            HStack {
-                Text("출력 해상도").font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Picker("", selection: $model.exportResize) {
-                    ForEach(ExportResize.allCases) { r in Text(r.label).tag(r) }
+            if model.exportFormat == .rawTIFF16 {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("기본 RAW 현상 · 16비트 RGB · Display P3", systemImage: "camera.aperture")
+                        .font(.callout.weight(.semibold))
+                    Text("원본 크기 · 무압축 · 최대 3,200만 픽셀. 원본의 촬영·위치 메타데이터는 복사하지 않습니다. 사진 속 내용과 파일명은 노출됩니다.")
+                        .font(.caption2).foregroundStyle(StudioTheme.textMuted)
+                    if let issue = model.rawTIFFSelectionIssue {
+                        Text(issue).font(.caption).foregroundStyle(Color.orange)
+                    }
                 }
-                .labelsHidden().frame(width: 210)
+                .fixedSize(horizontal: false, vertical: true)
+            } else {
+                HStack {
+                    Text("출력 해상도").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Picker("", selection: $model.exportResize) {
+                        ForEach(ExportResize.allCases) { r in Text(r.label).tag(r) }
+                    }
+                    .labelsHidden().frame(width: 210)
+                }
+
             }
 
             HStack {
@@ -2486,14 +2502,16 @@ private struct ExportOptionsSheet: View {
                     .textFieldStyle(.roundedBorder).frame(width: 210)
             }
 
-            Toggle("원본의 지원되는 메타데이터 함께 저장", isOn: $model.exportKeepOriginalMetadata)
-                .toggleStyle(.checkbox)
-                .font(.caption)
-            Text(model.exportKeepOriginalMetadata
-                 ? "원본의 위치·기기 정보가 포함될 수 있습니다."
-                 : "공유용 기본값: 원본 위치·촬영 정보 등을 복사하지 않습니다. 사진 속 내용과 파일명은 그대로 노출됩니다.")
-                .font(.caption2).foregroundStyle(model.exportKeepOriginalMetadata ? Color.orange : StudioTheme.textMuted)
-                .fixedSize(horizontal: false, vertical: true)
+            if model.exportFormat != .rawTIFF16 {
+                Toggle("원본의 지원되는 메타데이터 함께 저장", isOn: $model.exportKeepOriginalMetadata)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+                Text(model.exportKeepOriginalMetadata
+                     ? "원본의 위치·기기 정보가 포함될 수 있습니다."
+                     : "공유용 기본값: 원본 위치·촬영 정보 등을 복사하지 않습니다. 사진 속 내용과 파일명은 그대로 노출됩니다.")
+                    .font(.caption2).foregroundStyle(model.exportKeepOriginalMetadata ? Color.orange : StudioTheme.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Divider()
             HStack {
                 Spacer()
@@ -2505,7 +2523,8 @@ private struct ExportOptionsSheet: View {
                 .buttonStyle(.borderedProminent)
                 .tint(StudioTheme.accentGold)
                 .keyboardShortcut(.defaultAction)
-                .disabled(model.deliveryTargetCount == 0 || model.deliveryInProgress)
+                .disabled(model.deliveryTargetCount == 0 || model.deliveryInProgress ||
+                          (model.exportFormat == .rawTIFF16 && model.rawTIFFSelectionIssue != nil))
             }
         }
         .padding(20)
