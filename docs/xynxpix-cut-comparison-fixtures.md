@@ -1,0 +1,22 @@
+# Native cut comparison and shortlist
+
+Open **라이브러리 / 검토·출고 / 출고 메뉴 → 컷 비교…**. Pick which pane (A or B) to fill, then choose a photograph. **A/B 원본** compares two original-derived working previews, **A/B 보정** compares their exact current native working renders, and **한 컷 전후** uses the focused cut, with the same crop values on the original reference. Retouch masks and older/stale result images do not substitute for an unavailable current result. A RAW reference is the developed working raster, not raw sensor data. Composite images may differ in layout from their original reference.
+
+**미리보기 2×** and shared drag pan are useful for judging eyes and expressions on the same portion of both previews; this is not native full-resolution 1:1 inspection. Use **⌥←/→** to move in the list and **⌥S** to pick/unpick the focused cut. **⌥H** asks before a reversible hold; hold excludes from delivery and clears an existing approval. No shortcuts in this window approve or export. Selection itself does not alter any approval, originals, edits or holds. The local project keeps the shortlist across restart. The open comparison panes are not stored.
+
+**선정 컷만 출고 검토** opens the regular review workspace with the explicit **선정** filter. Only already approved and still-picked photos in that filter can enter its batch plan. Unpick after planning: original plan cannot write. Unpick before recovering an earlier selected-only batch: a previously verified file stays untouched and the unpublished row cannot continue until picked and freshly approved again. General (not selected-only) deliveries still use their declared filter. New shortlist checkpoints and selected-only receipts are versioned so older apps cannot silently drop their narrower scope while reopening.
+
+## Synthetic acceptance fixtures (not executed on this change)
+
+| Case | Expected behavior |
+|---|---|
+| Three visually similar photos A/B/C, with different eyes or expression. Compare A/B in originals, pin A, step B across C. | A stays pinned; only the panes' chosen photos are requested. Change shelf, approved/pending filters, search and keyboard focus without modifying any file or approval. Both panes pan together at proxy 2×. |
+| A approved and B pending. Use distinct brightness settings, and rotate/crop B. | A/B working results correspond to each current photo and display independent review states. Single-cut before/after uses B's crop values. No original is mislabeled a result. The preview is not proof of exported resolution or encoding. |
+| Enter result comparison, change B three times rapidly while analysis/rendering is pending. For one B input enable a stale face protection or local-tone conflict. | Only the latest pane assignment is shown. The conflicted result shows an exact unavailable reason, not a thumbnail, old approved result, or an original fallback. Other good pane remains useful. |
+| Pick A/B, hold B, close and reopen project. | Both picks persist independently of grades and flagging. B is still held, not approved. Picking or unpicking doesn't create or modify an approval. Held photos never enter an approved delivery plan. |
+| Pick and separately approve A and B, create selected-only plan, then unpick B. Repeat with a previous interrupted selected-only plan. | Starting the stale plan writes neither path; inspect and re-plan A if desired. Mid-receipt recovery excludes B when unpicked, never re-exports A if its prior file is already verified, and never deletes any output. |
+| Open legacy project versions 1–4 and receipt schema 1. Open a selected-only receipt and a project containing active picks in an older build. | No preexisting cut is invented as a pick. New versioned scopes fail closed in old builds. Canceling the sheet creates no approval or output. |
+
+## Color and bit-depth boundary
+
+This workflow adds neither a new output color space nor 16-bit support. The current native pipeline decodes and emits 8-bit RGB(A), uses Metal RGBA8 targets, and reads them back into UInt8 buffers; native RAW development also feeds that 8-bit working path. A 16-bit TIFF container at the end would not restore discarded precision. Actual high-depth support needs a high-depth ingest → render (including masks, Color Management and original protection) → readback → tagged writer path, along with measurement on gradients, color targets and downstream print/retouch software. Current work keeps the existing sRGB/Display P3 choices. No claims about ICC roundtrip, 16-bit, or Evoto output quality follow from the cut comparison.
