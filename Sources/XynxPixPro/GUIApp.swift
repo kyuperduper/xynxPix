@@ -2225,6 +2225,128 @@ final class AppModel: ObservableObject {
         finishProtectionEdit("얼굴별 톤 지우기", at: i)
     }
 
+    // MARK: Reviewed transfer of two tonal values (no matching across photos)
+
+    func openFaceToneTransfer(photoID: UUID, slot: Int, detectionID: UUID) throws -> FaceToneTransferSource {
+        guard !deliveryInProgress, !projectBusy else { throw FaceToneTransferIssue.busy }
+        guard activePhotoID == photoID, let photo = activePhoto,
+              photo.roiCache.id == detectionID, let original = photo.sourceReference else { throw FaceToneTransferIssue.source }
+        let source = FaceToneTransferSource(photoID: photoID, name: photo.fileName, slot: slot,
+                                            detectionID: detectionID, original: original,
+                                            tone: photo.faceTone.tone(for: slot))
+        try validateFaceToneTransfer(source)
+        return source
+    }
+
+    private func validateFaceToneTransfer(_ source: FaceToneTransferSource) throws {
+        guard !deliveryInProgress, !projectBusy else { throw FaceToneTransferIssue.busy }
+        guard let photo = photos.first(where: { $0.id == source.photoID }),
+              photo.roiCache.id == source.detectionID, photo.sourceReference == source.original,
+              !source.tone.isZero, source.tone.isValid,
+              photo.faceTone.tone(for: source.slot) == source.tone,
+              faceToneIssue(for: photo) == nil else { throw FaceToneTransferIssue.source }
+        _ = try faceToneTransferArea(in: photo, slot: source.slot)
+    }
+
+    private func faceToneTransferArea(in photo: PhotoItem, slot: Int) throws -> CGRect {
+        guard photo.canEditSourceProtection, photo.isAnalyzed, photo.analysisSucceeded,
+              !photo.protectionNeedsReview else { throw FaceToneTransferIssue.target(photo.fileName) }
+        let area = try FaceToneEdits.area(for: slot, in: photo.roiCache)
+        guard !photo.protectedFaceIndices.contains(slot),
+              !photo.manualProtectionRegions.contains(where: { item in
+                  // An unresolvable mask, too, must never be treated as permission.
+                  guard let mask = PeopleProtection.region(item) else { return true }
+                  return mask.outer.intersects(area)
+              }) else { throw FaceToneTransferIssue.protected }
+        return area
+    }
+
+    private func faceToneTransferCandidate(_ source: FaceToneTransferSource, to photo: PhotoItem,
+                                           slot: Int) throws -> PhotoItem {
+        guard photo.id != source.photoID, let original = photo.sourceReference,
+              original.sha256 != source.original.sha256 else { throw FaceToneTransferIssue.sameOriginal }
+        _ = try faceToneTransferArea(in: photo, slot: slot)
+        guard (try? photo.faceTone.resolved(in: photo.roiCache)) != nil else {
+            throw FaceToneTransferIssue.target(photo.fileName)
+        }
+        guard photo.faceTone.tone(for: slot) != source.tone else { throw FaceToneTransferIssue.unchanged }
+        var changed = photo
+        try changed.faceTone.set(source.tone, for: slot, in: photo.roiCache)
+        if let issue = faceToneIssue(for: changed) {
+            throw MetalRendererError.pipeline(issue)
+        }
+        return changed
+    }
+
+    /// The comparison uses the same source-coordinate tone and crop as export.
+    /// It never writes a file or swaps the active photograph.
+    func previewFaceToneTransfer(_ source: FaceToneTransferSource, targetID: UUID, slot: Int,
+                                 completion: @escaping (Result<FaceToneTransferPreview, Error>) -> Void) {
+        do {
+            try validateFaceToneTransfer(source)
+            guard let pipeline, let photo = photos.first(where: { $0.id == targetID }),
+                  let original = photo.sourceReference else { throw FaceToneTransferIssue.target("대상 사진") }
+            let candidate = try faceToneTransferCandidate(source, to: photo, slot: slot)
+            let target = FaceToneTransferTarget(photoID: targetID, name: photo.fileName, slot: slot,
+                                                original: original, stamp: deliveryStamp(for: photo),
+                                                previous: photo.faceTone.tone(for: slot),
+                                                approved: deliveryApproved(photo), held: photo.heldForDelivery)
+            let before = buildPipelineParams(for: photo, exportMode: true)
+            let after = buildPipelineParams(for: candidate, exportMode: true)
+            let src = photo.previewSource, sourceCache = photo.roiCache, faceOn = faceRetouchOn
+            queue.async {
+                let result = Result { () throws -> FaceToneTransferPreview in
+                    // Use the same working preview resolution as the main canvas
+                    // so e.g. healing radii do not change while judging this effect.
+                    var cache = sourceCache
+                    cache.id = UUID()
+                    defer { pipeline.evictCache(cache.id) }
+                    let first = try pipeline.process(src, cache: cache, params: before, faceEnabled: faceOn)
+                    let second = try pipeline.process(src, cache: cache, params: after, faceEnabled: faceOn)
+                    return FaceToneTransferPreview(target: target, before: Pipeline.scaled(first, maxDim: 660),
+                                                    after: Pipeline.scaled(second, maxDim: 660))
+                }
+                DispatchQueue.main.async { completion(result) }
+            }
+        } catch {
+            completion(.failure(error))
+        }
+    }
+
+    /// Preflight every explicitly reviewed target against its own snapshot before
+    /// touching any record. A stale target rejects the whole plan rather than
+    /// partially applying, changing face numbers, or replacing unchecked values.
+    @discardableResult
+    func applyFaceToneTransfer(_ source: FaceToneTransferSource, selections: [FaceToneTransferSelection]) throws -> Int {
+        try validateFaceToneTransfer(source)
+        guard !selections.isEmpty, selections.count <= 60, Set(selections.map(\.id)).count == selections.count else {
+            throw FaceToneTransferIssue.draft
+        }
+        let prepared = try selections.map { entry -> (index: Int, tone: FaceToneEdits) in
+            let target = entry.target
+            guard let index = photos.firstIndex(where: { $0.id == target.photoID }),
+                  photos[index].sourceReference == target.original,
+                  deliveryStamp(for: photos[index]) == target.stamp,
+                  photos[index].heldForDelivery == target.held,
+                  deliveryApproved(photos[index]) == target.approved else { throw FaceToneTransferIssue.target(target.name) }
+            guard target.previous.isZero || entry.allowReplacement else { throw FaceToneTransferIssue.replacement }
+            let changed = try faceToneTransferCandidate(source, to: photos[index], slot: target.slot)
+            return (index, changed.faceTone)
+        }
+        for item in prepared {
+            let i = item.index
+            if photos[i].history.isEmpty { pushHistory("적용 전", at: i) }
+            photos[i].faceTone = item.tone
+            invalidateProtectionApproval(at: i)
+            photos[i].renderedPreview = nil
+            pushHistory("선택 얼굴 톤 받기", at: i)
+        }
+        queueProjectCheckpoint()
+        if let activeIndex, prepared.contains(where: { $0.index == activeIndex }) { scheduleRender() }
+        status = "\(prepared.count)장에 선택한 얼굴 톤 적용 · 변경한 사진은 다시 승인하세요."
+        return prepared.count
+    }
+
     /// Apply a subtle, photo-local recipe only to visible, unheld draft photos.
     func naturalizeVisibleDrafts() {
         let targetIDs = Set(filteredPhotos.filter { !$0.heldForDelivery && !deliveryApproved($0) }.map(\.id))

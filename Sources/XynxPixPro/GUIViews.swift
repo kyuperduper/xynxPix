@@ -2663,6 +2663,7 @@ private struct LocalFaceToneCard: View {
     @State private var feedback: String? = nil
     @State private var confirmReset = false
     @State private var resetPhotoID: UUID? = nil
+    @State private var transferSource: FaceToneTransferSource?
 
     private var current: FaceLocalTone { photo.faceTone.tone(for: slot) }
     private var available: Bool {
@@ -2724,6 +2725,20 @@ private struct LocalFaceToneCard: View {
                                 }
                             }
                             .controlSize(.small)
+                            if !current.isZero {
+                                Button("이 얼굴 톤을 여러 사진에…") {
+                                    do {
+                                        transferSource = try model.openFaceToneTransfer(photoID: photo.id, slot: slot,
+                                                                                       detectionID: photo.roiCache.id)
+                                    } catch {
+                                        feedback = error.localizedDescription
+                                    }
+                                }
+                                .controlSize(.small)
+                                .disabled(draft != current || isLocked || needsResolution || issue != nil ||
+                                          model.deliveryInProgress)
+                                .help("대상 사진마다 얼굴을 직접 고른 뒤 밝기·그림자만 복사합니다.")
+                            }
                             if !photo.manualProtectionRegions.isEmpty {
                                 Text("직접 보호한 영역에서는 원본 보호가 얼굴 톤보다 우선합니다.")
                                     .font(.caption2).foregroundStyle(StudioTheme.textMuted)
@@ -2762,6 +2777,9 @@ private struct LocalFaceToneCard: View {
         .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(StudioTheme.cardBg, in: RoundedRectangle(cornerRadius: 7))
+        .sheet(item: $transferSource) { source in
+            FaceToneTransferSheet(source: source).environmentObject(model)
+        }
         .confirmationDialog("이 사진의 얼굴별 톤을 모두 지울까요?", isPresented: $confirmReset) {
             Button("얼굴별 톤 지우기", role: .destructive) {
                 if let resetPhotoID { model.resetFaceTone(in: resetPhotoID) }
