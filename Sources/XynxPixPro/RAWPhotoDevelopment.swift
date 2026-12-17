@@ -97,7 +97,9 @@ enum RAWPhotoDevelopment {
             filter.decoderVersion = decoder
             filter.orientation = orientation
         }
-        guard filter.supportedDecoderVersions.contains(filter.decoderVersion) else { throw Issue.decoderUnavailable }
+        guard filter.supportedDecoderVersions.contains(filter.decoderVersion) else {
+            throw recipe == nil ? Issue.unsupported : Issue.decoderUnavailable
+        }
         filter.isDraftModeEnabled = false
         filter.scaleFactor = 1.0
         filter.exposure = 0

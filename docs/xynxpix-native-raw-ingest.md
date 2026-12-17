@@ -20,3 +20,10 @@ Run `python3 tests/fixtures/make_native_raw_ingest_fixtures.py <scratch-dir>` wh
 | Process and approve one rated, private fixture | Verify the original SHA-256 remains identical and known layout/colors reach a separate sRGB/P3-aware 8-bit output at unchanged dimensions if no crop/resize applied. Prove properties with an independent reader. |
 
 Before claiming actual studio coverage, repeat with one rotated and one landscape DNG, Sony ARW, Canon CR3 and Nikon NEF supported on the target Mac, and a mixed old/new project. Measure offline import, retained memory, source bytes and color with comparable synthetic/camera calibration charts. No build, app launch, RAW fixture generation or testing was run for this implementation.
+
+
+Native synthetic fixture dimensions: Bayer CFA 768 × 512, full native output expected at
+768 × 512 (upright) and 512 × 768 (orientation 6). A 144 × 96 sensor fixture may
+be rejected by the OS decoder with zero native geometry; that does not authorize
+an embedded-preview fallback. This checks one synthetic DNG flavor, not a camera
+support list.

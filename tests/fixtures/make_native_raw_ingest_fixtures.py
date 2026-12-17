@@ -1,11 +1,13 @@
-"""Create tiny deterministic, personal-data-free CFA DNG fixtures. No image dependencies."""
+"""Create deterministic, personal-data-free CFA DNG fixtures. No image dependencies."""
 import argparse
 import binascii
 from pathlib import Path
 import struct
 import zlib
 
-W, H = 144, 96
+# Below the native decoder's supported sensor dimensions, some macOS
+# versions reject a structurally sound Bayer file before reading its geometry.
+W, H = 768, 512
 
 def pack(form, *args):
     return struct.pack('<' + form, *args)
@@ -16,6 +18,7 @@ def dng(orientation):
     cfa = (0, 1, 1, 2)
     def cell(x, y):
         channel = cfa[(y % 2)*2 + x % 2]
+        x, y = int(x * 144 / W), int(y * 96 / H)
         if 24 < x < 52 and 17 < y < 38:
             return (3598, 330, 162)[channel]
         if 73 < x < 105 and 50 < y < 78:
