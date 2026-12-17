@@ -1,0 +1,15 @@
+# XynxPix Pro: one photo, one face at a time
+
+Native macOS only. In **인물 보정 → 얼굴별 톤**, select a numbered face on the original reference, adjust brightness or shadow and press **이 얼굴에 적용**. The before/after canvas reflects the applied settings; keyboard and mouse use the same controls. One apply is one undo step. These values are not copied by presets, Sync All or copy/paste. The sliders affect a soft ellipse anchored to the source face rather than detecting someone across a whole batch or tracking their identity. A missed face is not adjustable here.
+
+Fixtures (synthetic or fully consented inputs only):
+
+| Case | Procedure and expected result |
+|---|---|
+| Two separate faces, same PNG settings | Apply global brightness, then change face 1's brightness and shadow. Export with and without the local change at native PNG size. In a shared RGB decode, compare both face centers and an untouched background patch. The adjustment changes the selected face; the untouched samples exactly match the global-only control. Repeat with face 2, then different values on each. Use crop/rotate/flip on both variants to confirm they follow the source before the output transformation. |
+| Protection takes precedence | With face 1's local tone applied, protect it automatically; its local tone is paused. Removing the lock restores the prior value after review. Separately place a manual ellipse and then a brush across the same face. The selected protected core uses the original pixels, while any non-overlapping area follows the normal edits. Exact RGB applies only to matching-raster lossless samples, not JPEG, resize, or the entire feather. |
+| Ambiguous / moved faces | Bring synthetic faces close enough that the target ellipse touches the other detection bounds; the control reports why it cannot be applied. In a copied version-3 checkpoint, alter the captured geometry/order or detector family, not the source file; reopen, analyze and confirm there is no retargeting. The issue must be visible, approval blocked, and an explicit previous-tone reset required. Do not edit the only usable checkpoint. |
+| Reopen, reset, approve | After Apply, switch photos and return, relaunch, undo/redo, and clear one/all. Numbers and geometry stay tied to the original. A restored or changed photo requires fresh inspection and approval. Match prior version 1 and 2 checkpoints with zero local tone; version 3 and its history must be refused by a pre-tone build rather than skipping the effect. |
+| Existing work | On a photo with local tone, try reshaping. The face tone isn't applied over a moved face; show why and block approval until the existing shape conflict is resolved. Verify local tone isn't copied by Sync All, and does not leak to the original side of split view. Only per-photo tone is cleared by its reset action. |
+
+The synthetic two-face pixel, overlap, reordering, duplicate-slot, comparison split, and protection precedence cases are authored in the native self-test. UI clicks and this checkout's build were not performed as part of the implementation.

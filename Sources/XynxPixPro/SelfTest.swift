@@ -41,6 +41,7 @@ enum SelfTest {
         step("Crop + Rotate + AutoLevel") { testCropTransform() }
         step("Color space + Metadata") { testColorAndMetadata() }
         #if canImport(Metal)
+        step("Photo-local face tone") { testFaceLocalTone() }
         step("Metal 6-pass GPU + Cache") { testMetalMultiPass() }
         #endif
         print("selftest: passed=\(passed) failed=\(failed)")
@@ -384,6 +385,86 @@ enum SelfTest {
         check(Pipeline.exportMaskSize(forImageMaxDim: 20000) == 2048, "export masks capped at 2048")
         #endif
     }
+
+    #if canImport(Metal)
+    private static func testFaceLocalTone() {
+        func detection(x: Double) -> DetectedFace {
+            let points = (0..<DetectConfig.faceMinLandmarks).map { i in
+                let t = Double(i) * 2 * .pi / Double(DetectConfig.faceMinLandmarks)
+                return LMPoint(x + 0.11 * cos(t), 0.5 + 0.17 * sin(t))
+            }
+            return DetectedFace(landmarks: points, z: [], bboxArea: 0.22 * 0.34)
+        }
+        do {
+            let cache = FaceROICache(faces: [detection(x: 0.25), detection(x: 0.75)], detectorName: "ToneFixture")
+            let tone = FaceLocalTone(light: 20, shadow: 10)
+            var edits = FaceToneEdits()
+            try edits.set(tone, for: 0, in: cache)
+            let encoded = try JSONEncoder().encode(edits)
+            let decoded = try JSONDecoder().decode(FaceToneEdits.self, from: encoded)
+            check(decoded == edits, "Face tone survives a checkpoint value roundtrip")
+            var swapped = cache
+            swapped.faces = Array(cache.faces.reversed())
+            check((try? decoded.resolved(in: swapped)) == nil, "A reordered detector cannot reassign a saved tone")
+            var overlap = cache
+            overlap.faces[1] = detection(x: 0.34)
+            check((try? FaceToneEdits.area(for: 0, in: overlap)) == nil, "Nearby overlapping faces are blocked")
+            if let one = String(data: encoded, encoding: .utf8)?.dropFirst().dropLast() {
+                let duplicates = Data("[\(one),\(one)]".utf8)
+                check((try? JSONDecoder().decode(FaceToneEdits.self, from: duplicates)) == nil,
+                      "A checkpoint may not contain duplicate face tone slots")
+            }
+
+            let width = 80, height = 50
+            let renderer = try Pipeline()
+            let original = Array(repeating: [UInt8(105), 91, 76, 255], count: width * height).flatMap { $0 }
+            let image = try Pipeline.rgbaToCG(original, width: width, height: height)
+            let pixels = { (params: PipelineParams) in
+                try Pipeline.cgToRGBA(renderer.process(image, cache: cache, params: params))
+            }
+            let left = ((height / 2) * width + width / 4) * 4
+            let right = ((height / 2) * width + width * 3 / 4) * 4
+            let background = (width / 2) * 4
+            var plain = PipelineParams()
+            plain.globals["exposure"] = 8
+            var adjusted = plain
+            adjusted.faceTone = decoded
+            let baseline = try pixels(plain)
+            let result = try pixels(adjusted)
+            check(result[left] > baseline[left], "Tone lifts only the selected face center")
+            check(result[right..<(right + 4)] == baseline[right..<(right + 4)] &&
+                  result[background..<(background + 4)] == baseline[background..<(background + 4)],
+                  "The other face and background samples match the same unlocalized render")
+
+            if let mask = ManualProtectionRegion(unitRect: CGRect(x: 0.20, y: 0.45, width: 0.10, height: 0.10),
+                                                 shape: .ellipse) {
+                adjusted.manualProtectionRegions = [mask]
+                let protected = try pixels(adjusted)
+                let reference = try Pipeline.cgToRGBA(image)
+                check(protected[left..<(left + 4)] == reference[left..<(left + 4)],
+                      "An overlapping manual protection core restores exact original RGBA")
+            } else {
+                check(false, "Manual protection fixture")
+            }
+            adjusted.manualProtectionRegions = []
+            adjusted.protectedFaceIndices = [0]
+            let locked = try pixels(adjusted)
+            var protectedBaseline = plain
+            protectedBaseline.protectedFaceIndices = [0]
+            let noTone = try pixels(protectedBaseline)
+            check(locked == noTone, "Automatic protection suspends the selected person's local tone")
+            adjusted.protectedFaceIndices = []
+            adjusted.split = 0.5
+            var splitBaseline = plain
+            splitBaseline.split = 0.5
+            let splitLocal = try pixels(adjusted)
+            let splitControl = try pixels(splitBaseline)
+            check(splitLocal == splitControl, "Local tone doesn't leak to the original side of the split")
+        } catch {
+            check(false, "Photo-local face tone fixture: \(error)")
+        }
+    }
+    #endif
 
     private static func testMetalMultiPass() {
         do {
