@@ -12,7 +12,7 @@ Run `python3 tests/fixtures/make_native_raw_ingest_fixtures.py <scratch-dir>` wh
 
 | Case | Expected native behavior |
 | --- | --- |
-| Synthetic Bayer upright and EXIF 6 inputs | Full active pixels 144×96 and 96×144 respectively; rotated red/cyan landmarks in expected locations. No thumbnail decoded. |
+| Synthetic Bayer upright and EXIF 6 inputs | Full active pixels 768×512 and 512×768 respectively; rotated red/cyan landmarks in expected locations. No thumbnail decoded. |
 | Ordinary PNG and PNG bytes named `.dng` | PNG opens unchanged via normal project path; disguised file fails with the RAW error, without any photo record. |
 | Truncated DNG; OS unsupported professional RAW variant | No source/edit added, precise RAW error; any other successfully imported image remains visible. |
 | Save, restart and rediscover the same bytes at a different name | New RAW project reconstructs from the same decoder version, size and orientation. Manual protected area/edits remain in source coordinates; approval requires re-review. |
