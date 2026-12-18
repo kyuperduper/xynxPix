@@ -113,18 +113,33 @@ enum RAWPhotoDevelopment {
 
     static func renderTIFF(_ bytes: Data, recipe: Recipe,
                            grade: StudioPointGrade.Sliders = .identity) throws -> CGImage {
-        guard supportsTIFFDimensions(recipe), let profile = CGColorSpace(name: CGColorSpace.displayP3) else {
-            throw NativeRawTIFF.Issue.dimensions
-        }
+        try renderTIFF(bytes, plan: .init(recipe: recipe, grade: grade, crop: CropTransform(), protection: []))
+    }
+
+    static func renderTIFF(_ bytes: Data, plan: NativeRawTIFF.Plan) throws -> CGImage {
+        try plan.validate()
+        let recipe = plan.recipe
+        guard let profile = CGColorSpace(name: CGColorSpace.displayP3) else { throw NativeRawTIFF.Issue.precision }
         let frame = try decoded(bytes, hint: recipe.identifierHint, recipe: recipe)
-        // Re-develop original sensor data. Neither the 8-bit studio raster
-        // nor a metadata thumbnail ever enters this export recipe.
-        let output = try apply(grade, to: frame.output, profile: profile)
-        guard let image = preciseContext.createCGImage(output, from: frame.output.extent, format: .RGBA16, colorSpace: profile),
-              image.bitsPerComponent == 16, image.width == recipe.width, image.height == recipe.height else {
-            throw NativeRawTIFF.Issue.precision
+        func native16(_ image: CIImage) throws -> CGImage {
+            guard let rgb = preciseContext.createCGImage(image, from: frame.output.extent, format: .RGBA16, colorSpace: profile),
+                  rgb.bitsPerComponent == 16, rgb.width == recipe.width, rgb.height == recipe.height else {
+                throw NativeRawTIFF.Issue.precision
+            }
+            return rgb
         }
-        return image
+        // Re-develop pinned sensor data; no 8-bit preview enters this path.
+        // Do the same source-space restore as the ordinary renderer, but copy
+        // protected core uint16 samples exactly. Apply geometry afterwards.
+        let graded = try native16(apply(plan.grade, to: frame.output, profile: profile))
+        let protected: CGImage
+        if !plan.protection.isEmpty && plan.grade != .identity {
+            let unretouched = try native16(frame.output)
+            protected = try RAW16Raster.restore(plan.protection, original: unretouched, edited: graded)
+        } else {
+            protected = graded
+        }
+        return try RAW16Raster.crop(protected, by: plan.crop)
     }
 
     static func supportsTIFFDimensions(_ recipe: Recipe) -> Bool {

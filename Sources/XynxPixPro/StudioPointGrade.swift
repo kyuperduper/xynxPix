@@ -5,7 +5,7 @@ import Foundation
 enum StudioPointGrade {
     /// The spatial/portrait renderer is not a substitute for these equations.
     /// New controls are not automatically safe to deliver in RAW16.
-    struct Sliders: Equatable, Sendable {
+    struct Sliders: Codable, Equatable, Sendable {
         static let keys: Set<String> = [
             "temperature", "tint", "exposure", "saturation", "contrast",
             "highlights", "shadows", "whites", "blacks"
@@ -26,6 +26,11 @@ enum StudioPointGrade {
             shadows = globals["shadows"] ?? 0
             whites = globals["whites"] ?? 0
             blacks = globals["blacks"] ?? 0
+        }
+
+        var isValid: Bool {
+            [temperature, tint, exposure, saturation, contrast, highlights, shadows, whites, blacks]
+                .allSatisfy { (-100...100).contains($0) }
         }
 
         static let identity = Sliders([:])!

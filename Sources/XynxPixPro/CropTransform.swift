@@ -4,81 +4,7 @@
 import Foundation
 import CoreGraphics
 
-enum CropAspect: String, CaseIterable, Identifiable, Codable {
-    case original = "원본"
-    case square   = "1:1"
-    case ratio3x4 = "3:4"
-    case ratio4x5 = "4:5"
-    case ratio2x3 = "2:3"
-    case ratio16x9 = "16:9"
-    case idPhoto  = "증명사진"
-    case passport = "여권(3.5:4.5)"
-    var id: String { rawValue }
-
-    /// Target width / height ratio (nil = keep source aspect).
-    var ratio: Double? {
-        switch self {
-        case .original:  return nil
-        case .square:    return 1.0
-        case .ratio3x4:  return 3.0 / 4.0
-        case .ratio4x5:  return 4.0 / 5.0
-        case .ratio2x3:  return 2.0 / 3.0
-        case .ratio16x9: return 16.0 / 9.0
-        case .idPhoto:   return 3.0 / 4.0
-        case .passport:  return 3.5 / 4.5
-        }
-    }
-
-    var isHeadshotPreset: Bool {
-        self == .idPhoto || self == .passport
-    }
-}
-
-struct CropTransform: Equatable, Codable {
-    var aspect: CropAspect = .original
-    var rotationDegrees: Double = 0      // fine straighten (-45..45)
-    var quarterTurns: Int = 0            // 0..3 clockwise 90-degree turns
-    var flipH: Bool = false
-    var flipV: Bool = false
-    /// Normalized crop rectangle (x, y, w, h in 0..1, top-left origin) applied AFTER rotation/flip.
-    var cropX: Double = 0
-    var cropY: Double = 0
-    var cropW: Double = 1
-    var cropH: Double = 1
-
-    var isIdentity: Bool {
-        aspect == .original &&
-        abs(rotationDegrees) < 0.05 &&
-        (quarterTurns % 4) == 0 &&
-        !flipH && !flipV &&
-        cropX <= 0.001 && cropY <= 0.001 && cropW >= 0.999 && cropH >= 0.999
-    }
-
-    mutating func reset() {
-        self = CropTransform()
-    }
-
-    mutating func applyCenteredAspect(_ newAspect: CropAspect, imageWidth: Int, imageHeight: Int) {
-        aspect = newAspect
-        guard let targetR = newAspect.ratio, imageWidth > 0, imageHeight > 0 else {
-            cropX = 0; cropY = 0; cropW = 1; cropH = 1
-            return
-        }
-        let swap = (abs(quarterTurns) % 2) == 1
-        let w = Double(swap ? imageHeight : imageWidth)
-        let h = Double(swap ? imageWidth : imageHeight)
-        let curR = w / max(1.0, h)
-        if curR > targetR {
-            let nw = targetR / curR
-            cropW = nw; cropH = 1.0
-            cropX = (1.0 - nw) * 0.5; cropY = 0
-        } else {
-            let nh = curR / targetR
-            cropW = 1.0; cropH = nh
-            cropX = 0; cropY = (1.0 - nh) * 0.5
-        }
-    }
-
+extension CropTransform {
     /// Compute exact roll angle (in degrees, clamped -20..20) to level the primary face's eye line.
     static func autoEyeLevelAngle(faces: [DetectedFace], imageWidth: Int, imageHeight: Int) -> Double {
         guard let primary = faces.first, primary.landmarks.count >= 400 else { return 0 }
@@ -165,15 +91,9 @@ struct CropTransform: Equatable, Codable {
         }
 
         // 4. Normalized crop rect (top-left origin -> CGImage.cropping uses top-left origin!)
-        if t.cropX > 0.001 || t.cropY > 0.001 || t.cropW < 0.999 || t.cropH < 0.999 {
-            let cw = Double(cur.width), ch = Double(cur.height)
-            let rx = max(0, min(cur.width - 1, Int((t.cropX * cw).rounded())))
-            let ry = max(0, min(cur.height - 1, Int((t.cropY * ch).rounded())))
-            let rw = max(4, min(cur.width - rx, Int((t.cropW * cw).rounded())))
-            let rh = max(4, min(cur.height - ry, Int((t.cropH * ch).rounded())))
-            if let cropped = cur.cropping(to: CGRect(x: rx, y: ry, width: rw, height: rh)) {
-                cur = cropped
-            }
+        if t.hasCrop, let rect = t.pixelRect(width: cur.width, height: cur.height),
+           let cropped = cur.cropping(to: CGRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height)) {
+            cur = cropped
         }
         return cur
     }
