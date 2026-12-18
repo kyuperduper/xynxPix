@@ -50,6 +50,7 @@ def dng(orientation, tonal_ramp=False):
         284: (3, 1, pack('H',1)),
         33421: (3, 2, pack('HH',2,2)),
         33422: (1, 4, bytes(cfa)),
+        34853: (4, 1, None),                 # synthetic GPS IFD, patched below
         50706: (1, 4, bytes((1,4,0,0))),    # DNG version
         50707: (1, 4, bytes((1,1,0,0))),    # backward version
         50708: (2, 20, b'Fixture Bayer DNG1\x00\x00'),
@@ -70,11 +71,11 @@ def dng(orientation, tonal_ramp=False):
     shape = len(header) + 12*len(fields) + 4
     chunks = bytearray()
     table = bytearray()
-    place = None
+    placeholders = {}
     for tag,(kind,count,value) in sorted(fields.items()):
         table.extend(pack('HHI',tag,kind,count))
         if value is None:
-            place = len(table)
+            placeholders[tag] = len(table)
             table.extend(b'\0' * 4)
         elif len(value) > 4:
             if len(chunks) % 2: chunks.extend(b'\0')
@@ -83,7 +84,21 @@ def dng(orientation, tonal_ramp=False):
         else:
             table.extend(value.ljust(4,b'\0'))
     if len(chunks) % 2: chunks.extend(b'\0')
-    table[place:place+4] = pack('I',shape+len(chunks))
+    gps_start = shape + len(chunks)
+    gps_rational_start = gps_start + 2 + 5 * 12 + 4
+    gps_ifd = pack('H',5)
+    gps_ifd += pack('HHI',0,1,4) + bytes((2,3,0,0))
+    gps_ifd += pack('HHI',1,2,2) + b'N\0\0\0'
+    gps_ifd += pack('HHII',2,5,3,gps_rational_start)
+    gps_ifd += pack('HHI',3,2,2) + b'E\0\0\0'
+    gps_ifd += pack('HHII',4,5,3,gps_rational_start+24)
+    # Fixed synthetic values; no person's location/source is involved.
+    gps_ifd += pack('I',0) + pack('I'*12,1,1,2,1,3,1,4,1,5,1,6,1)
+    chunks.extend(gps_ifd)
+    if len(chunks) % 2: chunks.extend(b'\0')
+    for tag, value in {273: shape+len(chunks), 34853: gps_start}.items():
+        place = placeholders[tag]
+        table[place:place+4] = pack('I',value)
     return header + table + pack('I',0) + chunks + data
 
 def png():

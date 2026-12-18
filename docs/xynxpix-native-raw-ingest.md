@@ -3,7 +3,7 @@
 On Mac, use **사진 열기**, or drop recognized files onto the normal studio surface. New RAW imports go to Apple's [Core Image RAW developer](https://developer.apple.com/documentation/coreimage/cirawfilter) using the exact bytes pinned by the project's original-file hash. Camera and file support depend on the macOS decoder installed. The app does not parse Lightroom edits, auto-download decoder components, start tethering or write any RAW file.
 
 - The decoder runs in full-resolution mode and checks its developed rectangle against the unscaled active pixels, accounting for the decoder's EXIF orientation once. It creates a tagged Display P3 RGB 8-bit photo for the existing studio pipeline. Embedded JPEG preview is not a fallback. Up to 80 MP, 16,384 px per axis and 512 MiB per RAW file; this does not imply validated throughput for 100 RAW files.
-- The developed photo is the studio's initial raster. It uses the installed developer's as-shot baseline. Adjustable sensor exposure, camera profiles, lens correction, HDR output, raw/Lightroom round trips and an end-to-end higher-bit editor are **not** provided. Edited delivery still uses 8-bit JPEG/PNG/HEIC and the existing approvals/metadata policy. The separate native RAW 16-bit TIFF mode below does not export studio edits.
+- The developed photo is the studio's initial raster. It uses the installed developer's as-shot baseline. Adjustable sensor exposure, camera profiles, lens correction, HDR output, raw/Lightroom round trips and an end-to-end higher-bit editor are **not** provided. The complete edit stack still uses the established JPEG/PNG/HEIC delivery path. The separate native RAW 16-bit TIFF path below supports the listed global tone and color controls only.
 - A new RAW checkpoint binds the original SHA-256, decoder version, orientation, and output pixel dimensions. Relinking the same bytes preserves that recipe; a changed original, obsolete decoder or mismatched geometry does not quietly replace it. RAW-aware projects declare payload version 4, so older studio builds cannot silently overwrite the recipe. Existing projects remain on their prior unpinned decode behavior for their old files, keeping their source-coordinate edits aligned.
 
 ## Manual acceptance fixtures (not executed for this change)
@@ -29,25 +29,68 @@ an embedded-preview fallback. This checks one synthetic DNG flavor, not a camera
 support list.
 
 
-## Native RAW 16-bit TIFF (basic development only)
+## Native RAW 16-bit TIFF with basic tone and color edits
 
-**Review and approve one unedited RAW photo → export the current photo → RAW 16비트 TIFF.**
-This mode reopens the verified source bytes with the pinned Apple RAW decoder, full geometry and orientation, then renders to unsigned 16-bit RGB in Display P3 without passing through the studio's 8-bit raster. It is uncompressed SDR TIFF, the full active rectangle, up to 32 MP. It does not copy the original's location, camera or capture metadata. Profiles and output orientation are written for correct color/display, and the original is never written.
+Approve one current RAW photo, then choose **RAW 16비트 TIFF** in export. The
+approved check includes the exact source and current edit state; unfinished
+jobs do not silently substitute neutral development or a smaller raster.
 
-- No JPEG/HEIC/PNG input, batch/group, studio adjustments, face retouch/protection, crop, compositing, resizing, alternate profile, HDR, or RAW-file editing. For photos with detected faces, turn off portrait effects and re-review to use this basic mode. For edits retain the established 8-bit export.
-- Planning, current approval, source hash, exclusive non-overwrite publish and receipt validation are retained. The staged TIFF's RGB bit-depth, geometry, orientation and exact Display P3 ICC bytes must pass before recording/saving it. No fallback to lower bit depth. Published records can be checked by SHA-256; unfinished TIFF jobs require a new plan.
-- Verified on Mac with synthetic Bayer DNG only (not physical-camera coverage or print calibration): upright 768 × 512 and oriented 512 × 768; independent libtiff and macOS inspection found unsigned RGB, 16 bits per channel and a 536-byte Display P3 profile. Within a fixed row of the neutral sensor ramp, each channel had **613 distinct values vs 219** in its 8-bit development control; **119 of the 8-bit bins** held multiple distinguishable 16-bit values. The ordinary PNG result stayed 8-bit. This is sample precision on one synthetic ramp, not perceptual/print superiority or coverage of all RAW files.
+| Supported | Explicitly rejected |
+|---|---|
+| Unedited development; exposure, contrast, highlights, shadows, whites, blacks, temperature, tint, saturation | Spatial/skin-aware grades, other nonzero effects, active portrait corrections, face/manual protection, healing, crop/rotate/flip, baked/composite edits, alternate resize, batch delivery, non-RAW inputs |
+| Full active rectangle, up to 32 MP; unsigned RGB16, Display P3 ICC, uncompressed SDR | Increased bit-depth claims for JPEG/PNG/HEIC, HDR, interchangeable RAW/Lightroom editing, capture white-balance/EV development, multi-file resume |
 
-To repeat on macOS, use separate empty synthetic input and output folders:
+The export reopens the exact source bytes with the pinned Apple RAW developer
+and uses Float32 Core Image for the grade. The nine supported controls share
+the Metal preview's pointwise equations, in encoded Display P3 before final
+RGB16 output. Neither the studio's 8-bit raster nor an embedded RAW thumbnail
+enters the high-precision path. The visible preview is still 8-bit and scaled,
+so this is not a claim of bit-identical preview values or a higher-bit editor.
+The Core Image kernel uses the macOS compatibility API and fails closed if the
+kernel or color conversion is unavailable.
+
+Planning, current approval, stored RAW recipe, post-encode source SHA-256
+verification, exclusive non-overwrite publish and receipt checking are
+retained. The staged TIFF's 16-bit RGB channels, exact ICC, orientation and
+dimensions must pass before publishing. No original GPS, capture or camera
+metadata is copied; the filename and content are not anonymized. Existing
+project storage keeps the RAW recipe and the supported edits; restored approval
+still needs review. Published TIFF bytes can be verified after reopening the
+receipt; unfinished TIFF work still requires a new plan and never auto-resumes.
+
+### Executed acceptance
+
+On macOS with synthetic 768 × 512 Bayer CFA DNG and EXIF-6 512 × 768 output,
+independent libtiff read unsigned RGB16 with the same 536-byte Display P3 ICC
+as neutral development, and confirmed the source's GPS IFD did not reach
+either output. On the neutral ramp the edited R/G/B channels had
+**560/561/560 distinct values**; the 8-bit development control had **219**.
+119 same-8-bit RGB triplets had multiple distinguishable values in each edited
+16-bit channel. The sample also matched an independent nine-slider
+calculation within 31/65535 per channel on the test row. Precision is not
+proof of color calibration, perceptual superiority, per-camera coverage,
+or full 32 MP performance.
+
+Repeat on macOS in an isolated scratch folder:
 
 ```sh
 qa="$(mktemp -d)"
 mkdir "$qa/out"
 python3 tests/fixtures/make_native_raw_ingest_fixtures.py "$qa/in"
-swiftc -parse-as-library Sources/XynxPixPro/{RAWPhotoDevelopment,NativeRawTIFF,SafeDelivery,ColorManagement}.swift \
+swiftc -parse-as-library Sources/XynxPixPro/{StudioPointGrade,RAWPhotoDevelopment,NativeRawTIFF,SafeDelivery,ColorManagement,LocalProjectStore}.swift \
   tests/fixtures/native_raw_tiff_smoke.swift -o "$qa/smoke"
 "$qa/smoke" "$qa/in" "$qa/out"
-python3 tests/fixtures/inspect_native_raw_tiff.py "$qa/out/bayer-ramp-rgb16.tiff" "$qa/out/reference-8bit-only.tiff"
+python3 tests/fixtures/inspect_native_raw_tiff.py "$qa/out/bayer-ramp-rgb16.tiff" \
+  "$qa/out/reference-8bit-only.tiff" "$qa/out/bayer-ramp-edited-rgb16.tiff"
+clang tests/fixtures/check_native_raw16_libtiff.c $(pkg-config --cflags --libs libtiff-4) -o "$qa/check-tiff"
+"$qa/check-tiff" "$qa/in/bayer-ramp.dng" "$qa/out/bayer-ramp-rgb16.tiff" \
+  "$qa/out/bayer-ramp-edited-rgb16.tiff" 768 512
+"$qa/check-tiff" "$qa/in/bayer-portrait.dng" "$qa/out/bayer-portrait-rgb16.tiff" \
+  "$qa/out/bayer-portrait-edited-rgb16.tiff" 512 768
 ```
 
-The self-contained harness uses the production developer and staged writer with a synthetic approval policy input. It is not a native click-through and does not prove actual ICC display/print calibration, card ingest or studio batch throughput. Lightroom/Photoshop interchange and a consented real-camera file suite are still required before a professional compatibility claim.
+The harness uses the app's production RAW developer, exact source read,
+selection policy and staged writer. It and the native application's GPU
+self-test are not a native click-through. Physical-camera RAWs,
+Photoshop/Lightroom, display/print calibration and large studio loads remain
+separate acceptance work.
