@@ -216,18 +216,20 @@ enum RAWDeliveryPublication {
         }
         // An explicit per-photo autorelease pool bounds temporary CI/CG/ImageIO
         // allocations before a write or another full-resolution development.
+        var updated = receipt
+        defer { receipt = updated }
         return try autoreleasepool {
             let bytes = try LocalProjectStore.readVerifiedSource(job.source)
             let image = try RAWPhotoDevelopment.renderTIFF(bytes, plan: job.plan)
             let result = try SafeDelivery.write(image, to: job.entry, type: ExportFormat.rawTIFF16.uti,
                                                 quality: 1, metadata: .shareSafe) { hash in
                 try LocalProjectStore.verifySource(job.source)
-                var next = receipt
+                var next = updated
                 next.rows[index].bytesBeforePublish = hash
                 try store.write(next)
-                receipt = next
+                updated = next
             }
-            guard let hash = receipt.rows[index].bytesBeforePublish,
+            guard let hash = updated.rows[index].bytesBeforePublish,
                   try SafeDelivery.evidence(for: job.entry, expected: hash) == .verified else {
                 throw SafeDelivery.Failure.uncheckedOutput
             }
