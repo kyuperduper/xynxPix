@@ -91,10 +91,11 @@ else
 fi
 codesign --verify --deep --strict "$APP"
 # Validate the same staged executable and its actual bundled rpath before a
-# user double-clicks. --help exits before creating an AppKit window or store.
+# user double-clicks. ortsmoke runs one zero-input bundled-model inference
+# without creating an AppKit window or personal store.
 test -L "$APP/Contents/Frameworks/libonnxruntime.1.dylib"
 otool -L "$APP/Contents/MacOS/XynxPixPro" | grep -F '@rpath/libonnxruntime.1.dylib' >/dev/null
-"$APP/Contents/MacOS/XynxPixPro" --help >/dev/null
+"$APP/Contents/MacOS/XynxPixPro" ortsmoke "$APP/Contents/Resources/models/selfie_multiclass.onnx"
 
 echo "built $APP  (config: $CONFIG)"
 echo "launch:  open ./$APP"
