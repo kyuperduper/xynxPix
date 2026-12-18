@@ -40,15 +40,37 @@ func buildJob(_ index: Int, _ entry: SafeDelivery.Entry, root: URL, pipeline: Pi
         let raster = try RAWPhotoDevelopment.restore(captured.data, recipe: recipe)
         var params = PipelineParams()
         params.globals = ["exposure": override ?? 3 + Double(index % 10), "contrast": -8, "tint": -4]
+        // Mixed corpus: 50 unprotected, 25 protected, and 25 protected then
+        // cropped/rotated. IDs are synthetic and stable across processes.
+        if index % 4 >= 2 {
+            let id = UUID(uuidString: String(format: "00000000-0000-4000-8000-%012x", index))!
+            guard let mask = ManualProtectionRegion(id: id, unitRect: CGRect(x: 0.31, y: 0.32, width: 0.17, height: 0.22),
+                                                    shape: index % 4 == 2 ? .rectangle : .ellipse)
+            else { throw Failure(text: "synthetic mask") }
+            params.manualProtectionRegions = [mask]
+        }
+        if index % 4 == 3 {
+            params.crop.quarterTurns = 1
+            params.crop.flipH = true
+            params.crop.cropX = 0.10
+            params.crop.cropY = 0.16
+            params.crop.cropW = 0.75
+            params.crop.cropH = 0.70
+        }
         // Re-render the same real source/grade after restart. This supplies a
         // synthetic operator approval to the journal; it never approves UI data.
         let edited = try pipeline.process(raster, cache: FaceROICache(), params: params, faceEnabled: false)
         let preview = try DeliveryRevision.preview(edited)
+        let nativeProtection = try params.manualProtectionRegions.map {
+            guard let region = SourceProtectionGeometry.region($0) else { throw Failure(text: "resolved synthetic mask") }
+            return region
+        }
         let plan = try NativeRawTIFF.plan(approvedCount: 1, batch: false, recipe: recipe,
-                                          globals: params.globals, carriesOtherEdits: false)
+                                          globals: params.globals, carriesOtherEdits: false,
+                                          crop: params.crop, protection: nativeProtection)
         guard let revision = DeliveryRevision.raw(plan: plan, source: source, portraitOn: false, preview: preview)
         else { throw Failure(text: "bad approval plan") }
-        return RAWDeliveryPublication.Job(entry: entry, source: source, plan: plan, revision: revision)
+        return RAWDeliveryPublication.Job(entry: entry, source: source, plan: plan, previewDigest: preview, portraitOn: false, revision: revision)
     }
 }
 
@@ -126,6 +148,19 @@ func run() throws {
         let changed = try buildJob(37, entry, root: root, pipeline: pipeline, recipe: recipe, override: 77)
         try rejects("stale approval grade") { _ = try RAWDeliveryPublication.publish(changed, receipt: &receipt, store: store) }
         let original = try buildJob(37, entry, root: root, pipeline: pipeline, recipe: recipe)
+        var forgedCrop = original.plan.crop
+        forgedCrop.flipV.toggle()
+        let forgedPlan = NativeRawTIFF.Plan(recipe: original.plan.recipe, grade: original.plan.grade,
+                                           crop: forgedCrop, protection: [])
+        let forged = RAWDeliveryPublication.Job(entry: entry, source: original.source, plan: forgedPlan,
+                                                previewDigest: original.previewDigest, portraitOn: original.portraitOn,
+                                                revision: original.revision)
+        try rejects("changed crop with forged previous revision") {
+            _ = try RAWDeliveryPublication.publish(forged, receipt: &receipt, store: store)
+        }
+        try rejects("new receipt with forged approval") {
+            _ = try RAWDeliveryPublication.receipt(for: [forged], folder: out, selectedOnly: true)
+        }
         let sentinel = Data("simulated occupied output name".utf8)
         try sentinel.write(to: entry.outputURL, options: .withoutOverwriting)
         try rejects("occupied destination") { _ = try RAWDeliveryPublication.publish(original, receipt: &receipt, store: store) }

@@ -167,7 +167,13 @@ enum RAWDeliveryPublication {
         let entry: SafeDelivery.Entry
         let source: LocalProjectStore.SourceReference
         let plan: NativeRawTIFF.Plan
+        let previewDigest: String
+        let portraitOn: Bool
         let revision: String
+
+        var hasExactProof: Bool {
+            DeliveryRevision.raw(plan: plan, source: source, portraitOn: portraitOn, preview: previewDigest) == revision
+        }
     }
 
     enum State: Equatable { case published, waiting, blocked }
@@ -177,7 +183,7 @@ enum RAWDeliveryPublication {
         guard jobs.count <= DeliveryReceipt.maxRAWFiles else { throw DeliveryReceipt.Issue.tooManyRAW }
         let rows = try jobs.map { job -> DeliveryReceipt.Row in
             guard job.entry.destinationIdentity == first.entry.destinationIdentity,
-                  job.source.rawDevelopment == job.plan.recipe else { throw DeliveryReceipt.Issue.stale }
+                  job.source.rawDevelopment == job.plan.recipe, job.hasExactProof else { throw DeliveryReceipt.Issue.stale }
             return DeliveryReceipt.Row(id: job.entry.id, fileName: job.entry.fileName,
                                        outputName: job.entry.fixedName, sourceHash: job.source.sha256,
                                        sourceBytes: job.source.byteCount, revision: job.revision)
@@ -203,7 +209,7 @@ enum RAWDeliveryPublication {
     static func matches(_ job: Job, row: DeliveryReceipt.Row) -> Bool {
         row.id == job.entry.id && row.outputName == job.entry.fixedName && row.sourceHash == job.source.sha256 &&
             row.sourceBytes == job.source.byteCount && row.revision == job.revision &&
-            job.source.rawDevelopment == job.plan.recipe
+            job.source.rawDevelopment == job.plan.recipe && job.hasExactProof
     }
 
     static func publish(_ job: Job, receipt: inout DeliveryReceipt, store: DeliveryReceiptStore) throws -> URL {

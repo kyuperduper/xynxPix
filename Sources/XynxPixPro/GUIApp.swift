@@ -371,6 +371,7 @@ private struct FrozenRenderJob {
     let cache: FaceROICache
     let params: PipelineParams
     let faceEnabled: Bool
+    let approvedPreview: String?
     let revision: String?
     let rawTIFFPlan: NativeRawTIFF.Plan?
 }
@@ -2576,6 +2577,7 @@ final class AppModel: ObservableObject {
         }
         return FrozenRenderJob(source: source, reference: reference, approved: stamp, workingImage: photo.sourceImage,
                                cache: photo.roiCache, params: params, faceEnabled: faceRetouchOn,
+                               approvedPreview: photo.approvalPreviewDigest,
                                revision: revision, rawTIFFPlan: rawTIFFPlan)
     }
 
@@ -2759,8 +2761,10 @@ final class AppModel: ObservableObject {
 
     nonisolated private static func rawPublicationJob(entry: SafeDelivery.Entry, job: FrozenRenderJob)
         throws -> RAWDeliveryPublication.Job {
-        guard let rawPlan = job.rawTIFFPlan, let revision = job.revision else { throw DeliveryReceipt.Issue.stale }
-        return RAWDeliveryPublication.Job(entry: entry, source: job.reference, plan: rawPlan, revision: revision)
+        guard let rawPlan = job.rawTIFFPlan, let revision = job.revision, let preview = job.approvedPreview
+        else { throw DeliveryReceipt.Issue.stale }
+        return RAWDeliveryPublication.Job(entry: entry, source: job.reference, plan: rawPlan,
+                                          previewDigest: preview, portraitOn: job.faceEnabled, revision: revision)
     }
 
     nonisolated private static func newReceipt(for plan: FrozenDelivery) throws -> DeliveryReceipt {
