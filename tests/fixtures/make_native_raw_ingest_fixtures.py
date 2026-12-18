@@ -12,11 +12,13 @@ W, H = 768, 512
 def pack(form, *args):
     return struct.pack('<' + form, *args)
 
-def dng(orientation, tonal_ramp=False):
+def dng(orientation, tonal_ramp=False, scene=None):
     # Baseline Bayer payload: narrow bright red rectangle at the top-left,
     # cyan square near the lower right, different blue/green slopes elsewhere.
     cfa = (0, 1, 1, 2)
     def cell(x, y):
+        if scene is not None:
+            return scene((x + 0.5) / W, (y + 0.5) / H)[cfa[(y % 2) * 2 + x % 2]]
         if tonal_ramp:
             # Same values across each Bayer row give a neutral sensor ramp.
             # There are more than 256 possible samples before development.
@@ -101,6 +103,26 @@ def dng(orientation, tonal_ramp=False):
         table[place:place+4] = pack('I',value)
     return header + table + pack('I',0) + chunks + data
 
+def synthetic_group(x, y):
+    # Four diagram actors drawn into a Bayer scene. They are not real people or
+    # material for measuring facial-detection accuracy. Keep the center row
+    # and the surrounding gradients well away from sensor clipping.
+    base = (510 + int(x * 1130), 710 + int(y * 780), 925 + int(x * 675))
+    shirts = [(1930, 750, 490), (520, 1770, 1680), (1630, 1260, 510), (820, 800, 2010)]
+    for cx, shirt in zip((.15, .38, .61, .84), shirts):
+        dx, dy = x - cx, y - .42
+        if abs(dx) < .096 and .485 < y < .81:
+            base = shirt
+        if (dx/.074)**2 + (dy/.105)**2 < 1:
+            base = (2410 + int(dx * 540), 1510 + int(y * 305), 1120 + int(x * 460))
+            if y < .36:
+                base = (485, 422, 390)
+            if (abs(abs(dx) - .027) < .007 and abs(dy - .003) < .009):
+                base = (402, 392, 349)
+            if abs(dx) < .023 and .459 < y < .470:
+                base = (1160, 760, 660)
+    return base
+
 def png():
     def chunk(tag, data):
         joined = tag + data
@@ -119,6 +141,7 @@ if __name__ == '__main__':
         'bayer-upright.dng': dng(1),
         'bayer-ramp.dng': dng(1, tonal_ramp=True),
         'bayer-portrait.dng': dng(6),
+        'bayer-synthetic-group.dng': dng(1, scene=synthetic_group),
         'truncated-sensor.dng': dng(1)[:36],
         'disguised-raster.dng': png(),
         'ordinary-raster.png': png(),

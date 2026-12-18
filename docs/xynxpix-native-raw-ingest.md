@@ -29,34 +29,42 @@ an embedded-preview fallback. This checks one synthetic DNG flavor, not a camera
 support list.
 
 
-## Native RAW 16-bit TIFF with basic tone and color edits
+## Native RAW 16-bit TIFF with protection, crop and basic tone/color
 
-Approve one current RAW photo, then choose **RAW 16비트 TIFF** in export. The
-approved check includes the exact source and current edit state; unfinished
-jobs do not silently substitute neutral development or a smaller raster.
+Review and approve the intended RAW photos, then choose **RAW 16비트 TIFF**.
+The plan pins the exact source and approved edit state. The export does not
+substitute neutral development, omit unsupported effects, or resize a file
+without an explicit different format choice.
 
 | Supported | Explicitly rejected |
 |---|---|
-| Unedited development; exposure, contrast, highlights, shadows, whites, blacks, temperature, tint, saturation | Spatial/skin-aware grades, other nonzero effects, active portrait corrections, face/manual protection, healing, crop/rotate/flip, baked/composite edits, alternate resize, batch delivery, non-RAW inputs |
-| Full active rectangle, up to 32 MP; unsigned RGB16, Display P3 ICC, uncompressed SDR | Increased bit-depth claims for JPEG/PNG/HEIC, HDR, interchangeable RAW/Lightroom editing, capture white-balance/EV development, multi-file resume |
+| Unedited development; exposure, contrast, highlights, shadows, whites, blacks, temperature, tint, saturation | Spatial/skin-aware retouch or face-local tone, other nonzero effects, healing, baked/composite edits, alternate resize and non-RAW sources |
+| Selected detector faces, manual rectangles, ellipses and brushes; feathering and overlaps; integer crop, 90° turns and flips | Stale/missing face geometry, unsupported effects and fine arbitrary straighten, which would interpolate a protected source pixel |
+| One photo or a batch of at most 100 approved files, sequential processing; source up to 32 MP; 16-bit uncompressed SDR Display P3 TIFF | HDR, Lightroom catalog/RAW recipe exchange, a claim that preview JPEG/PNG/HEIC becomes higher bit depth |
 
 The export reopens the exact source bytes with the pinned Apple RAW developer
-and uses Float32 Core Image for the grade. The nine supported controls share
-the Metal preview's pointwise equations, in encoded Display P3 before final
-RGB16 output. Neither the studio's 8-bit raster nor an embedded RAW thumbnail
-enters the high-precision path. The visible preview is still 8-bit and scaled,
-so this is not a claim of bit-identical preview values or a higher-bit editor.
-The Core Image kernel uses the macOS compatibility API and fails closed if the
-kernel or color conversion is unavailable.
+and uses Float32 Core Image for the grade. The nine controls share the Metal
+preview's pointwise equations in encoded Display P3. Neither the 8-bit studio
+raster nor any embedded thumbnail enters this export path. Both depth paths
+use the same source-coordinate protection geometry and blend weights. In the
+TIFF, every protected core RGB sample is copied directly from the unretouched
+version of the same RAW; the soft edge blends with the approved grade and
+overlaps use the greatest source weight. Orthogonal rotation/flip and crop
+then permute existing samples without interpolation. This concerns the
+selected geometry, not detection coverage of people, photo anonymization, or
+bit-identical preview values.
 
 Planning, current approval, stored RAW recipe, post-encode source SHA-256
 verification, exclusive non-overwrite publish and receipt checking are
-retained. The staged TIFF's 16-bit RGB channels, exact ICC, orientation and
-dimensions must pass before publishing. No original GPS, capture or camera
-metadata is copied; the filename and content are not anonymized. Existing
-project storage keeps the RAW recipe and the supported edits; restored approval
-still needs review. Published TIFF bytes can be verified after reopening the
-receipt; unfinished TIFF work still requires a new plan and never auto-resumes.
+retained. The staged TIFF's RGB16 format, exact ICC, orientation and dimensions
+must pass before publishing. Original GPS, capture and camera metadata are not
+copied. Recent work stores the supported edits and RAW recipe; reopening does
+not restore approval. New journal format v3 can resume **only** a row that was
+never published or given an existing write intent, after the same source,
+approved preview, format, build/OS, edits, crop and protection are revalidated.
+Previously published hashes are checked, not written again. Legacy single-TIFF
+journals can verify previously published files but cannot resume unproven work.
+The compatibility Core Image kernel fails closed if unavailable.
 
 ### Executed acceptance
 
@@ -77,7 +85,7 @@ Repeat on macOS in an isolated scratch folder:
 qa="$(mktemp -d)"
 mkdir "$qa/out"
 python3 tests/fixtures/make_native_raw_ingest_fixtures.py "$qa/in"
-swiftc -parse-as-library Sources/XynxPixPro/{StudioPointGrade,RAWPhotoDevelopment,NativeRawTIFF,SafeDelivery,ColorManagement,LocalProjectStore}.swift \
+swiftc -parse-as-library Sources/XynxPixPro/{StudioPointGrade,SourceCropGeometry,SourceProtectionGeometry,RAW16Raster,RAWPhotoDevelopment,NativeRawTIFF,SafeDelivery,ColorManagement,LocalProjectStore}.swift \
   tests/fixtures/native_raw_tiff_smoke.swift -o "$qa/smoke"
 "$qa/smoke" "$qa/in" "$qa/out"
 python3 tests/fixtures/inspect_native_raw_tiff.py "$qa/out/bayer-ramp-rgb16.tiff" \
@@ -89,8 +97,36 @@ clang tests/fixtures/check_native_raw16_libtiff.c $(pkg-config --cflags --libs l
   "$qa/out/bayer-portrait-edited-rgb16.tiff" 512 768
 ```
 
-The harness uses the app's production RAW developer, exact source read,
-selection policy and staged writer. It and the native application's GPU
-self-test are not a native click-through. Physical-camera RAWs,
-Photoshop/Lightroom, display/print calibration and large studio loads remain
-separate acceptance work.
+### Protected synthetic group and real nonpeople cameras
+
+The synthesized group contains four painted non-real figures. The depth is
+read by libtiff, not a PNG preview. In the 768×512 source, **58,165** protected
+core pixels matched the unretouched RAW RGB16 exactly; **285,259** pixels outside
+the masks matched the global grade exactly. **49,792** feather pixels matched
+the independent blending oracle (maximum rounded component error 0).
+After clockwise rotation, horizontal flip and crop to 320×576, **57,788**
+retained core pixels were still bit-identical to the identically cropped
+unretouched reference. A synthetic group does not prove real-photo detection.
+
+The native protected export and independently reopened TIFF also worked on
+the following exact, nonpeople, per-file CC0 samples from the
+[PIXLS.US RAW repository](https://raw.pixls.us/). Names are local aliases; these
+are camera-originating RAWs, not customer photos or a real group portrait.
+Outputs were unsigned RGB16, ICC 536 bytes, upright metadata and no copied
+location.
+
+| Provenance | Native input pixels | Cropped output pixels | Wall time, one native fixture process | Peak footprint |
+|---|---:|---:|---:|---:|
+| [Canon EOS 7D / CR2 no. 1183](https://raw.pixls.us/getfile.php/1183/nice/Canon%20-%20EOS%207D%20-%20RAW%20%283:2%29.CR2) | 5184×3456 | 2160×3888 | 3.93 s | 1.97 GB |
+| [Sony ILCE-7M2 / ARW no. 967](https://raw.pixls.us/getfile.php/967/nice/Sony%20-%20ILCE-7M2%20-%2014bit%2014bit%20compressed%20%283:2%29.arw) | 6000×4000 | 2500×4500 | 5.15 s | 2.10 GB |
+| [Nikon D7000 / NEF no. 958](https://raw.pixls.us/getfile.php/958/nice/Nikon%20-%20D7000%20-%2014bit%2014bit%20compressed%20%28Lossless%29%20%283:2%29.NEF) | 4928×3264 | 2040×3696 | 3.55 s | 1.11 GB |
+
+Repeat the protected fixture with the same product source list above and
+`tests/fixtures/native_raw16_protected_smoke.swift` instead of the baseline
+fixture. Run the binary with `bayer-synthetic-group.dng <empty-output> group`
+and pass the five emitted TIFFs (reference, outside, protected, crop, and
+reference-crop) to the compiled `check_protected_raw16_libtiff.c` oracle.
+The controlled journal replay is separate and uses the production protected
+renderer, writer and receipt code. None of these results imply compatibility
+with every camera, app UI playback, Lightroom/Photoshop, or print calibration.
+

@@ -2478,7 +2478,9 @@ private struct ExportOptionsSheet: View {
                         .font(.callout.weight(.semibold))
                     Text("노출, 대비, 하이라이트, 섀도우, 흰색·검정 계열, 색온도, 틴트, 채도를 원본에서 현상한 이미지에 적용합니다.")
                         .font(.caption2).foregroundStyle(StudioTheme.textMuted)
-                    Text("원본 크기 · 무압축 · 최대 3,200만 픽셀. 원본의 촬영·위치 메타데이터는 복사하지 않습니다. 사진 속 내용과 파일명은 노출됩니다.")
+                    Text("얼굴·수동 보호 영역은 원본 16비트 값을 보존합니다. 자르기·90° 회전·뒤집기만 가능하며 미세 회전이나 인물 효과는 이 포맷에 적용하지 않습니다.")
+                        .font(.caption2).foregroundStyle(StudioTheme.textMuted)
+                    Text("리사이즈 없음 · 무압축 · 원본 최대 3,200만 픽셀. 원본의 촬영·위치 메타데이터는 복사하지 않습니다. 사진 속 내용과 파일명은 노출됩니다.")
                         .font(.caption2).foregroundStyle(StudioTheme.textMuted)
                     if model.exportIsBatch {
                         Text("승인한 최대 100장을 한 장씩 저장합니다. 중단 후 같은 원본과 편집을 다시 승인해야 아직 저장하지 않은 파일만 이어갈 수 있습니다.")
