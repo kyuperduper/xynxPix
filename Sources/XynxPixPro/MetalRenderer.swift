@@ -598,9 +598,9 @@ enum MetalUniforms {
     }
 
     static func buildGlobals(_ p: [String: Double]) -> MetalGlobals {
-        func n(_ v: Double?) -> Float { Float((v ?? 0) / 100) }
+        func n(_ v: Double?) -> Float { StudioPointGrade.normalized(v) }
         var g = MetalGlobals()
-        g.exposure = Float((p["exposure"] ?? 0) / 50)
+        g.exposure = StudioPointGrade.exposureStops(p["exposure"])
         g.contrast = n(p["contrast"]); g.highlights = n(p["highlights"]); g.shadows = n(p["shadows"])
         g.temp = n(p["temperature"]); g.tint = n(p["tint"]); g.sat = n(p["saturation"])
         g.clarity = n(p["clarity"]); g.vignette = max(0, n(p["vignette"])); g.grain = max(0, n(p["grain"]))

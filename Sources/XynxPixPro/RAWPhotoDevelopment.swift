@@ -78,15 +78,49 @@ enum RAWPhotoDevelopment {
         try develop(bytes, hint: recipe.identifierHint, recipe: recipe).image
     }
 
-    static func renderTIFF(_ bytes: Data, recipe: Recipe) throws -> CGImage {
+    private static let preciseContext = CIContext(options: [.cacheIntermediates: false, .workingFormat: CIFormat.RGBAf])
+
+    // Apply the same pointwise equations as the Metal preview on *encoded*
+    // Display P3 samples, but hold native RAW precision through the graph.
+    // An unavailable kernel or conversion aborts — it never exports unedited.
+    private static let gradeKernel = CIColorKernel(source: """
+        \(StudioPointGrade.kernelFunctions(rgb: "vec3"))
+        kernel vec4 originalGrade(__sample pixel, vec4 a, vec4 b, float blacks) {
+            vec3 rgb = studio_white_exposure(clamp(pixel.rgb, 0.0, 1.0), a.x, a.y, a.z);
+            rgb = studio_sat_contrast(rgb, a.w, b.x);
+            rgb = studio_endpoints(rgb, b.y, b.z, b.w, blacks);
+            return vec4(clamp(rgb, 0.0, 1.0), 1.0);
+        }
+        """)
+
+    private static func apply(_ grade: StudioPointGrade.Sliders, to image: CIImage,
+                              profile: CGColorSpace) throws -> CIImage {
+        guard grade != .identity else { return image }
+        let n = StudioPointGrade.normalized
+        let a = CIVector(x: CGFloat(n(grade.temperature)), y: CGFloat(n(grade.tint)),
+                         z: CGFloat(StudioPointGrade.exposureStops(grade.exposure)), w: CGFloat(n(grade.saturation)))
+        let b = CIVector(x: CGFloat(n(grade.contrast)), y: CGFloat(n(grade.highlights)),
+                         z: CGFloat(n(grade.shadows)), w: CGFloat(n(grade.whites)))
+        guard let encoded = image.matchedFromWorkingSpace(to: profile),
+              let output = gradeKernel?.apply(extent: image.extent, arguments: [encoded, a, b, n(grade.blacks)]),
+              let result = output.matchedToWorkingSpace(from: profile), result.extent == image.extent else {
+            throw NativeRawTIFF.Issue.grade
+        }
+        // Declare known opacity so ImageIO emits three RGB channels, not
+        // a fourth identical alpha channel from the generic CI kernel.
+        return result.settingAlphaOne(in: image.extent)
+    }
+
+    static func renderTIFF(_ bytes: Data, recipe: Recipe,
+                           grade: StudioPointGrade.Sliders = .identity) throws -> CGImage {
         guard supportsTIFFDimensions(recipe), let profile = CGColorSpace(name: CGColorSpace.displayP3) else {
             throw NativeRawTIFF.Issue.dimensions
         }
         let frame = try decoded(bytes, hint: recipe.identifierHint, recipe: recipe)
         // Re-develop original sensor data. Neither the 8-bit studio raster
         // nor a metadata thumbnail ever enters this export recipe.
-        let precise = CIContext(options: [.cacheIntermediates: false, .workingFormat: CIFormat.RGBAf])
-        guard let image = precise.createCGImage(frame.output, from: frame.output.extent, format: .RGBA16, colorSpace: profile),
+        let output = try apply(grade, to: frame.output, profile: profile)
+        guard let image = preciseContext.createCGImage(output, from: frame.output.extent, format: .RGBA16, colorSpace: profile),
               image.bitsPerComponent == 16, image.width == recipe.width, image.height == recipe.height else {
             throw NativeRawTIFF.Issue.precision
         }

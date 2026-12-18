@@ -5,26 +5,34 @@ import Foundation
 
 enum NativeRawTIFF {
     enum Issue: LocalizedError {
-        case single, noRAW, edits, dimensions, fixedOptions, precision
+        case single, noRAW, edits, dimensions, fixedOptions, precision, grade
 
         var errorDescription: String? {
             switch self {
             case .single: return "RAW 16비트 TIFF는 승인된 현재 사진 한 장만 저장합니다."
             case .noRAW: return "현상 정보가 저장된 RAW 원본이 아닙니다. 다시 불러오거나 보정본 형식을 선택하세요."
-            case .edits: return "RAW 16비트 TIFF는 기본 현상만 저장합니다. 보정·인물 효과·보호·자르기는 JPEG/PNG/HEIC로 출고하세요."
+            case .edits: return "지원 범위를 벗어난 편집이 있습니다. 인물·수동 보호, 크롭·회전, 합성 및 다른 효과를 유지하려면 JPEG/PNG/HEIC로 출고하세요."
             case .dimensions: return "RAW 16비트 TIFF는 원본 크기 최대 3,200만 픽셀까지 저장합니다."
             case .fixedOptions: return "RAW 16비트 TIFF는 원본 해상도, Display P3, 원본 메타데이터 미포함으로만 저장합니다."
             case .precision: return "16비트 RGB 또는 Display P3 프로파일을 확인하지 못해 저장하지 않았습니다. 8비트로 대체하지 않습니다."
+            case .grade: return "RAW 원본에 승인한 색·톤 보정을 적용하지 못해 저장하지 않았습니다. 무보정본으로 대체하지 않습니다."
             }
         }
     }
 
-    static func validateSelection(approvedCount: Int, batch: Bool, recipe: RAWPhotoDevelopment.Recipe?,
-                                  carriesEdits: Bool) throws {
+    struct Plan: Equatable, Sendable {
+        let recipe: RAWPhotoDevelopment.Recipe
+        let grade: StudioPointGrade.Sliders
+    }
+
+    static func plan(approvedCount: Int, batch: Bool, recipe: RAWPhotoDevelopment.Recipe?,
+                     globals: [String: Double], carriesOtherEdits: Bool, resolution: Int = 0) throws -> Plan {
         guard approvedCount == 1, !batch else { throw Issue.single }
         guard let recipe else { throw Issue.noRAW }
-        guard !carriesEdits else { throw Issue.edits }
+        guard resolution == 0 else { throw Issue.fixedOptions }
+        guard !carriesOtherEdits, let grade = StudioPointGrade.Sliders(globals) else { throw Issue.edits }
         guard RAWPhotoDevelopment.supportsTIFFDimensions(recipe) else { throw Issue.dimensions }
+        return Plan(recipe: recipe, grade: grade)
     }
 
     static var displayP3ICC: Data? {

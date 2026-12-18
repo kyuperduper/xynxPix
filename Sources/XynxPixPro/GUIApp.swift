@@ -372,7 +372,7 @@ private struct FrozenRenderJob {
     let params: PipelineParams
     let faceEnabled: Bool
     let revision: String?
-    let rawTIFFRecipe: RAWPhotoDevelopment.Recipe?
+    let rawTIFFPlan: NativeRawTIFF.Plan?
 }
 
 private struct FrozenDelivery {
@@ -2521,20 +2521,30 @@ final class AppModel: ObservableObject {
         }.count
     }
 
-    private func carriesUnsupportedRAWEdits(_ photo: PhotoItem) -> Bool {
-        photo.sourceImage !== photo.originalSourceImage || photo.isEdited || photo.identitySafe ||
-        photo.hasFaceProtection || photo.protectionNeedsReview || photo.customBgImage != nil ||
-        photo.customBgName != nil || photo.masterStrength != 100 || !photo.disabledSections.isEmpty ||
-        (faceRetouchOn && photo.faceCount > 0) ||
-        photo.facesRetouch.contains { ($0["skinTexture"] ?? 55) != 55 }
+    private func rawTIFFPlan(for photo: PhotoItem, batch: Bool, resolution: Int) throws -> NativeRawTIFF.Plan {
+        // Check the stored edits, not merely what the current mask/detector
+        // happens to render. Never discard a protection or a prior edit.
+        let otherEdits =
+            photo.sourceImage !== photo.originalSourceImage || photo.identitySafe ||
+            photo.hasFaceProtection || photo.protectionNeedsReview ||
+            photo.customBgImage != nil || photo.customBgName != nil ||
+            photo.masterStrength != 100 || !photo.disabledSections.isEmpty ||
+            !photo.crop.isIdentity || !photo.healSpots.isEmpty ||
+            photo.pyramidBlemish != 0 || photo.removeMoles || !photo.faceTone.isEmpty ||
+            (faceRetouchOn && photo.faceCount > 0) ||
+            photo.facesRetouch.contains { face in
+                face.contains { key, value in value != (key == "skinTexture" ? 55 : 0) }
+            } ||
+            photo.facesWarp.contains { $0.values.contains { $0 != 0 } }
+        return try NativeRawTIFF.plan(approvedCount: deliveryApproved(photo) ? 1 : 0, batch: batch,
+                                     recipe: photo.sourceReference?.rawDevelopment, globals: photo.globals,
+                                     carriesOtherEdits: otherEdits, resolution: resolution)
     }
 
     var rawTIFFSelectionIssue: String? {
-        guard let photo = activePhoto, deliveryApproved(photo) else { return NativeRawTIFF.Issue.single.localizedDescription }
+        guard let photo = activePhoto else { return NativeRawTIFF.Issue.single.localizedDescription }
         do {
-            try NativeRawTIFF.validateSelection(approvedCount: 1, batch: exportIsBatch,
-                                                recipe: photo.sourceReference?.rawDevelopment,
-                                                carriesEdits: carriesUnsupportedRAWEdits(photo))
+            _ = try rawTIFFPlan(for: photo, batch: exportIsBatch, resolution: exportResize.rawValue)
             return nil
         } catch { return error.localizedDescription }
     }
@@ -2543,8 +2553,9 @@ final class AppModel: ObservableObject {
         guard let reference = photo.sourceReference, let stamp = photo.approval else { return nil }
         let source = SafeDelivery.Source(id: photo.id, fileName: photo.fileName, originalURL: photo.url)
         let params = buildPipelineParams(for: photo, exportMode: true)
-        let rawTIFFRecipe = format == .rawTIFF16 ? reference.rawDevelopment : nil
-        if format == .rawTIFF16 && rawTIFFRecipe == nil { return nil }
+        let rawTIFFPlan = format == .rawTIFF16
+            ? try? self.rawTIFFPlan(for: photo, batch: exportIsBatch, resolution: exportResize.rawValue) : nil
+        if format == .rawTIFF16 && rawTIFFPlan == nil { return nil }
         var revision: String?
         // Resume 1 is limited to an unchanged decoded JPEG/HEIC/PNG raster.
         // Completed files from composites and developed RAWs still get a receipt.
@@ -2556,7 +2567,7 @@ final class AppModel: ObservableObject {
         }
         return FrozenRenderJob(source: source, reference: reference, approved: stamp, workingImage: photo.sourceImage,
                                cache: photo.roiCache, params: params, faceEnabled: faceRetouchOn,
-                               revision: revision, rawTIFFRecipe: rawTIFFRecipe)
+                               revision: revision, rawTIFFPlan: rawTIFFPlan)
     }
 
     func openExportSheet(batch: Bool) {
@@ -2603,7 +2614,7 @@ final class AppModel: ObservableObject {
         panel.prompt = "이 폴더 검토"
         panel.message = "승인한 \(approved.count)장만 저장합니다. 선택한 뒤 파일명을 검토할 수 있습니다."
         let quality = format == .rawTIFF16 ? 1 : (exportQuality.isFinite ? max(0.50, min(1.0, exportQuality)) : 0.94)
-        let resize = format == .rawTIFF16 ? 0 : exportResize.rawValue
+        let resize = exportResize.rawValue
         let suffix = exportSuffix
         let metadata: SafeDelivery.Metadata = exportKeepOriginalMetadata && format != .rawTIFF16 ? .original : .shareSafe
         guard panel.runModal() == .OK, let folder = panel.url else { return }
@@ -2628,9 +2639,9 @@ final class AppModel: ObservableObject {
             guard let photo = photos.first(where: { $0.id == entry.id }),
                   let job = plan.jobs[entry.id] else { return true }
             if plan.format == .rawTIFF16 {
-                guard plan.entries.count == 1, !plan.onlyPicked,
-                      job.rawTIFFRecipe != nil, job.rawTIFFRecipe == photo.sourceReference?.rawDevelopment,
-                      !carriesUnsupportedRAWEdits(photo) else { return true }
+                guard plan.entries.count == 1, !plan.onlyPicked, let rawPlan = job.rawTIFFPlan,
+                      (try? rawTIFFPlan(for: photo, batch: false, resolution: plan.resolution)) == rawPlan
+                else { return true }
             }
             return !deliveryApproved(photo) || photo.approval != job.approved || (plan.onlyPicked && !photo.pickedForCull)
         }
@@ -2690,19 +2701,23 @@ final class AppModel: ObservableObject {
                         }
                         let image: CGImage
                         if plan.format == .rawTIFF16 {
-                            guard plan.resolution == 0, plan.metadata == .shareSafe, let recipe = job.rawTIFFRecipe else {
+                            guard plan.resolution == 0, plan.metadata == .shareSafe, let rawPlan = job.rawTIFFPlan else {
                                 throw NativeRawTIFF.Issue.fixedOptions
                             }
                             let verifiedRAW = try LocalProjectStore.readVerifiedSource(job.reference)
-                            image = try RAWPhotoDevelopment.renderTIFF(verifiedRAW, recipe: recipe)
+                            image = try RAWPhotoDevelopment.renderTIFF(verifiedRAW, recipe: rawPlan.recipe, grade: rawPlan.grade)
                         } else {
                             try LocalProjectStore.verifySource(job.reference)
                             image = try Self.renderDelivery(job: job, pipeline: pipeline, maxSide: plan.resolution)
                         }
-                        try LocalProjectStore.verifySource(job.reference)
+                        if plan.format != .rawTIFF16 { try LocalProjectStore.verifySource(job.reference) }
                         let url = try SafeDelivery.write(image, to: entry, type: plan.format.uti, quality: plan.quality,
                                                          metadata: plan.metadata) { hash in
-                            if plan.metadata == .original { try LocalProjectStore.verifySource(job.reference) }
+                            // The high-precision TIFF can take time to encode. Recheck
+                            // its pinned original immediately before recording/publishing.
+                            if plan.format == .rawTIFF16 || plan.metadata == .original {
+                                try LocalProjectStore.verifySource(job.reference)
+                            }
                             var next = receipt
                             next.rows[r].bytesBeforePublish = hash
                             try store.write(next)

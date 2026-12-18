@@ -2474,10 +2474,16 @@ private struct ExportOptionsSheet: View {
 
             if model.exportFormat == .rawTIFF16 {
                 VStack(alignment: .leading, spacing: 6) {
-                    Label("기본 RAW 현상 · 16비트 RGB · Display P3", systemImage: "camera.aperture")
+                    Label("RAW 현상과 기본 색·톤 · 16비트 RGB · Display P3", systemImage: "camera.aperture")
                         .font(.callout.weight(.semibold))
+                    Text("노출, 대비, 하이라이트, 섀도우, 흰색·검정 계열, 색온도, 틴트, 채도를 원본에서 현상한 이미지에 적용합니다.")
+                        .font(.caption2).foregroundStyle(StudioTheme.textMuted)
                     Text("원본 크기 · 무압축 · 최대 3,200만 픽셀. 원본의 촬영·위치 메타데이터는 복사하지 않습니다. 사진 속 내용과 파일명은 노출됩니다.")
                         .font(.caption2).foregroundStyle(StudioTheme.textMuted)
+                    if model.exportResize != .original {
+                        Button("원본 해상도로 변경") { model.exportResize = .original }
+                            .font(.caption)
+                    }
                     if let issue = model.rawTIFFSelectionIssue {
                         Text(issue).font(.caption).foregroundStyle(Color.orange)
                     }

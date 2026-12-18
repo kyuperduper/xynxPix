@@ -38,6 +38,8 @@ enum MetalShaders {
         constant float LUMA_B = 0.0722;
         constant float3 LUMA = float3(LUMA_R, LUMA_G, LUMA_B);
 
+        \(StudioPointGrade.kernelFunctions(rgb: "float3"))
+
         // Retouch constants (XynxPix choices shared with Retouch.EvotoConsts).
         constant float SPOT_DIST_FACTOR = \(f(k.spotDistFactor));
         constant float SPOT_DIST_THRESHOLD = \(f(k.spotDistThreshold));
@@ -826,12 +828,7 @@ enum MetalShaders {
             float personW = smoothstep(pLo, pHi, max(personMask, hairMask * 0.92));
 
             // 6a. White balance & pro colour grade (Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Dehaze, Vibrance, Texture, Clarity)
-            col.r += U.temp * 0.16;
-            col.b -= U.temp * 0.16;
-            col.g += U.tint * 0.10;
-            col.r -= U.tint * 0.05;
-            col.b -= U.tint * 0.05;
-            col *= exp2(U.exposure);
+            col = studio_white_exposure(col, U.temp, U.tint, U.exposure);
 
             // Dehaze (dark-channel atmospheric contrast & saturation recovery)
             if (abs(U.dehaze) > 0.001) {
@@ -850,14 +847,8 @@ enum MetalShaders {
                 col = mix(float3(lv), col, clamp(1.0 + U.vibrance * 0.85 * vibW, 0.0, 2.0));
             }
 
-            float lg = lumaOf(col);
-            col = mix(float3(lg), col, clamp(1.0 + U.sat, 0.0, 2.0));
-            col = (col - 0.42) * (1.0 + U.contrast * 0.65) + 0.42;
-            float lg2 = lumaOf(col);
-            col += U.highlights * smoothstep(0.5, 1.0, lg2) * 0.28;
-            col += U.shadows * (1.0 - smoothstep(0.0, 0.5, lg2)) * 0.22;
-            col += U.whites * smoothstep(0.72, 1.0, lg2) * 0.24;
-            col += U.blacks * (1.0 - smoothstep(0.0, 0.28, lg2)) * 0.20;
+            col = studio_sat_contrast(col, U.sat, U.contrast);
+            col = studio_endpoints(col, U.highlights, U.shadows, U.whites, U.blacks);
             col += (col - lo) * U.clarity * 0.9 * (1.0 - 0.55 * skin);
             if (abs(U.textureAmt) > 0.001) {
                 float3 fineHi = col - mix(lo, col, 0.5);
