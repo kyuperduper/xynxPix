@@ -139,4 +139,3 @@ reference-crop) to the compiled `check_protected_raw16_libtiff.c` oracle.
 The controlled journal replay is separate and uses the production protected
 renderer, writer and receipt code. None of these results imply compatibility
 with every camera, app UI playback, Lightroom/Photoshop, or print calibration.
-
