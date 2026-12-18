@@ -84,7 +84,13 @@ struct LocalProjectStore: Sendable {
         let applicationSupport = try FileManager.default.url(
             for: .applicationSupportDirectory, in: .userDomainMask,
             appropriateFor: nil, create: true)
-        root = applicationSupport.appendingPathComponent("XynxPixPro-LocalProject", isDirectory: true)
+        try self.init(directory: applicationSupport.appendingPathComponent("XynxPixPro-LocalProject", isDirectory: true))
+    }
+
+    // Explicit root for isolated native fixtures. Production uses init().
+    init(directory: URL) throws {
+        guard directory.isFileURL else { throw StoreError.invalidStorage }
+        root = directory
         try Self.privateDirectory(root)
         try Self.privateDirectory(blobs)
     }

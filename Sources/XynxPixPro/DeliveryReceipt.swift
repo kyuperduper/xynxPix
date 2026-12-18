@@ -8,6 +8,7 @@ import Foundation
 /// of a previously started output and its already-approved revision.
 struct DeliveryReceipt: Codable, Equatable {
     static let maxFiles = 1_000
+    static let maxRAWFiles = 100
     let version: Int
     let id: UUID
     let folder: URL
@@ -33,13 +34,14 @@ struct DeliveryReceipt: Codable, Equatable {
     }
 
     enum Issue: LocalizedError {
-        case unreadable, locked, tooMany, stale
+        case unreadable, locked, tooMany, tooManyRAW, stale
 
         var errorDescription: String? {
             switch self {
             case .unreadable: return "이전 출고 기록을 읽을 수 없습니다. 기존 파일은 손대지 않았습니다."
             case .locked: return "다른 XynxPix 창에서 출고 기록을 사용 중입니다."
             case .tooMany: return "한 출고 기록에는 최대 1,000장까지 넣을 수 있습니다. 범위를 나누어 주세요."
+            case .tooManyRAW: return "RAW 16비트 TIFF는 한 계획에 최대 100장까지 저장합니다. 범위를 나누어 주세요."
             case .stale: return "출고 기록 또는 폴더가 바뀌었습니다. 이전 출고를 다시 확인하세요."
             }
         }
@@ -50,7 +52,7 @@ struct DeliveryReceipt: Codable, Equatable {
     }
 
     func validate() throws {
-        guard ((version == 1 && selectedOnly != true) || (version == 2 && selectedOnly == true)),
+        guard ((version == 1 && selectedOnly != true) || (version == 2 && selectedOnly == true) || version == 3),
               folder.isFileURL, !rows.isEmpty, rows.count <= Self.maxFiles,
               Set(rows.map(\.id)).count == rows.count,
               Set(rows.map { $0.outputName.precomposedStringWithCanonicalMapping
@@ -64,7 +66,13 @@ struct DeliveryReceipt: Codable, Equatable {
                   (row.revision.map(Self.validHash) ?? true) &&
                   (row.bytesBeforePublish?.isValid ?? true)
               }) else { throw Issue.unreadable }
-        if format == .rawTIFF16 {
+        if version == 3 {
+            guard format == .rawTIFF16, rows.count <= Self.maxRAWFiles, resolution == 0,
+                  metadata == .shareSafe, quality == 1, rows.allSatisfy({ $0.revision != nil })
+            else { throw Issue.unreadable }
+        } else if format == .rawTIFF16 {
+            // Previously published single-RAW records remain readable but
+            // have no recipe proof and still cannot resume an unfinished row.
             guard rows.count == 1, rows[0].revision == nil, version == 1, resolution == 0,
                   metadata == .shareSafe else { throw Issue.unreadable }
         }
@@ -84,8 +92,11 @@ final class DeliveryReceiptStore {
     private let lock: Int32
     private static let maxBytes = 8 * 1024 * 1024
 
-    init() throws {
-        let store = try LocalProjectStore()
+    convenience init() throws {
+        try self.init(projectStore: LocalProjectStore())
+    }
+
+    init(projectStore store: LocalProjectStore) throws {
         let directory = try store.privateDeliveryReceiptDirectory()
         let lock = directory.appendingPathComponent("Writer.lock").withUnsafeFileSystemRepresentation { pointer in
             guard let pointer else { return Int32(-1) }
@@ -149,6 +160,82 @@ final class DeliveryReceiptStore {
     }
 }
 
+/// Shared by the app and native fixtures: possession of a journal never
+/// restores approval. Pass a fresh approval-derived digest for each raw row.
+enum RAWDeliveryPublication {
+    struct Job {
+        let entry: SafeDelivery.Entry
+        let source: LocalProjectStore.SourceReference
+        let plan: NativeRawTIFF.Plan
+        let revision: String
+    }
+
+    enum State: Equatable { case published, waiting, blocked }
+
+    static func receipt(for jobs: [Job], folder: URL, selectedOnly: Bool) throws -> DeliveryReceipt {
+        guard let first = jobs.first else { throw SafeDelivery.Failure.emptySelection }
+        guard jobs.count <= DeliveryReceipt.maxRAWFiles else { throw DeliveryReceipt.Issue.tooManyRAW }
+        let rows = try jobs.map { job -> DeliveryReceipt.Row in
+            guard job.entry.destinationIdentity == first.entry.destinationIdentity,
+                  job.source.rawDevelopment == job.plan.recipe else { throw DeliveryReceipt.Issue.stale }
+            return DeliveryReceipt.Row(id: job.entry.id, fileName: job.entry.fileName,
+                                       outputName: job.entry.fixedName, sourceHash: job.source.sha256,
+                                       sourceBytes: job.source.byteCount, revision: job.revision)
+        }
+        let value = DeliveryReceipt(version: 3, id: UUID(), folder: folder, identity: first.entry.destinationIdentity,
+                                    format: ExportFormat.rawTIFF16.rawValue, fileExtension: ExportFormat.rawTIFF16.ext,
+                                    quality: 1, resolution: 0, metadata: .shareSafe,
+                                    selectedOnly: selectedOnly ? true : nil, rows: rows)
+        try value.validate()
+        return value
+    }
+
+    static func classify(entry: SafeDelivery.Entry, row: DeliveryReceipt.Row) throws -> State {
+        classify(evidence: try SafeDelivery.evidence(for: entry, expected: row.bytesBeforePublish), row: row)
+    }
+
+    static func classify(evidence: SafeDelivery.Evidence, row: DeliveryReceipt.Row) -> State {
+        if evidence == .verified { return .published }
+        if evidence == .absent && row.bytesBeforePublish == nil && row.revision != nil { return .waiting }
+        return .blocked // includes write intent without final bytes; never guess whether to reissue
+    }
+
+    static func matches(_ job: Job, row: DeliveryReceipt.Row) -> Bool {
+        row.id == job.entry.id && row.outputName == job.entry.fixedName && row.sourceHash == job.source.sha256 &&
+            row.sourceBytes == job.source.byteCount && row.revision == job.revision &&
+            job.source.rawDevelopment == job.plan.recipe
+    }
+
+    static func publish(_ job: Job, receipt: inout DeliveryReceipt, store: DeliveryReceiptStore) throws -> URL {
+        guard receipt.version == 3, receipt.identity == job.entry.destinationIdentity,
+              let index = receipt.rows.firstIndex(where: { $0.id == job.entry.id }),
+              matches(job, row: receipt.rows[index]) else { throw DeliveryReceipt.Issue.stale }
+        let row = receipt.rows[index]
+        guard try classify(entry: job.entry, row: row) == .waiting else {
+            throw SafeDelivery.Failure.nameUnavailable(job.entry.fixedName)
+        }
+        // An explicit per-photo autorelease pool bounds temporary CI/CG/ImageIO
+        // allocations before a write or another full-resolution development.
+        return try autoreleasepool {
+            let bytes = try LocalProjectStore.readVerifiedSource(job.source)
+            let image = try RAWPhotoDevelopment.renderTIFF(bytes, plan: job.plan)
+            let result = try SafeDelivery.write(image, to: job.entry, type: ExportFormat.rawTIFF16.uti,
+                                                quality: 1, metadata: .shareSafe) { hash in
+                try LocalProjectStore.verifySource(job.source)
+                var next = receipt
+                next.rows[index].bytesBeforePublish = hash
+                try store.write(next)
+                receipt = next
+            }
+            guard let hash = receipt.rows[index].bytesBeforePublish,
+                  try SafeDelivery.evidence(for: job.entry, expected: hash) == .verified else {
+                throw SafeDelivery.Failure.uncheckedOutput
+            }
+            return result
+        }
+    }
+}
+
 enum DeliveryRevision {
     private struct Recipe: Encodable {
         let algorithm: String
@@ -193,6 +280,29 @@ enum DeliveryRevision {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         guard let data = try? encoder.encode(recipe) else { return nil }
+        return hex(SHA256.hash(data: data))
+    }
+
+    private struct RawRecipe: Encodable {
+        let algorithm, build, runtime, preview, sourceHash: String
+        let sourceBytes: Int64
+        let portraitOn: Bool
+        let plan: NativeRawTIFF.Plan
+    }
+
+    /// Keep this token in sync with semantic changes to RAW development,
+    /// protection, crop or serialization. No approval identifiers are persisted.
+    static func raw(plan: NativeRawTIFF.Plan, source: LocalProjectStore.SourceReference,
+                    portraitOn: Bool, preview: String) -> String? {
+        guard DeliveryReceipt.validHash(preview), DeliveryReceipt.validHash(source.sha256),
+              source.byteCount > 0, source.rawDevelopment == plan.recipe else { return nil }
+        let value = RawRecipe(algorithm: "native-raw-delivery-3.1",
+                              build: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "development",
+                              runtime: ProcessInfo.processInfo.operatingSystemVersionString, preview: preview,
+                              sourceHash: source.sha256, sourceBytes: source.byteCount, portraitOn: portraitOn, plan: plan)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(value) else { return nil }
         return hex(SHA256.hash(data: data))
     }
 

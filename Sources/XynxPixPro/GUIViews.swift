@@ -2455,7 +2455,7 @@ private struct ExportOptionsSheet: View {
                 Text("파일 포맷").font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Picker("파일 포맷", selection: $model.exportFormat) {
-                    ForEach(ExportFormat.allCases.filter { !model.exportIsBatch || $0 != .rawTIFF16 }) { f in
+                    ForEach(ExportFormat.allCases) { f in
                         Text(f.rawValue).tag(f)
                     }
                 }
@@ -2480,6 +2480,10 @@ private struct ExportOptionsSheet: View {
                         .font(.caption2).foregroundStyle(StudioTheme.textMuted)
                     Text("원본 크기 · 무압축 · 최대 3,200만 픽셀. 원본의 촬영·위치 메타데이터는 복사하지 않습니다. 사진 속 내용과 파일명은 노출됩니다.")
                         .font(.caption2).foregroundStyle(StudioTheme.textMuted)
+                    if model.exportIsBatch {
+                        Text("승인한 최대 100장을 한 장씩 저장합니다. 중단 후 같은 원본과 편집을 다시 승인해야 아직 저장하지 않은 파일만 이어갈 수 있습니다.")
+                            .font(.caption2).foregroundStyle(StudioTheme.textMuted)
+                    }
                     if model.exportResize != .original {
                         Button("원본 해상도로 변경") { model.exportResize = .original }
                             .font(.caption)
