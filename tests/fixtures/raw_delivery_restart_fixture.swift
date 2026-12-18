@@ -14,30 +14,42 @@ func rejects(_ label: String, _ run: () throws -> Void) throws {
     do { try run() } catch { return }
     throw Failure(text: "unexpected success: " + label)
 }
-func input(_ index: Int, root: URL) -> URL {
-    root.appendingPathComponent("in/\(String(format: "%03d",index)).dng")
+struct Corpus {
+    let templates: [URL]
+    var synthetic: Bool { templates.count == 1 && templates[0].pathExtension.lowercased() == "dng" }
+    func input(_ index: Int, root: URL) -> URL {
+        let ext = templates[index % templates.count].pathExtension.lowercased()
+        return root.appendingPathComponent("in/\(String(format: "%03d", index)).\(ext)")
+    }
 }
-func prepare(_ root: URL, template: URL) throws {
+func prepare(_ root: URL, corpus: Corpus) throws {
     for name in ["in", "out"] {
         try FileManager.default.createDirectory(at: root.appendingPathComponent(name), withIntermediateDirectories: false)
     }
-    let base = try Data(contentsOf: template)
+    let base = corpus.synthetic ? try Data(contentsOf: corpus.templates[0]) : nil
     // Each independent RAW original has its own identity. The fixture's
     // terminal image plane remains valid as a sensor word varies.
     for i in 0..<100 {
-        var copy = base
-        copy[copy.count - 2] = UInt8(i)
-        try copy.write(to: input(i, root: root), options: .withoutOverwriting)
+        let dest = corpus.input(i, root: root)
+        if var copy = base {
+            copy[copy.count - 2] = UInt8(i)
+            try copy.write(to: dest, options: .withoutOverwriting)
+        } else {
+            try FileManager.default.copyItem(at: corpus.templates[i % corpus.templates.count], to: dest)
+        }
     }
 }
 func buildJob(_ index: Int, _ entry: SafeDelivery.Entry, root: URL, pipeline: Pipeline,
-              recipe: RAWPhotoDevelopment.Recipe, override: Double? = nil) throws -> RAWDeliveryPublication.Job {
+              corpus: Corpus, override: Double? = nil) throws -> RAWDeliveryPublication.Job {
     try autoreleasepool {
-        let url = input(index, root: root)
+        let url = corpus.input(index, root: root)
         let captured = try LocalProjectStore.captureSourceWithData(url)
         var source = captured.reference
+        guard let decoded = try RAWPhotoDevelopment.developIfRAW(captured.data, named: url)
+        else { throw Failure(text: "fixture must really decode as a RAW") }
+        let recipe: RAWPhotoDevelopment.Recipe = decoded.recipe
         source.rawDevelopment = recipe
-        let raster = try RAWPhotoDevelopment.restore(captured.data, recipe: recipe)
+        let raster = Pipeline.scaled(decoded.image, maxDim: 1600)
         var params = PipelineParams()
         params.globals = ["exposure": override ?? 3 + Double(index % 10), "contrast": -8, "tint": -4]
         // Mixed corpus: 50 unprotected, 25 protected, and 25 protected then
@@ -101,31 +113,28 @@ func proveCorruptJournalPolicy(_ receipt: DeliveryReceipt, out: URL) throws {
 }
 func run() throws {
     let args = CommandLine.arguments
-    try check(args.count == 4, "mode, isolated scratch, synthetic DNG")
+    try check(args.count >= 4, "mode, isolated scratch, synthetic DNG or distinct camera originals")
     let mode = args[1]
     let root = URL(fileURLWithPath: args[2], isDirectory: true)
-    let template = URL(fileURLWithPath: args[3])
+    let corpus = Corpus(templates: args.dropFirst(3).map { URL(fileURLWithPath: $0) })
     let out = root.appendingPathComponent("out", isDirectory: true)
     let t = Date()
-    if mode == "start" { try prepare(root, template: template) }
+    if mode == "start" { try prepare(root, corpus: corpus) }
     let worker = try LocalProjectStore(directory: root.appendingPathComponent("store", isDirectory: true))
     let store = try DeliveryReceiptStore(projectStore: worker)
     try rejects("parallel writers") { _ = try DeliveryReceiptStore(projectStore: worker) }
-    let example = input(0, root: root)
-    guard let baseline = try RAWPhotoDevelopment.developIfRAW(Data(contentsOf: example), named: example)
-    else { throw Failure(text: "fixture must really decode as a RAW") }
-    let recipe = baseline.recipe
     let pipeline = try Pipeline()
 
     if mode == "start" {
         let sources = (0..<100).map { i in
-            SafeDelivery.Source(id: UUID(), fileName: input(i, root: root).lastPathComponent, originalURL: input(i, root: root))
+            SafeDelivery.Source(id: UUID(), fileName: corpus.input(i, root: root).lastPathComponent, originalURL: corpus.input(i, root: root))
         }
         let entries = try SafeDelivery.plan(sources: sources, destination: out, suffix: "-proof", fileExtension: "tiff")
         let jobs = try (0..<100).map { i in
-            try buildJob(i, entries[i], root: root, pipeline: pipeline, recipe: recipe)
+            try buildJob(i, entries[i], root: root, pipeline: pipeline, corpus: corpus)
         }
-        try check(Set(jobs.map { $0.source.sha256 }).count == 100, "100 unique RAW identities")
+        let identities = Set(jobs.map { $0.source.sha256 }).count
+        try check(identities == (corpus.synthetic ? 100 : corpus.templates.count), "expected original RAW identities")
         try rejects("over 100 jobs") { _ = try RAWDeliveryPublication.receipt(for: jobs + [jobs[0]], folder: out, selectedOnly: true) }
         var receipt = try RAWDeliveryPublication.receipt(for: jobs, folder: out, selectedOnly: true)
         try store.write(receipt)
@@ -133,7 +142,7 @@ func run() throws {
         let states = try snapshot(receipt, out: out)
         try check(states.filter { $0 == .published }.count == 37 && states.filter { $0 == .waiting }.count == 63, "initial durable split")
         try proveCorruptJournalPolicy(receipt, out: out)
-        print("START committed 37, untouched 63; image \(recipe.width)x\(recipe.height); \(Date().timeIntervalSince(t))s; exiting process")
+        print("START committed 37, untouched 63; input dimensions \(Set(jobs.map { "\($0.plan.recipe.width)x\($0.plan.recipe.height)" }).sorted()); \(identities) distinct originals; \(Date().timeIntervalSince(t))s; exiting process")
         return
     }
     guard var receipt = try store.latest() else { throw Failure(text: "no receipt found after restart") }
@@ -144,10 +153,10 @@ func run() throws {
                   states.filter { $0 == .published }.count == 37 && states.filter { $0 == .waiting }.count == 63,
                   "same receipt on actual process restart")
         let row = receipt.rows[37]
-        let entry = try receipt.entry(for: row, in: out, original: input(37, root: root))
-        let changed = try buildJob(37, entry, root: root, pipeline: pipeline, recipe: recipe, override: 77)
+        let entry = try receipt.entry(for: row, in: out, original: corpus.input(37, root: root))
+        let changed = try buildJob(37, entry, root: root, pipeline: pipeline, corpus: corpus, override: 77)
         try rejects("stale approval grade") { _ = try RAWDeliveryPublication.publish(changed, receipt: &receipt, store: store) }
-        let original = try buildJob(37, entry, root: root, pipeline: pipeline, recipe: recipe)
+        let original = try buildJob(37, entry, root: root, pipeline: pipeline, corpus: corpus)
         var forgedCrop = original.plan.crop
         forgedCrop.flipV.toggle()
         let forgedPlan = NativeRawTIFF.Plan(recipe: original.plan.recipe, grade: original.plan.grade,
@@ -168,8 +177,8 @@ func run() throws {
         try FileManager.default.removeItem(at: entry.outputURL) // remove only fixture sentinel just written
         for i in 0..<receipt.rows.count where states[i] == .waiting {
             let row = receipt.rows[i]
-            let entry = try receipt.entry(for: row, in: out, original: input(i, root: root))
-            let job = try buildJob(i, entry, root: root, pipeline: pipeline, recipe: recipe)
+            let entry = try receipt.entry(for: row, in: out, original: corpus.input(i, root: root))
+            let job = try buildJob(i, entry, root: root, pipeline: pipeline, corpus: corpus)
             _ = try RAWDeliveryPublication.publish(job, receipt: &receipt, store: store)
         }
         try check(Array(receipt.rows.prefix(37)) == previouslyPublished, "published hashes unchanged after resume")
@@ -178,8 +187,8 @@ func run() throws {
         try check(mode == "verify", "mode")
         try check(states.allSatisfy { $0 == .published }, "read-only verified restart")
         let row = receipt.rows[0]
-        let entry = try receipt.entry(for: row, in: out, original: input(0, root: root))
-        let job = try buildJob(0, entry, root: root, pipeline: pipeline, recipe: recipe)
+        let entry = try receipt.entry(for: row, in: out, original: corpus.input(0, root: root))
+        let job = try buildJob(0, entry, root: root, pipeline: pipeline, corpus: corpus)
         try rejects("duplicate publication") { _ = try RAWDeliveryPublication.publish(job, receipt: &receipt, store: store) }
         print("VERIFY all 100 existing receipts match, duplicate rejected; \(Date().timeIntervalSince(t))s")
     }
