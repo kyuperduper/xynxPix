@@ -18,8 +18,12 @@ APP="XynxPixPro.app"
 # ONNX Runtime dylib is gitignored; fetch it if missing.
 scripts/fetch-onnxruntime.sh
 
-swift build -c "$CONFIG"
-BIN="$(swift build -c "$CONFIG" --show-bin-path)/XynxPixPro"
+BUILD_ARGS=(-c "$CONFIG")
+if [ -n "${XYNXPIX_BUILD_DIR:-}" ]; then
+    BUILD_ARGS+=(--scratch-path "$XYNXPIX_BUILD_DIR")
+fi
+swift build "${BUILD_ARGS[@]}"
+BIN="$(swift build "${BUILD_ARGS[@]}" --show-bin-path)/XynxPixPro"
 [ -x "$BIN" ] || { echo "binary not found: $BIN" >&2; exit 1; }
 
 rm -rf "$APP"
@@ -59,11 +63,38 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleVersion</key>         <string>1</string>
     <key>LSMinimumSystemVersion</key>  <string>14.0</string>
     <key>NSHighResolutionCapable</key> <true/>
+    <key>NSPhotoLibraryUsageDescription</key><string>사용자가 연결한 USB 카메라의 새 촬영 사진을 이 Mac에 받습니다. 사진 앱 보관함은 읽거나 수정하지 않습니다.</string>
     <key>NSPrincipalClass</key>        <string>NSApplication</string>
     <key>LSApplicationCategoryType</key> <string>public.app-category.photography</string>
 </dict>
 </plist>
 PLIST
+
+# Apple ImageCaptureCore requires Hardened Runtime and the Photos Library
+# entitlement even when the app never opens the user's Photos library.
+# Sign nested vendor code first; avoid --deep signing which drops its identity
+# and can strip the app entitlements on a later package step.
+SIGN_IDENTITY="${XYNXPIX_SIGN_IDENTITY:--}"
+if [ "$SIGN_IDENTITY" = "-" ]; then
+    # An ad-hoc signer has no TeamID. Hardened library validation would
+    # reject the app's bundled ONNX library; do not weaken it in a signed build.
+    # This preserves the existing local-only package for watch-folder QA.
+    /usr/libexec/PlistBuddy -c 'Add :XynxPixUSBPackage bool false' "$APP/Contents/Info.plist"
+    codesign --force --sign - --timestamp=none "$APP/Contents/Frameworks/$(basename "$ORT_DYLIB")"
+    codesign --force --sign - --timestamp=none "$APP"
+    echo "Ad-hoc bundle: folder intake only; set XYNXPIX_SIGN_IDENTITY for signed USB tethering."
+else
+    /usr/libexec/PlistBuddy -c 'Add :XynxPixUSBPackage bool true' "$APP/Contents/Info.plist"
+    codesign --force --sign "$SIGN_IDENTITY" --timestamp "$APP/Contents/Frameworks/$(basename "$ORT_DYLIB")"
+    codesign --force --options runtime --sign "$SIGN_IDENTITY" --timestamp \
+        --entitlements Resources/XynxPixPro.entitlements "$APP"
+fi
+codesign --verify --deep --strict "$APP"
+# Validate the same staged executable and its actual bundled rpath before a
+# user double-clicks. --help exits before creating an AppKit window or store.
+test -L "$APP/Contents/Frameworks/libonnxruntime.1.dylib"
+otool -L "$APP/Contents/MacOS/XynxPixPro" | grep -F '@rpath/libonnxruntime.1.dylib' >/dev/null
+"$APP/Contents/MacOS/XynxPixPro" --help >/dev/null
 
 echo "built $APP  (config: $CONFIG)"
 echo "launch:  open ./$APP"

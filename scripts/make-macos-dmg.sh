@@ -23,10 +23,9 @@ if [ "$SKIP_BUILD" -eq 0 ] || [ ! -d "$APP" ]; then
     bash scripts/make-macos-app.sh release
 fi
 
-# Ad-hoc code sign the bundle so Gatekeeper / local launch stays clean across machines.
-if command -v codesign >/dev/null 2>&1; then
-    codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
-fi
+# The bundle already has Hardened Runtime and the camera entitlements.
+# Re-signing the bundle here would remove them, especially with --skip-build.
+codesign --verify --deep --strict "$APP"
 
 mkdir -p "$OUT_DIR"
 rm -f "$DMG_PATH"
