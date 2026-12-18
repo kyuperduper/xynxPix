@@ -3,10 +3,10 @@
 On Mac, use **사진 열기**, or drop recognized files onto the normal studio surface. New RAW imports go to Apple's [Core Image RAW developer](https://developer.apple.com/documentation/coreimage/cirawfilter) using the exact bytes pinned by the project's original-file hash. Camera and file support depend on the macOS decoder installed. The app does not parse Lightroom edits, auto-download decoder components, start tethering or write any RAW file.
 
 - The decoder runs in full-resolution mode and checks its developed rectangle against the unscaled active pixels, accounting for the decoder's EXIF orientation once. It creates a tagged Display P3 RGB 8-bit photo for the existing studio pipeline. Embedded JPEG preview is not a fallback. Up to 80 MP, 16,384 px per axis and 512 MiB per RAW file; this does not imply validated throughput for 100 RAW files.
-- The developed photo is the studio's initial raster. It uses the installed developer's as-shot baseline. Adjustable sensor exposure, camera profiles, lens correction, HDR output, raw/Lightroom round trips and an end-to-end higher-bit editor are **not** provided. The complete edit stack still uses the established JPEG/PNG/HEIC delivery path. The separate native RAW 16-bit TIFF path below supports the listed global tone and color controls only.
+- The developed photo is the studio's initial raster. It uses the installed developer's as-shot baseline. Adjustable sensor exposure, camera profiles, lens correction, HDR output, raw/Lightroom round trips and an end-to-end higher-bit editor are **not** provided. The complete edit stack still uses the established JPEG/PNG/HEIC delivery path. The separate native RAW 16-bit TIFF path below supports the specific tone, color, protection and crop controls listed below.
 - A new RAW checkpoint binds the original SHA-256, decoder version, orientation, and output pixel dimensions. Relinking the same bytes preserves that recipe; a changed original, obsolete decoder or mismatched geometry does not quietly replace it. RAW-aware projects declare payload version 4, so older studio builds cannot silently overwrite the recipe. Existing projects remain on their prior unpinned decode behavior for their old files, keeping their source-coordinate edits aligned.
 
-## Manual acceptance fixtures (not executed for this change)
+## Additional acceptance fixtures (GUI cases not executed)
 
 Run `python3 tests/fixtures/make_native_raw_ingest_fixtures.py <scratch-dir>` when native verification is requested. There are no photos of people or camera downloads in this fixture generator. A synthetic CFA DNG is not a camera support claim; if the installed Apple developer rejects it, add an approved, license-clear original from the relevant camera in a separate isolated test.
 
@@ -120,6 +120,16 @@ location.
 | [Canon EOS 7D / CR2 no. 1183](https://raw.pixls.us/getfile.php/1183/nice/Canon%20-%20EOS%207D%20-%20RAW%20%283:2%29.CR2) | 5184×3456 | 2160×3888 | 3.93 s | 1.97 GB |
 | [Sony ILCE-7M2 / ARW no. 967](https://raw.pixls.us/getfile.php/967/nice/Sony%20-%20ILCE-7M2%20-%2014bit%2014bit%20compressed%20%283:2%29.arw) | 6000×4000 | 2500×4500 | 5.15 s | 2.10 GB |
 | [Nikon D7000 / NEF no. 958](https://raw.pixls.us/getfile.php/958/nice/Nikon%20-%20D7000%20-%2014bit%2014bit%20compressed%20%28Lossless%29%20%283:2%29.NEF) | 4928×3264 | 2040×3696 | 3.55 s | 1.11 GB |
+| [Canon EOS R / CR3 no. 4611](https://github.com/tellodaniel/revelraw-sample-raw-files/releases/tag/v1) | 6720×4480 | 2800×5040 | 11.82 s | 2.26 GB |
+
+The EOS R CR3 matched the published SHA-256
+`cfd118af4477ef37538eb953421572a7a5c80694e59764049223107cc0c9ae83`.
+That fixture has a same-size embedded JPEG; dimensions alone do not establish
+RAW development. The product called full, non-draft `CIRAWFilter` with the pinned
+decoder recipe and had no embedded preview branch. Independent libtiff read
+59,815/55,629/62,962 distinct channel values from the approved TIFF, with a valid
+ICC and no GPS/EXIF/camera/capture-time tags. This tests one 30.1 MP input, not
+the maximum configured 32 MP or every CR3 encoding.
 
 Repeat the protected fixture with the same product source list above and
 `tests/fixtures/native_raw16_protected_smoke.swift` instead of the baseline
