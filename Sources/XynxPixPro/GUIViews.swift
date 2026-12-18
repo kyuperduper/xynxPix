@@ -110,6 +110,16 @@ struct ContentView: View {
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleFileDrop(providers)
         }
+        .sheet(isPresented: $model.showCaptureStudio) {
+            CaptureIntakeView(studio: model.captureStudio,
+                              projectHashes: Set(model.photos.compactMap { $0.sourceReference?.sha256 }))
+                .onAppear { [model] in
+                    model.captureStudio.bindImport { [weak model] url, hash in
+                        guard let model else { throw CancellationError() }
+                        try await model.importCapturedPhoto(url, pinnedSHA: hash)
+                    }
+                }
+        }
         .sheet(isPresented: $model.showSavePresetSheet) {
             SavePresetSheet()
                 .environmentObject(model)
@@ -170,6 +180,7 @@ private struct TopStudioBar: View {
                 iconBtn("plus", help: "사진 추가 (⌘O)") {
                     model.openImages()
                 }
+                CaptureIntakeButton(studio: model.captureStudio) { model.showCaptureStudio = true }
                 Divider().frame(height: 16).background(StudioTheme.border)
                 iconBtn("arrow.uturn.backward", help: "실행 취소 (⌘Z)", disabled: !model.canUndo) {
                     model.undo()

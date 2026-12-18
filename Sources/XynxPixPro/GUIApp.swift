@@ -52,6 +52,8 @@ struct XynxPixApp: App {
                     .disabled(!model.canSaveProject)
                 Button("사진 열기…") { model.openImages() }
                     .keyboardShortcut("o", modifiers: .command)
+                Button("촬영 수신…") { model.showCaptureStudio = true }
+                    .keyboardShortcut("t", modifiers: [.command, .shift])
                 Button("현재 사진 내보내기…") { model.openExportSheet(batch: false) }
                     .keyboardShortcut("e", modifiers: .command)
                     .disabled(model.activePhoto == nil || !model.isReady)
@@ -506,6 +508,8 @@ final class AppModel: ObservableObject {
     @Published var deliveryResults: [DeliveryFileResult] = []
     @Published var deliveryInProgress = false
     @Published var deliveryRecoveryBusy = false
+    let captureStudio = CaptureStudio()
+    @Published var showCaptureStudio = false
     @Published var projectSaveLabel = "최근 작업 확인 중"
     @Published var projectBusy = true
     @Published var projectRestoreBlocked = false

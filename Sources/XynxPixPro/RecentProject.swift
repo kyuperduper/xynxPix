@@ -351,6 +351,11 @@ final class ProjectCheckpointWorker: @unchecked Sendable {
     }
 }
 
+private enum CaptureProjectIssue: LocalizedError {
+    case restoreFirst
+    var errorDescription: String? { "최근 작업 복구를 먼저 끝내야 합니다." }
+}
+
 extension AppModel {
     var canSaveProject: Bool { projectRestoreTried && !projectBusy && !projectRestoreBlocked }
     var canTryProjectRestore: Bool { photos.isEmpty && !projectLoadingPhotos && (!projectRestoreTried || projectRestoreBlocked) }
@@ -409,9 +414,24 @@ extension AppModel {
         restoreRecentProject()
     }
 
-    func importProjectPhotos(_ urls: [URL]) {
+    func importCapturedPhoto(_ url: URL, pinnedSHA: String) async throws {
+        try await withCheckedThrowingContinuation { (result: CheckedContinuation<Void, Error>) in
+            importProjectPhotos([url], pinnedCaptureSHA: pinnedSHA) { issue in
+                if let issue { result.resume(throwing: issue) }
+                else { result.resume(returning: ()) }
+            }
+        }
+    }
+
+    func importProjectPhotos(_ urls: [URL], pinnedCaptureSHA: String? = nil,
+                             completion: ((Error?) -> Void)? = nil) {
         guard canSaveProject else {
             status = "최근 작업 복구를 먼저 끝내야 합니다."
+            completion?(CaptureProjectIssue.restoreFirst)
+            return
+        }
+        if let pinnedCaptureSHA, photos.contains(where: { $0.sourceReference?.sha256 == pinnedCaptureSHA }) {
+            completion?(nil)
             return
         }
         projectLoadingPhotos = true
@@ -420,21 +440,33 @@ extension AppModel {
         projectQueue.async {
             var captured: [PhotoItem] = []
             var missing: [String] = []
+            var captureError: Error?
             for url in urls {
-                do { captured.append(try worker.capture(url)) }
-                catch { missing.append(error.localizedDescription) }
+                do {
+                    let photo = try worker.capture(url)
+                    if let pinnedCaptureSHA, photo.sourceReference?.sha256 != pinnedCaptureSHA {
+                        throw CaptureIntakeError.missing
+                    }
+                    captured.append(photo)
+                } catch {
+                    missing.append(error.localizedDescription)
+                    captureError = error
+                }
             }
             DispatchQueue.main.async {
                 self.pendingProjectImports -= 1
                 self.projectLoadingPhotos = self.pendingProjectImports > 0
                 var ids: [UUID] = []
                 for var item in captured {
+                    if let pinnedCaptureSHA, self.photos.contains(where: { $0.sourceReference?.sha256 == pinnedCaptureSHA }) {
+                        continue
+                    }
                     item.history = [self.makeSnapshot(for: item, label: "원본")]
                     ids.append(item.id)
                     self.photos.append(item)
                 }
                 if let id = ids.first {
-                    self.selectPhoto(id)
+                    if pinnedCaptureSHA == nil || self.activePhotoID == nil { self.selectPhoto(id) }
                     self.queueProjectCheckpoint()
                     for id in ids { self.analyzePhoto(id: id) }
                 }
@@ -442,10 +474,11 @@ extension AppModel {
                     self.status = "가져오지 못한 사진 \(missing.count)장 · \(missing.prefix(2).joined(separator: " / "))"
                 } else {
                     let rawCount = captured.filter { $0.sourceReference?.rawDevelopment != nil }.count
-                    if rawCount > 0 {
+                    if rawCount > 0 && pinnedCaptureSHA == nil {
                         self.status = "RAW \(rawCount)장 현상 · 원본은 그대로, 편집·내보내기는 RGB 8비트"
                     }
                 }
+                completion?(captureError)
             }
         }
     }
