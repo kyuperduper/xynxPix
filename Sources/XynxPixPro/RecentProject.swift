@@ -220,6 +220,7 @@ final class ProjectCheckpointWorker: @unchecked Sendable {
         let version = documents.map(\.requiredVersion).max() ?? 1
         try store.save(RecentProject(version: version, activeID: activeID,
                                      portraitOn: portraitOn, photos: documents))
+        store.pruneImages(keeping: Set(nextMedia.values.map(\.id)))
         media = nextMedia
     }
 

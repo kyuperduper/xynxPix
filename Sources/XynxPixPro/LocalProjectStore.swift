@@ -150,6 +150,21 @@ struct LocalProjectStore: Sendable {
         return id
     }
 
+    /// Delete stored images that the saved checkpoint no longer references
+    /// (earlier AI Lab bakes, replaced backgrounds). Call only after a save
+    /// succeeded, with every asset id that checkpoint uses.
+    func pruneImages(keeping ids: Set<String>) {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: blobs.path) else { return }
+        for name in names where name.hasSuffix(".png") {
+            let id = String(name.dropLast(4))
+            let ascii = Array(id.utf8)
+            guard ascii.count == 64,
+                  ascii.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+                  !ids.contains(id) else { continue }
+            try? FileManager.default.removeItem(at: blobs.appendingPathComponent(name))
+        }
+    }
+
     func image(for id: String) throws -> CGImage {
         let ascii = Array(id.utf8)
         guard ascii.count == 64,
