@@ -34,6 +34,20 @@ enum StudioPointGrade {
         }
 
         static let identity = Sliders([:])!
+
+        var globals: [String: Double] {
+            ["temperature": temperature, "tint": tint, "exposure": exposure, "saturation": saturation,
+             "contrast": contrast, "highlights": highlights, "shadows": shadows,
+             "whites": whites, "blacks": blacks]
+        }
+
+        /// The same grade with a different exposure (used when the RAW
+        /// developer applies the exposure instead of the point grade).
+        func withExposure(_ value: Double) -> Sliders {
+            var values = globals
+            values["exposure"] = value
+            return Sliders(values) ?? self
+        }
     }
 
     static func normalized(_ value: Double?) -> Float { Float((value ?? 0) / 100) }

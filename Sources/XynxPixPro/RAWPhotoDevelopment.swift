@@ -86,7 +86,9 @@ enum RAWPhotoDevelopment {
     private static let gradeKernel = CIColorKernel(source: """
         \(StudioPointGrade.kernelFunctions(rgb: "vec3"))
         kernel vec4 originalGrade(__sample pixel, vec4 a, vec4 b, float blacks) {
-            vec3 rgb = studio_white_exposure(clamp(pixel.rgb, 0.0, 1.0), a.x, a.y, a.z);
+            // No clamp before the grade: values above 1.0 from the developer
+            // carry highlight detail that a negative exposure can bring back.
+            vec3 rgb = studio_white_exposure(max(pixel.rgb, vec3(0.0)), a.x, a.y, a.z);
             rgb = studio_sat_contrast(rgb, a.w, b.x);
             rgb = studio_endpoints(rgb, b.y, b.z, b.w, blacks);
             return vec4(clamp(rgb, 0.0, 1.0), 1.0);
@@ -121,6 +123,18 @@ enum RAWPhotoDevelopment {
         let recipe = plan.recipe
         guard let profile = CGColorSpace(name: CGColorSpace.displayP3) else { throw NativeRawTIFF.Issue.precision }
         let frame = try decoded(bytes, hint: recipe.identifierHint, recipe: recipe)
+        // A negative exposure is applied by the RAW developer itself, on sensor
+        // data before its tone curve, so clipped-looking highlights come back.
+        // Positive exposure stays in the shared point grade so mid-tones match
+        // the 8-bit preview, which is developed once at exposure 0.
+        let decoderStops = min(0, StudioPointGrade.exposureStops(plan.grade.exposure))
+        let developed: (output: CIImage, recipe: Recipe)
+        if decoderStops < 0 {
+            developed = try decoded(bytes, hint: recipe.identifierHint, recipe: recipe, exposure: decoderStops)
+        } else {
+            developed = frame
+        }
+        let kernelGrade = decoderStops < 0 ? plan.grade.withExposure(0) : plan.grade
         func native16(_ image: CIImage) throws -> CGImage {
             guard let rgb = preciseContext.createCGImage(image, from: frame.output.extent, format: .RGBA16, colorSpace: profile),
                   rgb.bitsPerComponent == 16, rgb.width == recipe.width, rgb.height == recipe.height else {
@@ -131,7 +145,7 @@ enum RAWPhotoDevelopment {
         // Re-develop pinned sensor data; no 8-bit preview enters this path.
         // Do the same source-space restore as the ordinary renderer, but copy
         // protected core uint16 samples exactly. Apply geometry afterwards.
-        let graded = try native16(apply(plan.grade, to: frame.output, profile: profile))
+        let graded = try native16(apply(kernelGrade, to: developed.output, profile: profile))
         let protected: CGImage
         if !plan.protection.isEmpty && plan.grade != .identity {
             let unretouched = try native16(frame.output)
@@ -156,7 +170,8 @@ enum RAWPhotoDevelopment {
         return (raster, frame.recipe)
     }
 
-    private static func decoded(_ bytes: Data, hint: String?, recipe: Recipe?) throws -> (output: CIImage, recipe: Recipe) {
+    private static func decoded(_ bytes: Data, hint: String?, recipe: Recipe?,
+                                exposure: Float = 0) throws -> (output: CIImage, recipe: Recipe) {
         guard Int64(bytes.count) <= maximumBytes else { throw Issue.fileTooLarge }
         if let recipe {
             guard recipe.schema == 1, !recipe.decoder.isEmpty,
@@ -181,7 +196,7 @@ enum RAWPhotoDevelopment {
         }
         filter.isDraftModeEnabled = false
         filter.scaleFactor = 1.0
-        filter.exposure = 0
+        filter.exposure = exposure
         // Keep active-frame geometry stable for source-coordinate edits; lens
         // profiles and Lightroom recipes are explicitly outside this path.
         filter.isLensCorrectionEnabled = false

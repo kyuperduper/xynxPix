@@ -46,7 +46,10 @@ The export reopens the exact source bytes with the pinned Apple RAW developer
 and uses Float32 Core Image for the grade. The nine controls share the Metal
 preview's pointwise equations; since Dec 19, 2026 white balance and exposure
 act on linear light (per-channel gains, true stops) before the encoded-P3
-contrast and endpoint stages. Neither the 8-bit studio
+contrast and endpoint stages. A negative exposure is given to the RAW
+developer itself (`CIRAWFilter.exposure`), so highlights that look clipped in
+the 8-bit preview can come back in the TIFF; the preview, developed once at
+exposure 0, does not show that recovered detail. Neither the 8-bit studio
 raster nor any embedded thumbnail enters this export path. Both depth paths
 use the same source-coordinate protection geometry and blend weights. In the
 TIFF, every protected core RGB sample is copied directly from the unretouched

@@ -304,7 +304,7 @@ enum DeliveryRevision {
                     portraitOn: Bool, preview: String) -> String? {
         guard DeliveryReceipt.validHash(preview), DeliveryReceipt.validHash(source.sha256),
               source.byteCount > 0, source.rawDevelopment == plan.recipe else { return nil }
-        let value = RawRecipe(algorithm: "native-raw-delivery-3.2",
+        let value = RawRecipe(algorithm: "native-raw-delivery-3.3",
                               build: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "development",
                               runtime: ProcessInfo.processInfo.operatingSystemVersionString, preview: preview,
                               sourceHash: source.sha256, sourceBytes: source.byteCount, portraitOn: portraitOn, plan: plan)
