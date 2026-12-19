@@ -1,8 +1,7 @@
 name: macOS build (local)
 
 on:
-  push:
-    branches: [local]
+  # Manual only: run from the Actions tab when a Mac check is wanted.
   workflow_dispatch:
 
 jobs:
