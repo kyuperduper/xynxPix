@@ -82,7 +82,7 @@ enum SafeDelivery {
                     return "‘\(step)’ 단계에서 폴더 쓰기 권한이 없습니다."
                 }
                 if code == ENOTSUP || code == ENOSYS || code == EXDEV {
-                    return "이 드라이브는 덮어쓰기 없는 안전 저장을 지원하지 않습니다. 다른 폴더를 선택해 주세요."
+                    return "이 드라이브에서는 덮어쓰기 없는 저장을 할 수 없었습니다. 다른 폴더를 선택해 주세요."
                 }
                 return "‘\(step)’ 단계에서 파일을 저장할 수 없습니다 (오류 \(code))."
             }
@@ -274,9 +274,70 @@ enum SafeDelivery {
             if code == EEXIST || code == ENOTEMPTY || code == EISDIR || code == ELOOP {
                 throw Failure.nameUnavailable(entry.outputName)
             }
+            // exFAT, FAT and many network shares have no exclusive rename.
+            // Fall back to an exclusive create and a verified copy: still
+            // never overwrites, but the name is visible while it is written.
+            if code == ENOTSUP || code == ENOSYS || code == EINVAL {
+                try publishByExclusiveCopy(from: output, dir: dir, name: entry.outputName)
+                return entry.outputURL
+            }
             throw Failure.fileSystem("결과 파일 공개", code)
         }
         return entry.outputURL
+    }
+
+    /// Create `name` with O_EXCL (refused if anything already has that name),
+    /// copy the staged bytes, flush, and check the hash. On any failure only
+    /// the file this call created (same device and inode) is removed.
+    private static func publishByExclusiveCopy(from source: Int32, dir: Int32, name: String) throws {
+        let expected = try fingerprint(source)
+        let dest = name.withCString { Darwin.openat(dir, $0, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600) }
+        guard dest >= 0 else {
+            let code = errno
+            if code == EEXIST { throw Failure.nameUnavailable(name) }
+            throw Failure.fileSystem("결과 파일 만들기", code)
+        }
+        var created = stat()
+        guard Darwin.fstat(dest, &created) == 0 else {
+            let code = errno
+            _ = Darwin.close(dest)
+            throw Failure.fileSystem("결과 파일 만들기", code)
+        }
+        var completed = false
+        defer {
+            _ = Darwin.close(dest)
+            if !completed {
+                var current = stat()
+                if name.withCString({ Darwin.fstatat(dir, $0, &current, AT_SYMLINK_NOFOLLOW) }) == 0,
+                   current.st_dev == created.st_dev, current.st_ino == created.st_ino {
+                    _ = name.withCString { Darwin.unlinkat(dir, $0, 0) }
+                }
+            }
+        }
+        var buffer = [UInt8](repeating: 0, count: 1_048_576)
+        var offset: off_t = 0
+        while true {
+            let n = buffer.withUnsafeMutableBytes { Darwin.pread(source, $0.baseAddress!, $0.count, offset) }
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw Failure.fileSystem("결과 파일 복사", errno)
+            }
+            if n == 0 { break }
+            var written = 0
+            while written < n {
+                let m = buffer.withUnsafeBytes { Darwin.write(dest, $0.baseAddress!.advanced(by: written), n - written) }
+                if m < 0 {
+                    if errno == EINTR { continue }
+                    throw Failure.fileSystem("결과 파일 복사", errno)
+                }
+                if m == 0 { throw Failure.fileSystem("결과 파일 복사", EIO) }
+                written += m
+            }
+            offset += off_t(n)
+        }
+        try flush(dest)
+        guard try fingerprint(dest) == expected else { throw Failure.uncheckedOutput }
+        completed = true
     }
 
     private static func sameFile(_ a: stat, _ b: stat) -> Bool {
