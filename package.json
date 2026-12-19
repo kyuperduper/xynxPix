@@ -8,11 +8,11 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node server.js",
-    "test": "node --test --test-concurrency=1 tests/unit",
+    "test": "node --test --test-concurrency=1 \"tests/unit/*.test.js\"",
     "test:unit": "node --test --test-concurrency=1 tests/unit",
     "test:e2e": "python3 tests/e2e_retouch.py"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   }
 }
