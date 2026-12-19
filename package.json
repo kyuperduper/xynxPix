@@ -15,12 +15,12 @@
     "dist:win:dir": "electron-builder --win dir --x64 --publish never",
     "dist:mac": "electron-builder --mac dmg --publish never",
     "dist:linux": "electron-builder --linux AppImage --publish never",
-    "test": "node --test --test-concurrency=1 tests/unit",
+    "test": "node --test --test-concurrency=1 \"tests/unit/*.test.js\"",
     "test:unit": "node --test --test-concurrency=1 tests/unit",
     "test:e2e": "python3 tests/e2e_retouch.py"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "optionalDependencies": {
     "onnxruntime-node": "^1.20.1"
