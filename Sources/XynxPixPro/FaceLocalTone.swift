@@ -149,30 +149,47 @@ struct FaceToneEdits: Equatable, Codable {
 
     /// The input/output share the upright original raster. Apply on the edited
     /// side only, and run before original protection, then crop/rotate once.
-    static func apply(_ patches: [Patch], into rgba: inout [UInt8], width: Int, height: Int, split: Float) {
+    /// `faceArea` limits the change to the face itself (skin, eyes, teeth and
+    /// lips from the rasterised masks) so hair and background inside the oval
+    /// keep their tone. Without masks the oval alone is used, as before.
+    static func apply(_ patches: [Patch], into rgba: inout [UInt8], width: Int, height: Int, split: Float,
+                      faceArea: MaskBitmaps? = nil) {
         guard !patches.isEmpty, width > 0, height > 0 else { return }
         let w = Double(width), h = Double(height)
         let splitX = Double(split)
+        let area = faceArea.flatMap { bmp -> MaskBitmaps? in
+            let n = bmp.size * bmp.size * 4
+            return bmp.size > 0 && bmp.mask.count >= n && bmp.makeup.count >= n ? bmp : nil
+        }
+        func coverage(_ x: Int, _ y: Int) -> Double {
+            guard let bmp = area else { return 1 }
+            let s = bmp.size
+            let mx = min(s - 1, x * s / width), my = min(s - 1, y * s / height)
+            let i = 4 * (my * s + mx)
+            let face = Int(bmp.mask[i]) + Int(bmp.mask[i + 1]) + Int(bmp.mask[i + 2]) + Int(bmp.makeup[i])
+            return Double(min(255, face)) / 255
+        }
         for p in patches {
-            let area = p.area
-            let left = max(0, Int(floor(area.minX * w)))
-            let right = min(width, Int(ceil(area.maxX * w)))
-            let top = max(0, Int(floor(area.minY * h)))
-            let bottom = min(height, Int(ceil(area.maxY * h)))
+            let oval = p.area
+            let left = max(0, Int(floor(oval.minX * w)))
+            let right = min(width, Int(ceil(oval.maxX * w)))
+            let top = max(0, Int(floor(oval.minY * h)))
+            let bottom = min(height, Int(ceil(oval.maxY * h)))
             guard left < right, top < bottom else { continue }
-            let rx = area.width / 2, ry = area.height / 2
+            let rx = oval.width / 2, ry = oval.height / 2
             let light = Double(p.tone.light) * 0.013
             let shadow = Double(p.tone.shadow) * 0.021
             for y in top..<bottom {
-                let dy = ((Double(y) + 0.5) / h - area.midY) / ry
+                let dy = ((Double(y) + 0.5) / h - oval.midY) / ry
                 for x in left..<right {
                     let u = (Double(x) + 0.5) / w
                     guard u >= splitX else { continue }
-                    let dx = (u - area.midX) / rx
+                    let dx = (u - oval.midX) / rx
                     let d2 = dx * dx + dy * dy
                     guard d2 < 1 else { continue }
                     let ramp = min(1, (1 - sqrt(d2)) / 0.40)
-                    let weight = ramp * ramp * (3 - 2 * ramp)
+                    let weight = ramp * ramp * (3 - 2 * ramp) * coverage(x, y)
+                    guard weight > 0 else { continue }
                     let i = 4 * (y * width + x)
                     let alpha = Double(rgba[i + 3])
                     let peak = Double(max(rgba[i], max(rgba[i + 1], rgba[i + 2]))) / max(1, alpha)

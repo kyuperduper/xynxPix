@@ -332,7 +332,8 @@ final class Pipeline {
             masks: maskTex, globals: globals, faces: faceU, pal: pal, hsl: hsl,
             split: params.split, showOriginal: params.showOriginal, seed: params.seed)
         if !params.showOriginal {
-            FaceToneEdits.apply(tonePatches, into: &outRGBA, width: w, height: h, split: params.split)
+            FaceToneEdits.apply(tonePatches, into: &outRGBA, width: w, height: h, split: params.split,
+                                faceArea: cache.maskBitmaps)
         }
         PeopleProtection.restore(regions: protection, from: origRGBA, into: &outRGBA, width: w, height: h)
         let cg = try Pipeline.rgbaToCG(outRGBA, width: w, height: h, colorSpace: space)

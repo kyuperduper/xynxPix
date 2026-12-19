@@ -26,10 +26,13 @@ enum PeopleProtection {
         guard width > 0.001, height > 0.001 else { return nil }
         // Full source coverage on the mesh, with extra room for ears, forehead and chin.
         // The fade is outside that region, not through the face itself.
+        // An ellipse inscribed in this box still contains the whole face oval
+        // (the mesh's extreme points sit mid-edge, not in the box corners) and
+        // leaves no square-cornered patch where a global grade differs.
         let inner = CGRect(x: left - width * 0.16, y: top - height * 0.25,
                            width: width * 1.32, height: height * 1.43)
-        let outer = inner.insetBy(dx: -width * 0.15, dy: -height * 0.15)
-        return Region(inner: inner, outer: outer)
+        let outer = inner.insetBy(dx: -inner.width * 0.15, dy: -inner.height * 0.15)
+        return Region(inner: inner, outer: outer, shape: .ellipse)
     }
 
     static func region(_ manual: ManualProtectionRegion) -> Region? {
