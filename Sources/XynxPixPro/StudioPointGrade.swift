@@ -37,6 +37,8 @@ enum StudioPointGrade {
     }
 
     static func normalized(_ value: Double?) -> Float { Float((value ?? 0) / 100) }
+    /// Slider 50 = +1 stop of linear light (2x photons), applied in
+    /// `studio_white_exposure`; before Dec 2026 it doubled gamma-encoded values.
     static func exposureStops(_ value: Double?) -> Float { Float((value ?? 0) / 50) }
 
     /// These three stages remain separate so the main renderer can still apply
@@ -44,13 +46,23 @@ enum StudioPointGrade {
     /// MSL and Core Image Kernel Language use different vector type names.
     static func kernelFunctions(rgb: String) -> String {
         """
+        \(rgb) studio_to_linear(\(rgb) c) {
+            c = max(c, \(rgb)(0.0));
+            return mix(c / 12.92, pow((c + 0.055) / 1.055, \(rgb)(2.4)), step(\(rgb)(0.04045), c));
+        }
+        \(rgb) studio_to_encoded(\(rgb) c) {
+            c = max(c, \(rgb)(0.0));
+            return mix(c * 12.92, 1.055 * pow(c, \(rgb)(1.0 / 2.4)) - 0.055, step(\(rgb)(0.0031308), c));
+        }
+        // White balance and exposure act on linear light, as a camera would:
+        // per-channel gains (normalised so a neutral grey keeps its brightness)
+        // and a true power-of-two exposure. Black stays black, colours keep
+        // their ratios, and values above 1.0 survive for highlight recovery.
         \(rgb) studio_white_exposure(\(rgb) col, float temp, float tint, float exposure) {
-            col.r += temp * 0.16;
-            col.b -= temp * 0.16;
-            col.g += tint * 0.10;
-            col.r -= tint * 0.05;
-            col.b -= tint * 0.05;
-            return col * exp2(exposure);
+            \(rgb) lin = studio_to_linear(col);
+            \(rgb) gain = \(rgb)(exp2(temp * 0.60 - tint * 0.18), exp2(tint * 0.35), exp2(-temp * 0.60 - tint * 0.18));
+            gain = gain / dot(gain, \(rgb)(0.2126, 0.7152, 0.0722));
+            return studio_to_encoded(lin * gain * exp2(exposure));
         }
         \(rgb) studio_sat_contrast(\(rgb) col, float sat, float contrast) {
             float lg = dot(col, \(rgb)(0.2126, 0.7152, 0.0722));

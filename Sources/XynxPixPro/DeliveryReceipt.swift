@@ -277,7 +277,7 @@ enum DeliveryRevision {
     static func make(params: PipelineParams, cache: FaceROICache, portraitOn: Bool, preview: String) -> String? {
         let appBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "development"
         let runtime = ProcessInfo.processInfo.operatingSystemVersionString
-        let recipe = Recipe(algorithm: "native-reviewed-delivery-1|\(appBuild)|\(runtime)",
+        let recipe = Recipe(algorithm: "native-reviewed-delivery-2|\(appBuild)|\(runtime)",
                             approvalPreview: preview, portraitOn: portraitOn,
                             globals: params.globals, retouch: params.facesRetouch, warp: params.facesWarp,
                             healing: params.healSpots.map { [$0.x, $0.y, $0.radius] }, blemish: params.pyramidBlemish,
@@ -304,7 +304,7 @@ enum DeliveryRevision {
                     portraitOn: Bool, preview: String) -> String? {
         guard DeliveryReceipt.validHash(preview), DeliveryReceipt.validHash(source.sha256),
               source.byteCount > 0, source.rawDevelopment == plan.recipe else { return nil }
-        let value = RawRecipe(algorithm: "native-raw-delivery-3.1",
+        let value = RawRecipe(algorithm: "native-raw-delivery-3.2",
                               build: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "development",
                               runtime: ProcessInfo.processInfo.operatingSystemVersionString, preview: preview,
                               sourceHash: source.sha256, sourceBytes: source.byteCount, portraitOn: portraitOn, plan: plan)

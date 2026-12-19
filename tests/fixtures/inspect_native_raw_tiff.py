@@ -80,12 +80,22 @@ if __name__ == "__main__":
         def luma(rgb):
             return sum(x * y for x, y in zip(rgb, (0.2126, 0.7152, 0.0722)))
 
+        def to_linear(c):
+            c = max(0.0, c)
+            return c / 12.92 if c < 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+        def to_encoded(c):
+            c = max(0.0, c)
+            return c * 12.92 if c < 0.0031308 else 1.055 * c ** (1 / 2.4) - 0.055
+
         def expected(pixel):
-            # Independent numeric check using the fixed nine-slider smoke recipe.
-            rgb = [(value / 65535 + shift) * 2 ** (7 / 50)
-                   for value, shift in zip(pixel, (0.12 * 0.16 + 0.07 * 0.05,
-                                                    -0.07 * 0.10,
-                                                    -0.12 * 0.16 + 0.07 * 0.05))]
+            # Independent numeric check using the fixed nine-slider smoke recipe:
+            # white balance gains and exposure act on linear light.
+            temp, tint = 0.12, -0.07
+            gain = (2 ** (temp * 0.60 - tint * 0.18), 2 ** (tint * 0.35), 2 ** (-temp * 0.60 - tint * 0.18))
+            norm = luma(gain)
+            rgb = [to_encoded(to_linear(value / 65535) * g / norm * 2 ** (7 / 50))
+                   for value, g in zip(pixel, gain)]
             gray = luma(rgb)
             contrast = [((gray + (x - gray) * 0.76) - 0.42) * (1 - 0.18 * 0.65) + 0.42
                         for x in rgb]
