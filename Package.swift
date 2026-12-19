@@ -28,6 +28,9 @@ let package = Package(
                     "-L", "Vendor/onnxruntime/lib", "-lonnxruntime",
                     // dev: .build/debug/XynxPixPro → repo root is two up
                     "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../../Vendor/onnxruntime/lib",
+                    // dev: .build/debug is a symlink, so dyld resolves
+                    // @executable_path to .build/<triple>/debug → three up
+                    "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../../../Vendor/onnxruntime/lib",
                     // .app bundle: dylib copied into Contents/Frameworks
                     "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks",
                 ]),
