@@ -12,7 +12,9 @@ extension NativeRawTIFF {
             photo.masterStrength != 100 || !photo.disabledSections.isEmpty ||
             !photo.healSpots.isEmpty || photo.pyramidBlemish != 0 ||
             photo.removeMoles || !photo.faceTone.isEmpty ||
-            (portraitOn && photo.faceCount > 0) ||
+            // Detected faces alone are not an edit: with every portrait value at
+            // its neutral default the retouch shader leaves the face untouched.
+            // Only refuse when a face slider actually moved (checked below).
             photo.facesRetouch.contains { face in
                 face.contains { key, value in value != (key == "skinTexture" ? 55 : 0) }
             } ||
