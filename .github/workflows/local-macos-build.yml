@@ -17,9 +17,6 @@ jobs:
       - name: Build
         run: swift build
       - name: Self-test
-        # Hosted macOS runners may not expose a Metal device; the build step
-        # above is the required check.
-        continue-on-error: true
         run: .build/debug/XynxPixPro selftest
 
   web:
