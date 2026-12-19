@@ -1,0 +1,33 @@
+name: macOS build (local)
+
+on:
+  push:
+    branches: [local]
+  workflow_dispatch:
+
+jobs:
+  native:
+    name: Swift build and self-test
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch ONNX Runtime
+        run: bash scripts/fetch-onnxruntime.sh
+      - name: Build
+        run: swift build
+      - name: Self-test
+        # Hosted macOS runners may not expose a Metal device; the build step
+        # above is the required check.
+        continue-on-error: true
+        run: .build/debug/XynxPixPro selftest
+
+  web:
+    name: Web unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm test
