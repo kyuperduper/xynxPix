@@ -117,6 +117,15 @@ actor CaptureInbox {
     private static let maximumBytes: Int64 = 512 * 1024 * 1024
     private let rootOverride: URL?
 
+    // In-memory index of published receipts. Receipt folders are immutable
+    // once published, so the folder-name list is enough to tell whether the
+    // cache is current: a new arrival costs one directory listing instead of
+    // re-reading every receipt.json in the inbox.
+    private var indexNames: [String]?
+    private var indexRecords: [CaptureArrival] = []
+    private var indexMaxSequence = 0
+    private var indexDamaged = 0
+
     init(root: URL? = nil) { rootOverride = root }
 
     static func supports(_ name: String) -> Bool {
@@ -164,32 +173,54 @@ actor CaptureInbox {
         try records(in: root())
     }
 
+    /// Receipt folders that could not be read on the last scan. Their photos
+    /// stay on disk untouched; they are left out of the list instead of making
+    /// the whole inbox unreadable.
+    func damagedRecordCount() -> Int { indexDamaged }
+
+    private static func isRecordFolderName(_ name: String) -> Bool {
+        name.count == 45 && name.dropFirst(9).allSatisfy({ $0 == "-" || $0.isHexDigit })
+            && name.prefix(8).allSatisfy(\.isNumber)
+    }
+
+    private static func readRecord(_ folder: URL) -> CaptureArrival? {
+        let name = folder.lastPathComponent
+        guard let values = try? folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+              values.isDirectory == true, values.isSymbolicLink != true,
+              let data = try? Data(contentsOf: folder.appendingPathComponent("receipt.json")),
+              let record = try? JSONDecoder().decode(CaptureArrival.self, from: data),
+              record.sequence > 0, record.folderName == name,
+              record.bytes > 0, record.sha256.count == 64,
+              record.sha256.allSatisfy(\.isHexDigit),
+              Self.supports(record.storedName),
+              record.storedName == (record.storedName as NSString).lastPathComponent else { return nil }
+        return record
+    }
+
     private func records(in root: URL) throws -> [CaptureArrival] {
         let dirs = try FileManager.default.contentsOfDirectory(at: root,
             includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles])
-        let receipts = try dirs.compactMap { folder -> CaptureArrival? in
-            let name = folder.lastPathComponent
-            guard name.count == 45, name.dropFirst(9).allSatisfy({
-                $0 == "-" || $0.isHexDigit
-            }), name.prefix(8).allSatisfy(\.isNumber) else { return nil }
-            let values = try folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            guard values.isDirectory == true, values.isSymbolicLink != true,
-                  let data = try? Data(contentsOf: folder.appendingPathComponent("receipt.json")),
-                  let record = try? JSONDecoder().decode(CaptureArrival.self, from: data),
-                  record.sequence > 0, record.folderName == name,
-                  record.bytes > 0, record.sha256.count == 64,
-                  record.sha256.allSatisfy(\.isHexDigit),
-                  Self.supports(record.storedName),
-                  record.storedName == (record.storedName as NSString).lastPathComponent else {
-                throw CaptureIntakeError.invalidInbox
-            }
-            return record
+        let folders = dirs.filter { Self.isRecordFolderName($0.lastPathComponent) }
+        let names = folders.map(\.lastPathComponent).sorted()
+        if let indexNames, indexNames == names { return indexRecords }
+
+        var receipts: [CaptureArrival] = []
+        var damaged = 0
+        var maxSequence = 0
+        for folder in folders {
+            maxSequence = max(maxSequence, Int(folder.lastPathComponent.prefix(8)) ?? 0)
+            if let record = Self.readRecord(folder) { receipts.append(record) } else { damaged += 1 }
         }
         guard Set(receipts.map(\.sequence)).count == receipts.count,
               Set(receipts.map(\.sha256)).count == receipts.count else {
             throw CaptureIntakeError.invalidInbox
         }
-        return receipts.sorted { $0.sequence > $1.sequence }
+        receipts.sort { $0.sequence > $1.sequence }
+        indexNames = names
+        indexRecords = receipts
+        indexMaxSequence = maxSequence
+        indexDamaged = damaged
+        return receipts
     }
 
     func original(for record: CaptureArrival) throws -> URL {
@@ -216,7 +247,8 @@ actor CaptureInbox {
         let root = try root()
         return try withLock(root) {
             let existing = try records(in: root)
-            let next = (existing.first?.sequence ?? 0) + 1
+            // A damaged folder still owns its sequence number.
+            let next = max(existing.first?.sequence ?? 0, indexMaxSequence) + 1
             guard next <= 99_999_999 else { throw CaptureIntakeError.invalidInbox }
             let id = UUID()
             let suffix = (originalName as NSString).pathExtension.lowercased()
@@ -258,6 +290,13 @@ actor CaptureInbox {
                 }
             }
             syncDirectory(root)
+            if var names = indexNames {
+                names.append(record.folderName)
+                names.sort()
+                indexNames = names
+                indexRecords.insert(record, at: 0)
+                indexMaxSequence = max(indexMaxSequence, next)
+            }
             return .added(record)
         }
     }
